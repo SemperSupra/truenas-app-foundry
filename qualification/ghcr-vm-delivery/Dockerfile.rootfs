@@ -1,0 +1,27 @@
+FROM debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN set -eu; printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d; \
+ apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+ systemd-sysv dbus udev iproute2 ca-certificates kmod e2fsprogs mount util-linux \
+ initramfs-tools linux-image-amd64 cryptsetup-bin dmsetup ntfs-3g exfatprogs samba; \
+ apt-get clean; rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d; \
+ for s in smbd.service nmbd.service samba-ad-dc.service ssh.service ssh.socket sleep.target suspend.target hibernate.target hybrid-sleep.target getty@tty1.service serial-getty@ttyS0.service; do ln -sf /dev/null "/etc/systemd/system/$s"; done; \
+ passwd -l root; \
+ mkdir -p /etc/systemd/coredump.conf.d /etc/systemd/journald.conf.d /etc/security/limits.d; \
+ printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' >/etc/systemd/coredump.conf.d/99-fixture.conf; \
+ printf '[Journal]\nStorage=volatile\n' >/etc/systemd/journald.conf.d/99-fixture.conf; \
+ printf '* hard core 0\n' >/etc/security/limits.d/99-fixture.conf; \
+ printf 'LABEL=FDYSYSTEM / ext4 defaults 0 1\n' >/etc/fstab; \
+ truncate -s 0 /etc/machine-id; \
+ test "$(find /boot -maxdepth 1 -name 'vmlinuz-*' -type f | wc -l)" = 1; \
+ test "$(find /boot -maxdepth 1 -name 'initrd.img-*' -type f | wc -l)" = 1
+# The exact-image ACPI diagnostic observed no D-Bus or power-key handler.
+# Use Debian's existing systemd-logind, not a second power-control daemon.
+RUN set -eu; mkdir -p /etc/systemd/logind.conf.d /etc/systemd/system/multi-user.target.wants /etc/systemd/system/sockets.target.wants; \
+ printf '[Login]\nHandlePowerKey=poweroff\nHandlePowerKeyLongPress=ignore\n' >/etc/systemd/logind.conf.d/90-fixture-power.conf; \
+ test -f /usr/lib/systemd/system/systemd-logind.service; test -f /usr/lib/systemd/system/dbus.socket; \
+ ln -sf /usr/lib/systemd/system/systemd-logind.service /etc/systemd/system/multi-user.target.wants/systemd-logind.service; \
+ ln -sf /usr/lib/systemd/system/dbus.socket /etc/systemd/system/sockets.target.wants/dbus.socket
+COPY observe.sh /usr/local/sbin/fdy-observe
+COPY observe.service /etc/systemd/system/fdy-observe.service
+RUN chmod 0755 /usr/local/sbin/fdy-observe; mkdir -p /etc/systemd/system/multi-user.target.wants; \
+ ln -s ../fdy-observe.service /etc/systemd/system/multi-user.target.wants/fdy-observe.service
