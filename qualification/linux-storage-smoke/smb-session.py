@@ -3,7 +3,7 @@ import pathlib, subprocess, sys, time
 w, cfg = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 def args(share):
     return ["smbclient", f"//127.0.0.1/{share}", "-p", "1445",
-            "-A", str(w/"reader.auth"), "--client-protection=encrypt", "-m", "SMB3"]
+            "-t", "3", "-A", str(w/"reader.auth"), "--client-protection=encrypt", "-m", "SMB3"]
 def command(share, cmd):
     return subprocess.run(args(share)+["-c",cmd], capture_output=True, text=True, timeout=15)
 def wait_file(path, expected):
@@ -35,10 +35,23 @@ with (w/"session.log").open("w") as log:
                 send(p, f"get marker.txt {w/'session-after'}")
                 send(p, "quit")
             except BrokenPipeError: pass
-        p.wait(timeout=15)
+        if p.stdin and not p.stdin.closed:
+            p.stdin.close()
+        p.wait(timeout=20)
+        log.flush()
+        transcript = (w/"session.log").read_text(errors="replace")
         assert not (w/"session-after").exists(), "existing tree read succeeded"
+        assert p.returncode != 0 or any(code in transcript for code in (
+            "NT_STATUS_NETWORK_NAME_DELETED", "NT_STATUS_BAD_NETWORK_NAME",
+            "NT_STATUS_ACCESS_DENIED", "NT_STATUS_CONNECTION_DISCONNECTED",
+            "NT_STATUS_USER_SESSION_DELETED", "NT_STATUS_INVALID_HANDLE",
+            "NT_STATUS_CONNECTION_RESET", "NT_STATUS_CONNECTION_ABORTED",
+        )), "existing session did not provide an explicit disconnect/denial"
         assert command("beta",f"get marker.txt {w/'beta-after'}").returncode==0
         assert (w/"beta-after").read_text()=="beta-marker\n"
     finally:
         if p.poll() is None:
-            p.terminate(); p.wait(timeout=10)
+            p.terminate()
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait(timeout=5)
