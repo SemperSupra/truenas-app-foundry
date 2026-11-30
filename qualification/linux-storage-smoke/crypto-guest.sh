@@ -9,7 +9,11 @@ work=""
 loop=""
 mapper=fdy-stock-crypto
 mounted=""
-say() { printf 'FDY_CRYPTO %s\n' "$*"; }
+# Dedicated second UART: no cloud-init, kernel console, or journald multiplexing.
+test -c /dev/ttyS1
+stty -F /dev/ttyS1 raw -echo 115200
+exec 3>/dev/ttyS1
+say() { printf 'FDY_CRYPTO %s\n' "$*" >&3; printf 'FDY_CRYPTO %s\n' "$*"; }
 cleanup_mapping() {
   if [[ -n "$mounted" ]]; then
     timeout -k 5s 20s umount "$mounted" || return 1
