@@ -1,0 +1,74 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+test "$GITHUB_ACTIONS" = true
+test -c /dev/kvm
+test -w /dev/kvm
+out="$1"; mkdir -p "$out"; out="$(realpath "$out")"
+here="$(cd "$(dirname "$0")" && pwd)"
+w="$(mktemp -d "$RUNNER_TEMP/mobile-smb.XXXXXX")"
+guest_pid=""; emulator_pid=""
+finish(){
+  rc=$?
+  trap - EXIT
+  set +e
+  adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+  if [[ -n "$emulator_pid" ]]; then kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
+  if [[ -n "$guest_pid" ]]; then kill "$guest_pid" 2>/dev/null || true; wait "$guest_pid" 2>/dev/null || true; fi
+  if [[ -f "$w/guest.receipt" ]]; then tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt" || true; fi
+  rm -rf "$w"
+  exit "$rc"
+}
+trap finish EXIT
+# The emulator is an actual Android OS; this shell-UID library probe is not an app UI or SAF permission test.
+sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'system-images;android-35;google_apis;x86_64' emulator >/dev/null
+test -x "$ANDROID_HOME/build-tools/35.0.0/d8"
+echo no | avdmanager create avd --force --name fdy-mobile --package 'system-images;android-35;google_apis;x86_64' >/dev/null
+mvn -B -f "$here/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$w/libs" >/dev/null
+mkdir "$w/classes" "$w/dex"
+javac -source 8 -target 8 -cp "$w/libs/*:$ANDROID_HOME/platforms/android-35/android.jar" -d "$w/classes" "$here/MobileProbe.java"
+jar cf "$w/probe.jar" -C "$w/classes" .
+"$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 26 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output "$w/dex" "$w/probe.jar" "$w/libs/"*.jar
+# Bundle all dex files in one jar for Android runtime class path.
+(cd "$w/dex" && zip -q "$w/probe-dex.jar" classes*.dex)
+sha256sum "$w/libs/"*.jar | sed "s|$w/libs/||" > "$out/dependencies.sha256"
+base=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
+curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
+test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
+qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img resize "$w/guest.qcow2" 5G
+mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
+printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
+xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
+qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -drive "file=$w/guest.qcow2,format=qcow2,if=virtio" \
+  -drive "file=$w/seed.iso,format=raw,media=cdrom,readonly=on" -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:1445-:1445,hostfwd=tcp:127.0.0.1:18081-:18081 \
+  -display none -monitor none -serial "file:$w/guest.serial" -serial "file:$w/guest.receipt" -no-reboot & guest_pid=$!
+emulator -avd fdy-mobile -port 5554 -no-window -no-audio -no-snapshot -wipe-data -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 2048 >"$w/emulator.log" 2>&1 & emulator_pid=$!
+timeout 180s adb -s emulator-5554 wait-for-device
+for n in {1..120}; do if [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; then break; fi; sleep 2; done
+test "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
+python3 - <<'PY'
+import socket,time
+for _ in range(240):
+    try:
+        with socket.create_connection(("127.0.0.1",18081),timeout=2) as s:
+            s.sendall(b"PING\n");s.shutdown(socket.SHUT_WR)
+            if s.recv(16)==b"OK\n":break
+    except OSError:pass
+    time.sleep(2)
+else:raise SystemExit("encrypted server not ready")
+PY
+adb -s emulator-5554 push "$w/probe-dex.jar" /data/local/tmp/fdy-mobile-probe.jar >/dev/null
+set +e
+timeout 240s adb -s emulator-5554 shell 'CLASSPATH=/data/local/tmp/fdy-mobile-probe.jar app_process /system/bin fixture.MobileProbe' >"$w/client.log" 2>&1
+rc=$?
+set -e
+tr -d '\r' < "$w/client.log" | grep '^FDY_MOBILE_CLIENT ' > "$out/client.txt" || true
+test "$rc" = 0
+grep -qx 'FDY_MOBILE_CLIENT RESULT PASS' "$out/client.txt"
+grep -qx 'FDY_MOBILE_CLIENT PASS encrypted-library-rw' "$out/client.txt"
+grep -qx 'FDY_MOBILE_CLIENT PASS share-readonly-denial' "$out/client.txt"
+wait "$guest_pid"; guest_pid=""
+tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt"
+grep -qx 'FDY_MOBILE PASS independent-server-payload-and-no-denied-file' "$out/server.txt"
+grep -qx 'FDY_MOBILE RESULT PASS' "$out/server.txt"
+printf '%s\n' 'EXECUTED_PASSED: Android runtime library interoperability; not native Files UI, SAF, hardware energy or product qualification' > "$out/result.txt"
