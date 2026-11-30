@@ -1,0 +1,37 @@
+name: Public lifecycle advisory demonstration
+on:
+  pull_request:
+    paths:
+      - 'qualification/lifecycle-advisory/**'
+      - '.github/workflows/qualify-lifecycle-advisory.yml'
+permissions:
+  contents: read
+jobs:
+  advisory:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/lifecycle-advisory-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and existing browser
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          python3 -m py_compile qualification/lifecycle-advisory/{probe,test_probe}.py
+          command -v google-chrome
+          command -v chromedriver
+      - name: Actual loopback API CLI and browser consequence checks
+        run: python3 qualification/lifecycle-advisory/test_probe.py "$RUNNER_TEMP/lifecycle-advisory"
+      - name: Retain synthetic screenshots and receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lifecycle-advisory-evidence
+          path: ${{ runner.temp }}/lifecycle-advisory/
+          if-no-files-found: warn
+          retention-days: 7
