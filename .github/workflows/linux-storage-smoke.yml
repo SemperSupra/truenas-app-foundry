@@ -1,0 +1,70 @@
+name: Public Linux storage protocol smoke
+on:
+  pull_request:
+    paths:
+      - 'qualification/linux-storage-smoke/**'
+      - '.github/workflows/linux-storage-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stock-crypto-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check sources and install VM prerequisites
+        run: |
+          set -euo pipefail
+          bash -n qualification/linux-storage-smoke/crypto-guest.sh
+          bash -n qualification/linux-storage-smoke/run-crypto-guest.sh
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Exercise stock cryptsetup and filesystems in real Debian guest
+        run: |
+          bash qualification/linux-storage-smoke/run-crypto-guest.sh "$RUNNER_TEMP/receipt"
+      - name: Retain bounded compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stock-debian-crypto-guest-receipts
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: warn
+          retention-days: 7
+  # Historical Samba fixture remains runnable on explicit request; its previously
+  # accepted exact-source evidence is not replaced by the independent crypto lane.
+  samba:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build disposable Samba fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipt"
+          docker pull debian:13-slim
+          docker image inspect debian:13-slim --format '{{json .RepoDigests}}' > "$RUNNER_TEMP/receipt/base-image.txt"
+          docker build --target base -t storage-smoke:local qualification/linux-storage-smoke
+          docker image inspect storage-smoke:local --format '{{.Id}}' > "$RUNNER_TEMP/receipt/image-id.txt"
+      - name: Exercise Samba fixture
+        run: |
+          docker run --rm --network none \
+            --mount type=bind,src="$PWD/qualification/linux-storage-smoke",dst=/fixture,readonly \
+            --mount type=bind,src="$RUNNER_TEMP/receipt",dst=/evidence \
+            --tmpfs /run:exec,nosuid,nodev,size=512m \
+            storage-smoke:local bash /fixture/smoke.sh samba
+      - name: Retain Samba receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-storage-samba
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
+          retention-days: 7
