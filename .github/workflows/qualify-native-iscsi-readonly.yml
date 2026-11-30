@@ -49,7 +49,8 @@ jobs:
           outer=json.loads((p/"native-outer.json").read_text())
           assert outer["classification"]=="SUPPORTED" and outer["oracleSatisfied"] and outer["target"]["version"]=="25.10.7"
           assert r["classification"]=="EXECUTED_PASSED" and r["oracleSatisfied"] and r["cleanup"]
-          assert len(r["checks"])==8 and len(r["conversion_observations"])==2 and all(x["result"]=="SUCCESS" and x["dispatches"]==1 for x in r["conversion_observations"])
+          assert r["checks"]==["isolated_empty_native_target","seed_exact_owned_disks","readonly_extent_and_separate_writable_control","native_service_started","both_native_luns_readable_exact_bytes","native_readonly_lun_refuses_write_and_preserves_bytes","native_writable_control_exact_changed_bytes","source_isolated_after_sibling_write","owned_retirement_cleanup"]
+          assert len(r["conversion_observations"])==2 and all(x["result"]=="SUCCESS" and x["dispatches"]==1 for x in r["conversion_observations"])
           assert r["slots"]["dataa"]["source_before_sha256"]==r["slots"]["dataa"]["source_after_sha256"]
           assert r["slots"]["datab"]["source_before_sha256"]!=r["slots"]["datab"]["source_after_sha256"]
           assert not (p/"native-state").exists()
