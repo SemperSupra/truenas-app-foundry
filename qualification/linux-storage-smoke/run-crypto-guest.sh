@@ -35,31 +35,7 @@ qrc=$?
 set -e
 printf '%s\n' "$qrc" > "$out/qemu-exit.txt"
 # Only bounded, explicitly tagged public fixture receipts, not raw serial/logs.
-tr -d '\r' < "$work/receipt-uart.log" | grep -E '^FDY_CRYPTO (BEGIN|PASS|RESULT|KERNEL|PACKAGE|VECTOR) [A-Za-z0-9_.:+ =-]+
-cat "$out/checks.txt"
-python3 - "$out" <<'PY'
-import json, pathlib, sys
-d=pathlib.Path(sys.argv[1])
-lines=(d/"checks.txt").read_text().splitlines()
-expected={"no-veracrypt-installed","native-device-preflight","vc-truecrypt-only-rejection","cleanup"}
-for k in ("tc","vc"):
-    expected|={f"{k}-header", f"{k}-wrong-password", f"{k}-full-byte-preservation"}
-    expected|={f"{k}-{v}-mapping-uuid-readonly-close" for v in ("outer","hidden")}
-expected|={f"luks-{fs}-readonly-mount-close-full-byte-preservation" for fs in ("ntfs","exfat")}
-actual={x.removeprefix("FDY_CRYPTO PASS ") for x in lines if x.startswith("FDY_CRYPTO PASS ")}
-result=[x for x in lines if x.startswith("FDY_CRYPTO RESULT ")]
-rc=int((d/"qemu-exit.txt").read_text())
-passes=rc==0 and expected<=actual and result and set(result)=={"FDY_CRYPTO RESULT PASS"}
-receipt={"scope":"stock Debian guest compatibility; not product or TrueNAS qualification",
-         "classification":"EXECUTED_PASSED" if passes else ("EXECUTED_FAILED" if lines else "NOT_EXECUTED_UNCLASSIFIED"),
-         "qemu_exit":rc,"passed_checks":sorted(actual),"missing_checks":sorted(expected-actual),
-         "last_phase":next((x for x in reversed(lines) if x.startswith("FDY_CRYPTO BEGIN ")),None),
-         "guest_result":result}
-(d/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
-print(json.dumps(receipt,indent=2))
-sys.exit(0 if passes else 1)
-PY
- > "$out/checks.txt" || true
+tr -d '\r' < "$work/receipt-uart.log" | grep -E '^FDY_CRYPTO (BEGIN|PASS|RESULT|KERNEL|PACKAGE|VECTOR) [A-Za-z0-9_.:+ =-]+$' > "$out/checks.txt" || true
 cat "$out/checks.txt"
 python3 - "$out" <<'PY'
 import json, pathlib, sys
