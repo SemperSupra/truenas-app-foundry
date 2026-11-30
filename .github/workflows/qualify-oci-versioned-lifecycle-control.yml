@@ -1,0 +1,64 @@
+name: Public versioned GHCR and Foundry lifecycle control
+
+on:
+  push:
+    branches: [rdte/oci-versioned-lifecycle-control-20261130]
+    paths:
+      - 'tools/fixtures/oci-versioned-lifecycle-control/**'
+      - '.github/workflows/qualify-oci-versioned-lifecycle-control.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-oci-versioned-lifecycle-control
+  cancel-in-progress: false
+
+jobs:
+  registry-and-compose:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.ref == 'refs/heads/rdte/oci-versioned-lifecycle-control-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout exact public Foundry revision
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Admit ordinary hosted build and validate existing Foundry contracts
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          go version
+          docker version --format '{{.Server.Version}}'
+          docker compose version
+          python3 -m py_compile tools/fixtures/oci-versioned-lifecycle-control/qualify.py
+          python3 -m unittest tools/test_package_truenas_deployment_artifact.py tools/test_truenas_target_profile.py tools/test_foundry_lifecycle.py
+      - name: Prepare real browser evidence dependency
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/oci-control-env"
+          "$RUNNER_TEMP/oci-control-env/bin/python" -m pip --disable-pip-version-check install 'playwright==1.51.0'
+          chrome="$(command -v google-chrome || command -v chromium)"
+          test -n "$chrome"
+          echo "CHROME_BIN=$chrome" >> "$GITHUB_ENV"
+      - name: Publish two unique public-safe releases, discover tags, pull by digest and exercise lifecycle
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/oci-control-env/bin/python" -B tools/fixtures/oci-versioned-lifecycle-control/qualify.py "$RUNNER_TEMP/oci-control-evidence"
+      - name: Retain immutable artifact and actual execution evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-oci-lifecycle-control
+          path: ${{ runner.temp }}/oci-control-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove owned browser environment
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/oci-control-env"
