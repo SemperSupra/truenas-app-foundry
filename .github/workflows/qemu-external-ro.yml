@@ -6,6 +6,7 @@ on:
       - '.github/workflows/qemu-external-ro.yml'
 permissions:
   contents: read
+  packages: read
 jobs:
   external-ro:
     if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/qemu-external-readonly-barrier-20261130'
@@ -27,8 +28,10 @@ jobs:
           sudo -n test -w /dev/kvm
           bash -n qualification/qemu-external-ro/guest.sh qualification/qemu-external-ro/run.sh
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso e2fsprogs
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs fdisk
       - name: Actual disposable guest root write denial and host byte contrast
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash qualification/qemu-external-ro/run.sh "$RUNNER_TEMP/external-ro-receipt"
       - name: Retain bounded synthetic receipt
         if: always()

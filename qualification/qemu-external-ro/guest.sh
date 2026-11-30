@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-printf 'FDY_RO_BOOT USERDATA_ENTERED\n' >/dev/ttyS0
+printf 'FDY_RO_BOOT GUEST_ENTRY\n' >/dev/ttyS0
 test -c /dev/ttyS1
 stty -F /dev/ttyS1 raw -echo 115200
 exec 3>/dev/ttyS1
@@ -26,8 +26,8 @@ finish() {
 trap finish EXIT
 stage(){ phase="$1"; say "BEGIN $phase"; }
 test "$(id -u)" = 0
-test -f /run/cloud-init/instance-data.json
-test ! -e /.dockerenv
+test -d /sys/firmware/efi
+test "$(cat /etc/fdy-fixture-nonce)" = fdy46445267839.1
 test "$(systemd-detect-virt)" = kvm || test "$(systemd-detect-virt)" = qemu
 say "KERNEL $(uname -r)"
 stage attachment
