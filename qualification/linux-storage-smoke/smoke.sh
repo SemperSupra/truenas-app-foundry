@@ -18,7 +18,13 @@ cleanup() {
   rc=$?
   trap - EXIT
   set +e
-  if [ -n "$smb_pid" ]; then kill "$smb_pid" 2>/dev/null; wait "$smb_pid" 2>/dev/null; fi
+  if [ -n "$smb_pid" ]; then
+    # smbd is in its own session; its shutdown cannot signal the harness.
+    kill "$smb_pid" 2>/dev/null
+    for i in $(seq 1 30); do kill -0 "$smb_pid" 2>/dev/null || break; sleep .1; done
+    if kill -0 "$smb_pid" 2>/dev/null; then kill -KILL "$smb_pid" 2>/dev/null; rc=1; fi
+    wait "$smb_pid" 2>/dev/null
+  fi
   if mountpoint -q "$mnt"; then umount "$mnt" || rc=1; fi
   if [ -n "$vol" ] && command -v veracrypt >/dev/null && [ -b /dev/mapper/veracrypt7 ]; then
     veracrypt --text --non-interactive --dismount "$vol" >/dev/null 2>&1 || rc=1
@@ -36,11 +42,15 @@ cleanup() {
 }
 trap cleanup EXIT
 record() { printf 'PASS %s\n' "$1" | tee -a /evidence/checks.txt; }
+for receipt in checks.txt kernel.txt os.txt packages.txt mode.txt upstream-archive.sha256 veracrypt-version.txt samba-version.txt; do
+  # Only public metadata; make readable before execution even on abrupt termination.
+  (umask 022; : > "/evidence/$receipt")
+  chmod 0644 "/evidence/$receipt"
+done
 uname -r > /evidence/kernel.txt
 cat /etc/os-release > /evidence/os.txt
 dpkg-query -W > /evidence/packages.txt
 printf '%s\n' "$mode" > /evidence/mode.txt
-: > /evidence/checks.txt
 if [ "$mode" = legacy ]; then
   test -c /dev/mapper/control
   sha256sum /opt/tcrypt-images.tar.xz > /evidence/upstream-archive.sha256
@@ -159,7 +169,7 @@ EOF
     printf 'username = smoke_%s\npassword = %s\n' "$who" "$pw" > "$w/$who.auth"
     unset pw
   done
-  smbd -F --no-process-group -s "$cfg" >/dev/null 2>&1 &
+  setsid smbd -F --no-process-group -s "$cfg" >/dev/null 2>&1 &
   smb_pid=$!
   for i in $(seq 1 30); do
     if smbclient //127.0.0.1/alpha -p 1445 -A "$w/reader.auth" --client-protection=encrypt -m SMB3 -c "get marker.txt $w/readback" >/dev/null 2>&1; then break; fi
