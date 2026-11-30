@@ -50,7 +50,36 @@ timeout 900 sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
  -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
  -nic user,model=virtio-net-pci -display none -monitor none \
  -serial "file:$work/build.log" -no-reboot || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 30; exit 1; }
-grep -q '^FOUNDRY_BUILD_PASS' "$work/build.log" || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
+tr -d '\r' < "$work/build.log" > "$work/build-normalized.log"
+grep -Eq '(^|cloud-init\[[0-9]+\]: )FOUNDRY_BUILD_PASS || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
+for pkg in samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
+    if ! grep -m1 -E "(^|cloud-init\[[0-9]+\]: )FOUNDRY_PACKAGE $pkg[[:space:]]+[^[:space:]]+$" "$work/build-normalized.log" | sed -E 's/^.*FOUNDRY_PACKAGE //'; then printf 'Missing package receipt: %s\n' "$pkg" >&2; exit 1; fi
+done > "$out/package-versions.txt"
+qemu-img convert -f qcow2 -O qcow2 -c "$work/build.qcow2" "$out/system.qcow2"
+qemu-img check "$out/system.qcow2"
+qemu-img info --output=json "$out/system.qcow2" > "$out/image-info.json"
+sha256sum "$out/system.qcow2" | cut -d' ' -f1 > "$out/system.sha256"
+# Fresh boot of a disposable copy, not the exported SYSTEM bytes.
+qemu-img create -q -f qcow2 -F qcow2 -b "$out/system.qcow2" "$work/check.qcow2"
+touch "$work/check.log"
+cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
+sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
+ -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+ -drive "if=pflash,format=raw,file=$work/vars.fd" \
+ -drive "file=$work/check.qcow2,format=qcow2,if=virtio" \
+ -nic none -display none -monitor none -serial "file:$work/check.log" \
+ -daemonize -pidfile "$work/check.pid"
+pid="$(sudo -n cat "$work/check.pid")"
+trap 'sudo -n kill "$pid" 2>/dev/null || true; rm -rf -- "$work"' EXIT
+for i in $(seq 1 90); do
+ if grep -Eq "FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log"; then break; fi
+ sleep 2
+done
+grep -m1 -oE "FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log" > "$out/direct-boot.txt" || { grep -E 'FOUNDRY_FIXTURE|fdy-fixture-probe|Failed|failed|error' "$work/check.log" | tail -n 30; exit 1; }
+sudo -n kill "$pid"
+for i in $(seq 1 20); do sudo -n kill -0 "$pid" 2>/dev/null || break; sleep .2; done
+test "$(sha256sum "$out/system.qcow2" | cut -d' ' -f1)" = "$(cat "$out/system.sha256")"
+ "$work/build-normalized.log" || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
 for pkg in samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
     grep -m1 -E "^$pkg[[:space:]]" "$work/build.log" || exit 1
 done > "$out/package-versions.txt"
@@ -71,10 +100,10 @@ sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
 pid="$(cat "$work/check.pid")"
 trap 'sudo -n kill "$pid" 2>/dev/null || true; rm -rf -- "$work"' EXIT
 for i in $(seq 1 90); do
- if grep -Eq "^FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log"; then break; fi
+ if grep -Eq "FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log"; then break; fi
  sleep 2
 done
-grep -m1 -E "^FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log" > "$out/direct-boot.txt"
+grep -m1 -E "FOUNDRY_FIXTURE fdy$GITHUB_RUN_ID [0-9a-f-]{36} BASE LOCKED" "$work/check.log" > "$out/direct-boot.txt"
 sudo -n kill "$pid"
 for i in $(seq 1 20); do sudo -n kill -0 "$pid" 2>/dev/null || break; sleep .2; done
 test "$(sha256sum "$out/system.qcow2" | cut -d' ' -f1)" = "$(cat "$out/system.sha256")"

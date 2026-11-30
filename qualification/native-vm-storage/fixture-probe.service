@@ -4,6 +4,8 @@ After=local-fs.target
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/fdy-fixture-probe
+StandardOutput=journal+console
+StandardError=journal+console
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target

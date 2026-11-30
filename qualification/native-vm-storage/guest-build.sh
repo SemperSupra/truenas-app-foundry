@@ -2,7 +2,6 @@
 # Executed by cloud-init in a disposable, newly built Debian guest only.
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
-exec > >(tee /dev/ttyS0) 2>&1
 trap 'echo FOUNDRY_BUILD_FAILED' ERR
 test -f /run/cloud-init/instance-data.json
 mkdir -p /run/fdy-seed
@@ -35,7 +34,7 @@ systemctl daemon-reload
 systemctl enable fdy-fixture-probe.service
 dpkg-query -W > /etc/fdy-fixture-package-manifest
 for pkg in samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
-    dpkg-query -W "$pkg"
+    printf 'FOUNDRY_PACKAGE '; dpkg-query -W "$pkg"
 done
 apt-get clean
 rm -rf /var/lib/apt/lists/*

@@ -38,6 +38,5 @@ while True:
         line=inspect()
     except Exception:
         line="FOUNDRY_FIXTURE "+nonce+" FAIL"
-    with open("/dev/ttyS0","w") as serial:
-        serial.write(line+"\n"); serial.flush()
+    print(line,flush=True)
     time.sleep(5)
