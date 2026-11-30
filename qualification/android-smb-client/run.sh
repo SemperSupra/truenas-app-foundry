@@ -8,6 +8,9 @@ out="$1"; mkdir -p "$out"; out="$(realpath "$out")"
 here="$(cd "$(dirname "$0")" && pwd)"
 w="$(mktemp -d "$RUNNER_TEMP/mobile-smb.XXXXXX")"
 guest_pid=""; emulator_pid=""
+phase=preflight
+stage(){ phase="$1"; printf "%s\n" "$phase" >> "$out/phases.txt"; }
+stage sdk-discovery
 finish(){
   rc=$?
   trap - EXIT
@@ -16,22 +19,48 @@ finish(){
   if [[ -n "$emulator_pid" ]]; then kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
   if [[ -n "$guest_pid" ]]; then kill "$guest_pid" 2>/dev/null || true; wait "$guest_pid" 2>/dev/null || true; fi
   if [[ -f "$w/guest.receipt" ]]; then tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt" || true; fi
+  printf "exit=%s phase=%s\n" "$rc" "$phase" > "$out/execution-status.txt"
   rm -rf "$w"
   exit "$rc"
 }
 trap finish EXIT
 # The emulator is an actual Android OS; this shell-UID library probe is not an app UI or SAF permission test.
-sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'system-images;android-35;google_apis;x86_64' emulator >/dev/null
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+if [[ ! -d "$ANDROID_HOME" || ! -w "$ANDROID_HOME" ]]; then export ANDROID_HOME="$w/sdk"; mkdir -p "$ANDROID_HOME"; fi
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+toolbin="$ANDROID_HOME/cmdline-tools/latest/bin"
+if [[ ! -x "$toolbin/sdkmanager" || ! -x "$toolbin/avdmanager" ]]; then
+  stage sdk-vendor-acquisition
+  curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip -o "$w/sdk-tools.zip"
+  echo "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  $w/sdk-tools.zip" | sha256sum -c -
+  unzip -q "$w/sdk-tools.zip" -d "$w/sdk-tools"
+  toolbin="$w/sdk-tools/cmdline-tools/bin"
+fi
+test -x "$toolbin/sdkmanager" && test -x "$toolbin/avdmanager"
+export PATH="$toolbin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+"$toolbin/sdkmanager" --version > "$out/sdkmanager-version.txt"
+stage sdk-packages
+set +o pipefail
+yes | "$toolbin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+license_rc=$?
+set -o pipefail
+test "$license_rc" = 0
+"$toolbin/sdkmanager" --sdk_root="$ANDROID_HOME" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'system-images;android-35;google_apis;x86_64' emulator >/dev/null
 test -x "$ANDROID_HOME/build-tools/35.0.0/d8"
-echo no | avdmanager create avd --force --name fdy-mobile --package 'system-images;android-35;google_apis;x86_64' >/dev/null
+stage avd-create
+echo no | "$toolbin/avdmanager" create avd --force --name fdy-mobile --package 'system-images;android-35;google_apis;x86_64' >/dev/null
+stage dependencies
 mvn -B -f "$here/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$w/libs" >/dev/null
 mkdir "$w/classes" "$w/dex"
+stage java-compile
 javac -source 8 -target 8 -cp "$w/libs/*:$ANDROID_HOME/platforms/android-35/android.jar" -d "$w/classes" "$here/MobileProbe.java"
 jar cf "$w/probe.jar" -C "$w/classes" .
+stage dex-compile
 "$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 26 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output "$w/dex" "$w/probe.jar" "$w/libs/"*.jar
 # Bundle all dex files in one jar for Android runtime class path.
 (cd "$w/dex" && zip -q "$w/probe-dex.jar" classes*.dex)
 sha256sum "$w/libs/"*.jar | sed "s|$w/libs/||" > "$out/dependencies.sha256"
+stage guest-acquire
 base=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
 curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
 test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
@@ -39,6 +68,7 @@ qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img re
 mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
 printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
+stage launch-guests
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -drive "file=$w/guest.qcow2,format=qcow2,if=virtio" \
   -drive "file=$w/seed.iso,format=raw,media=cdrom,readonly=on" -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:1445-:1445,hostfwd=tcp:127.0.0.1:18081-:18081 \
   -display none -monitor none -serial "file:$w/guest.serial" -serial "file:$w/guest.receipt" -no-reboot & guest_pid=$!
@@ -57,6 +87,7 @@ for _ in range(240):
     time.sleep(2)
 else:raise SystemExit("encrypted server not ready")
 PY
+stage android-probe
 adb -s emulator-5554 push "$w/probe-dex.jar" /data/local/tmp/fdy-mobile-probe.jar >/dev/null
 set +e
 timeout 240s adb -s emulator-5554 shell 'CLASSPATH=/data/local/tmp/fdy-mobile-probe.jar app_process /system/bin fixture.MobileProbe' >"$w/client.log" 2>&1
