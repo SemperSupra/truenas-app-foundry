@@ -73,7 +73,8 @@ class Core:
             s=self.slots[p["target"]]
             s["state"]="stopped";s["generation"]+=1;self.persist()
             require(json.loads(self.state.read_text())[p["target"]]==s,"VERIFY_FAILED")
-            result={"outcome":"VERIFIED","target":p["target"],"identity":s["identity"],"generation":s["generation"],"approval_nonce":a["nonce"]}
+            observed=json.loads(self.state.read_text())[p["target"]]
+            result={"outcome":"VERIFIED","target":p["target"],"identity":observed["identity"],"generation":observed["generation"],"observed_state":observed["state"],"approval_nonce":a["nonce"]}
             self.receipts[k]=(identity,result)
             return result
 class Server(http.server.ThreadingHTTPServer):

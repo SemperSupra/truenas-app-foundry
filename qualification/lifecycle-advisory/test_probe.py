@@ -88,12 +88,15 @@ def main(out):
                 shot("blocked-destructive.png");click("cancel")
                 choose("stop");click("review");wait(lambda:has("Review only"))
                 check(js("return document.getElementById('approve').disabled && document.getElementById('apply').disabled"),"default nonmutating")
+                check(js("return document.getElementById('facts').textContent.includes('State at planning') && !document.getElementById('facts').textContent.includes('Current state')"),"historical plan label")
                 shot("novice-review.png")
                 click("ack");click("approve");wait(lambda:has("Plan approved"))
                 check(core.slots["alpha"]["state"]=="running","approval not apply")
                 click("apply");wait(lambda:has("Verified outcome"))
                 check(core.slots["alpha"]["state"]=="stopped" and core.slots["beta"]["state"]=="running","real browser targeted effect")
+                check(js("return document.getElementById('review-heading').textContent.includes('Verified operation result') && document.getElementById('facts').textContent.includes('Verified state at completion') && document.getElementById('cancel').textContent==='Close result'"),"verified outcome distinguished from plan")
                 shot("verified-outcome.png")
+                click("cancel");check(has("Completed operation was not undone") and core.slots["alpha"]["state"]=="stopped","close result cannot undo operation")
                 passed("actual_browser_blocked_plan_approve_apply")
             finally:
                 if sid:
