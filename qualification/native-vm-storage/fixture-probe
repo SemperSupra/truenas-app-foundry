@@ -1,0 +1,42 @@
+#!/usr/bin/python3
+"""Read-only synthetic storage observer. Not production control or attestation."""
+import hashlib, json, os, pathlib, subprocess, time
+nonce = pathlib.Path("/etc/fdy-fixture-nonce").read_text().strip()
+expected = json.loads(pathlib.Path("/etc/fdy-fixture-retained.json").read_text())
+def cmd(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+def digest(path, size):
+    h = hashlib.sha256()
+    with open(path, "rb", buffering=0) as f:
+        remaining = size
+        while remaining:
+            block = f.read(min(1024*1024, remaining))
+            if not block: raise RuntimeError("short fixture device")
+            h.update(block); remaining -= len(block)
+    return h.hexdigest()
+def inspect():
+    for exe in ("veracrypt","cryptsetup","smbd","smbclient","mkfs.ntfs","mkfs.exfat"):
+        cmd("which", exe)
+    assert not cmd("swapon","--show","--noheadings").strip()
+    assert not pathlib.Path("/dev/mapper/veracrypt7").exists()
+    assert subprocess.run(["systemctl","is-active","--quiet","smbd"]).returncode != 0
+    assert subprocess.run(["systemctl","is-active","--quiet","ssh"]).returncode != 0
+    rows=json.loads(cmd("lsblk","-bJ","-o","PATH,TYPE,SIZE"))["blockdevices"]
+    observed={}
+    for label, spec in expected.items():
+        choices=[d for d in rows if d["type"]=="disk" and int(d["size"])==spec["size"]]
+        if not choices: continue
+        if len(choices)!=1: raise RuntimeError("ambiguous fixture binding")
+        observed[label]=digest(choices[0]["path"],spec["size"])
+    if observed and observed != {k:v["sha256"] for k,v in expected.items()}:
+        raise RuntimeError("retained data mismatch")
+    boot=pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return "FOUNDRY_FIXTURE "+nonce+" "+boot+" "+("RETAINED" if observed else "BASE")+" LOCKED"
+while True:
+    try:
+        line=inspect()
+    except Exception:
+        line="FOUNDRY_FIXTURE "+nonce+" FAIL"
+    with open("/dev/ttyS0","w") as serial:
+        serial.write(line+"\n"); serial.flush()
+    time.sleep(5)
