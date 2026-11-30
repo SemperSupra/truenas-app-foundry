@@ -3,9 +3,11 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
+printf 'FDY_RO_BOOT USERDATA_ENTERED\n' >/dev/ttyS0
 test -c /dev/ttyS1
 stty -F /dev/ttyS1 raw -echo 115200
 exec 3>/dev/ttyS1
+printf 'FDY_RO_BOOT UART_READY\n' >/dev/ttyS0
 say() { printf 'FDY_RO %s\n' "$*" >&3; }
 phase=preflight
 scratch=""

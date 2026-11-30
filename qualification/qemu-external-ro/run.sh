@@ -18,7 +18,6 @@ qemu-img resize "$work/guest.qcow2" 5G
 mkdir "$work/seed" "$work/contents"
 cp "$here/guest.sh" "$work/seed/user-data"
 printf 'instance-id: fdy-external-ro-%s\nlocal-hostname: fdy-external-ro\n' "$GITHUB_RUN_ID" > "$work/seed/meta-data"
-printf 'version: 2\nethernets: {}\n' > "$work/seed/network-config"
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$work/seed.iso" "$work/seed"
 printf 'synthetic-readonly-marker\n' > "$work/contents/marker.txt"
 truncate -s 16M "$work/protected.raw"
@@ -26,16 +25,22 @@ mkfs.ext4 -F -q -d "$work/contents" "$work/protected.raw"
 truncate -s 16M "$work/control.raw"
 sha256sum "$work/protected.raw" | cut -d' ' -f1 > "$out/protected-before.sha256"
 sha256sum "$work/control.raw" | cut -d' ' -f1 > "$out/control-before.sha256"
+# Explicit firmware and a local-only DHCP-capable virtual NIC. The user-mode
+# network is restricted: no guest access to host or external network.
+cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
 touch "$work/serial.log" "$work/receipt-uart.log"
 set +e
 timeout -k 15s 300s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
- -drive "file=$work/guest.qcow2,format=qcow2,if=virtio" \
+ -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+ -drive "if=pflash,format=raw,file=$work/vars.fd" \
+ -drive "file=$work/guest.qcow2,format=qcow2,if=none,id=system" \
+ -device virtio-blk-pci,drive=system,bootindex=1 \
  -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
  -drive "file=$work/protected.raw,format=raw,if=none,id=protected,readonly=on" \
  -device virtio-blk-pci,drive=protected,serial=FDY_READONLY \
  -drive "file=$work/control.raw,format=raw,if=none,id=control" \
  -device virtio-blk-pci,drive=control,serial=FDY_CONTROL \
- -nic none -display none -monitor none -serial "file:$work/serial.log" -serial "file:$work/receipt-uart.log" -no-reboot
+ -nic user,model=virtio-net-pci,restrict=on -display none -monitor none -serial "file:$work/serial.log" -serial "file:$work/receipt-uart.log" -no-reboot
 qrc=$?
 set -e
 printf '%s\n' "$qrc" > "$out/qemu-exit.txt"
@@ -57,7 +62,18 @@ hash_after=[x.removeprefix('FDY_RO HASH_AFTER ') for x in lines if x.startswith(
 qrc=int((d/'qemu-exit.txt').read_text())
 result=[x for x in lines if x.startswith('FDY_RO RESULT ')]
 passes=qrc==0 and expected==actual and result==['FDY_RO RESULT PASS'] and before==after and hash_before==[before] and hash_after==[after] and control_exact
-receipt={'scope':'synthetic QEMU external readonly block backend; not a host/product qualification',
+# Classify only fixed milestones from the synthetic serial stream, no raw
+# serial or generated host keys are published.
+serial=(w/'serial.log').read_bytes()[-2*1024*1024:].decode('utf-8','replace')
+low=serial.lower()
+boot={'serial_nonempty':bool(serial),
+      'uefi_observed':any(x in low for x in ('bdsdxe','uefi','edk ii')),
+      'kernel_observed':'linux version' in low,
+      'cloud_init_observed':'cloud-init' in low,
+      'cloud_final_observed':any(x in low for x in ('cloud-final.service','cloud-init: final','cloud-init v.')) and 'finished at' in low,
+      'userdata_entered':'FDY_RO_BOOT USERDATA_ENTERED' in serial,
+      'uart_ready':'FDY_RO_BOOT UART_READY' in serial}
+receipt={'boot_milestones':boot,'scope':'synthetic QEMU external readonly block backend; not a host/product qualification',
  'classification':'EXECUTED_PASSED' if passes else 'EXECUTED_FAILED',
  'qemu_exit':qrc,'passed_checks':sorted(actual),'missing_checks':sorted(expected-actual),
  'protected_before_sha256':before,'protected_after_sha256':after,'host_protected_bytes_unchanged':before==after,

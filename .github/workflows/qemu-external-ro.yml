@@ -27,7 +27,7 @@ jobs:
           sudo -n test -w /dev/kvm
           bash -n qualification/qemu-external-ro/guest.sh qualification/qemu-external-ro/run.sh
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso e2fsprogs
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso e2fsprogs
       - name: Actual disposable guest root write denial and host byte contrast
         run: bash qualification/qemu-external-ro/run.sh "$RUNNER_TEMP/external-ro-receipt"
       - name: Retain bounded synthetic receipt
