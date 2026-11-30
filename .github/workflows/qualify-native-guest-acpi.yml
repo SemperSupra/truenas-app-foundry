@@ -1,0 +1,53 @@
+name: Public exact native guest ACPI diagnostic
+on:
+  pull_request:
+    paths:
+      - 'qualification/native-guest-acpi/**'
+      - '.github/workflows/qualify-native-guest-acpi.yml'
+permissions:
+  contents: read
+  packages: read
+jobs:
+  acpi:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-guest-acpi-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 604a2d5ea02194c0c754648b27dd741d0cd65b16
+          path: .rdte-registry
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: fe90bcb5aa3fcc023587edc0217dbc7ad5c8ebda
+          path: .rdte-producer
+          persist-credentials: false
+      - name: Admit source and tools
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          test "$(git -C .rdte-registry rev-parse HEAD)" = 604a2d5ea02194c0c754648b27dd741d0cd65b16
+          python3 -m py_compile qualification/native-guest-acpi/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends skopeo qemu-utils qemu-system-x86 ovmf
+      - name: Pull exact preexisting public fixture pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .rdte-registry/qualification/native-vm-storage/prepare-registry.sh "$RUNNER_TEMP/acpi-images" "$PWD/.rdte-producer"
+      - name: Boot original guest and request QMP ACPI shutdown (not forced)
+        run: |
+          sudo -n env GITHUB_ACTIONS=true GITHUB_REPOSITORY="$GITHUB_REPOSITORY" RUNNER_TEMP="$RUNNER_TEMP" python3 qualification/native-guest-acpi/probe.py "$RUNNER_TEMP/acpi-images" "$RUNNER_TEMP/acpi-receipts"
+      - name: Retain classified diagnostic only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-guest-acpi-diagnostic
+          path: ${{ runner.temp }}/acpi-receipts/
+          if-no-files-found: warn
+          retention-days: 7
