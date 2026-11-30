@@ -14,7 +14,7 @@ READ_ONLY=frozenset({"system.version","core.get_methods","core.get_jobs","filesy
 class Native:
     def __init__(self,a,pw):
         self.a=a;self.pw=pw;self.seq=0;self.method="connect"
-        self.ws=None;self.refreshes=[];self.ambiguous_method=None
+        self.ws=None;self.refreshes=[];self.ambiguous_method=None;self.job_failure=None;self.phase="connect"
         self._connect()
     def _raw(self,method,params):
         self.method=method;self.seq+=1
@@ -44,13 +44,22 @@ class Native:
             self.refresh("read-only:"+method)
             # Exactly one retry, and only after fresh target/version authentication.
             return self._raw(method,params)
-    def job(self,j):
+    def job(self,j,expected):
         check(type(j) is int,"expected job id")
+        check(expected in {"filesystem.put","vm.device.convert"},"bounded job method")
         for _ in range(300):
             row=self.call("core.get_jobs",[[["id","=",j]],{"get":True}])
+            check(row.get("id")==j and row.get("method")==expected,"job identity mismatch")
             if row["state"]=="SUCCESS":return row.get("result")
-            check(row["state"] not in ("FAILED","ABORTED"),"job failed")
+            if row["state"] in ("FAILED","ABORTED"):
+                # Never retain raw error, arguments, exception text or paths.
+                raw=" ".join(str(row.get(k) or "") for k in ("error","exception")).lower()
+                kinds=(("ENOSPC",("no space left","enospc","disk quota")),("ENOENT",("no such file","enoent","does not exist")),("EACCES",("permission denied","eacces","operation not permitted")),("EINVAL",("invalid argument","einval")),("IMAGE",("qemu-img","image format","backing file")),("IO",("input/output error","broken pipe","connection reset")))
+                kind=next((k for k,terms in kinds if any(term in raw for term in terms)),"UNCLASSIFIED")
+                self.job_failure={"id":j,"method":expected,"state":row["state"],"category":kind,"phase":self.phase}
+                raise ValueError("native asynchronous job failed")
             time.sleep(1)
+        self.job_failure={"id":j,"method":expected,"state":"TIMEOUT","category":"TIMEOUT","phase":self.phase}
         raise TimeoutError("job timeout")
     def upload(self,local,remote):
         self.method="filesystem.put"
@@ -76,7 +85,7 @@ class Native:
             check(response.status//100==2,"upload http status")
             job=json.loads(response.read(65536))["job_id"]
         finally:conn.close()
-        self.job(job)
+        self.job(job,"filesystem.put")
         stat=self.call("filesystem.stat",[remote])
         check(stat["type"]=="FILE" and stat["size"]==local.stat().st_size,"staged size mismatch")
     def dataset(self,path):return self.call("pool.dataset.query",[[["id","=",path]]])
@@ -87,13 +96,14 @@ class Native:
             if self.status(vm)==target:return
             time.sleep(1)
         raise TimeoutError("vm state transition")
-    def console(self,vm,nonce):
+    def console(self,vm,nonce,version=None):
         self.method="vm.console"
         token=self.call("auth.generate_token",[300,{},False])
         shell=WebSocket(self.a.host,self.a.port,path="/websocket/shell",timeout=5,tls=self.a.tls)
         try:
             shell.send_json({"token":token,"options":{"vm_id":vm}})
-            pattern=re.compile(rb"FOUNDRY_FIXTURE "+nonce.encode()+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
+            prefix=(rb"FDY_OCI "+re.escape(nonce.encode())+b" "+re.escape(version.encode())) if version else (rb"FOUNDRY_FIXTURE "+re.escape(nonce.encode()))
+            pattern=re.compile(prefix+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
             buf=bytearray();deadline=time.monotonic()+240
             while time.monotonic()<deadline:
                 try:b1,b2=shell._read_exact(2)
@@ -122,33 +132,69 @@ def main():
     p.add_argument("--out",type=pathlib.Path,required=True);p.add_argument("--plan-only",action="store_true")
     a=p.parse_args();d=a.artifact_dir
     check(os.environ.get("GITHUB_ACTIONS")=="true" and a.host=="127.0.0.1" and a.pool=="rdtepool","disposable lab only")
-    nonce=(d/"fixture-nonce").read_text().strip()
-    replay=json.loads((d/"replay-source.json").read_text()) if (d/"replay-source.json").is_file() else None
-    run_nonce="fdy"+os.environ["GITHUB_RUN_ID"]
-    check(re.fullmatch(r"fdy[0-9]+",run_nonce) and re.fullmatch(r"fdy[0-9]+",nonce),"run scope")
-    check(nonce==("fdy"+str(replay["run_id"]) if replay else run_nonce),"artifact boot nonce")
-    # Artifact identity and run-owned native resource namespace are independent.
-    stage=a.pool+"/"+run_nonce+"stage";name=run_nonce
-    slots={k:a.pool+"/"+run_nonce+k for k in ("config","dataa","datab")}
-    sysvol=a.pool+"/"+run_nonce+"system"
-    spec=json.loads((d/"fixture-retained.json").read_text())
-    artifact=d/"system.qcow2";digest=sha(artifact)
-    check(digest=="sha256:"+(d/"system.sha256").read_text().strip(),"exact SYSTEM bytes")
-    for k,s in spec.items():check(sha(d/(k+".raw"))=="sha256:"+s["sha256"],"fixture digest")
-    profile=json.loads(PROFILE_PATH.read_text())
-    recipe=canonical_digest({n:sha(pathlib.Path(__file__).with_name(n)) for n in ("build.sh","guest-build.sh","fixture-probe","fixture-probe.service","native-probe.py")})
-    layout=state_contract({"schema":"foundry-retained-state-contract/v1","runtime":{"policy":"disposable","rebuild_recipe_sha256":recipe},"scratch_policy":"disposable","secret_policy":"external-references-only","configuration_recipe_sha256":canonical_digest(spec),"retained":[{"slot":k,"role":"user-config" if k=="config" else "user-files","ownership":"independent","retention":"retain-data","schema_sha256":canonical_digest(s)} for k,s in spec.items()]})
-    envelope={"schema":"foundry-workload-artifact/v1","product_id":"linux-storage-fixture","kind":"vm","build_sha256":canonical_digest({"recipe":recipe,"packages":sha(d/"package-versions.txt"),"base":(d/"base.sha256").read_text().strip()}),"target":{"adapter":"truenas-native-vm","platform":"truenas","version":"25.10.7","profile_sha256":canonical_digest(profile)},"artifact":{"format":"qcow2","sha256":digest},"data":{"policy":"retain-data","contract_sha256":canonical_digest(layout)}}
-    if replay:
-        prior=json.loads((d/"artifact-contract.json").read_text())
-        original_layout=state_contract(prior["retained_layout"])
-        original=prior["envelope"]
-        check(prior["scope"]=="synthetic-native-vm-substrate-only" and prior["classification"]=="SOURCE_CONSISTENT_ONLY","fixture manifest scope")
-        check(original_layout["retained"]==layout["retained"] and original_layout["configuration_recipe_sha256"]==layout["configuration_recipe_sha256"],"reconstructed sentinel contract")
-        check(original["target"]==envelope["target"] and original["artifact"]==envelope["artifact"] and original["product_id"]=="linux-storage-fixture","original artifact and exact target binding")
-        envelope,layout=original,original_layout
+    registry_path=d/"registry-replay.json"
+    registry=json.loads(registry_path.read_text()) if registry_path.is_file() else None
+    if registry:
+        check(not a.plan_only,"registry input requires live fixture lab")
+        check(registry["schema"]=="public-native-registry-replay/v1" and registry["source_sha"]=="fe90bcb5aa3fcc023587edc0217dbc7ad5c8ebda","exact public producer")
+        check(registry["repository"]=="ghcr.io/sempersupra/foundry-native-vm-fixture","fixed registry namespace")
+        nonce="fdy46425858935.1"
+        replay=None
+        run_nonce="fdy"+os.environ["GITHUB_RUN_ID"]
+        check(re.fullmatch(r"fdy[0-9]+",run_nonce),"run scope")
+        stage=a.pool+"/"+run_nonce+"stage";name=run_nonce
+        slots={k:a.pool+"/"+run_nonce+k for k in ("config","dataa","datab")}
+        sysvol=a.pool+"/"+run_nonce+"system"
+        spec=json.loads((d/"fixture-retained.json").read_text())
+        profile=json.loads(PROFILE_PATH.read_text())
+        releases=[]
+        pins=[("0.0.1-rdte.46425858935.1","sha256:1d59a701cc9790e14dd8bdb576b35c87a8eaeb6224e9f4228cc4a7b591e93cab","sha256:b461f61f3e270c693116af5068ffc257f0475d1ee7455406e8024353e586b347"),("0.0.2-rdte.46425858935.1","sha256:0101cfe62942756a9051d6d8594c15fd34b7d29ddf63a15d814993a4f934b790","sha256:b2c86fb930213f1e28ddbfa52d20da59542db37d3723cde6e740defdc5992d76")]
+        check(len(registry["versions"])==2,"two pinned releases")
+        for i,(tag,manifest,disk) in enumerate(pins,1):
+            item=registry["versions"][i-1]
+            rel=json.loads((d/f"v{i}"/"release.json").read_text())
+            art=d/f"v{i}"/"system.qcow2"
+            check(item=={"tag":tag,"digest":manifest,"system_sha256":disk},"exact admitted pair")
+            check(rel["version"]==tag and rel["source_sha"]==registry["source_sha"] and sha(art)==disk==rel["envelope"]["artifact"]["sha256"],"exact release SYSTEM")
+            check(rel["envelope"]["target"]=={"adapter":"truenas-native-vm","platform":"truenas","version":"25.10.7","profile_sha256":canonical_digest(profile)},"exact release target")
+            check(inspect_layout(rel["envelope"],rel["retained_layout"])["materialization_identity"]==rel["materialization_identity"],"release contract")
+            releases.append((art,tag,manifest,rel))
+        envelope=releases[0][3]["envelope"];layout=state_contract(releases[0][3]["retained_layout"])
+        check(state_contract(releases[1][3]["retained_layout"])==layout,"same retained contract")
+        check(layout["configuration_recipe_sha256"]==canonical_digest(spec),"retained fixture identity")
+        for k,v in spec.items():
+            check(k in slots and sha(d/(k+".raw"))=="sha256:"+v["sha256"],"retained full bytes")
+        check(set(spec)==set(slots),"retained slot set")
+        artifact=releases[0][0]
+    else:
+        nonce=(d/"fixture-nonce").read_text().strip()
+        replay=json.loads((d/"replay-source.json").read_text()) if (d/"replay-source.json").is_file() else None
+        run_nonce="fdy"+os.environ["GITHUB_RUN_ID"]
+        check(re.fullmatch(r"fdy[0-9]+",run_nonce) and re.fullmatch(r"fdy[0-9]+",nonce),"run scope")
+        check(nonce==("fdy"+str(replay["run_id"]) if replay else run_nonce),"artifact boot nonce")
+        # Artifact identity and run-owned native resource namespace are independent.
+        stage=a.pool+"/"+run_nonce+"stage";name=run_nonce
+        slots={k:a.pool+"/"+run_nonce+k for k in ("config","dataa","datab")}
+        sysvol=a.pool+"/"+run_nonce+"system"
+        spec=json.loads((d/"fixture-retained.json").read_text())
+        artifact=d/"system.qcow2";digest=sha(artifact)
+        check(digest=="sha256:"+(d/"system.sha256").read_text().strip(),"exact SYSTEM bytes")
+        for k,s in spec.items():check(sha(d/(k+".raw"))=="sha256:"+s["sha256"],"fixture digest")
+        profile=json.loads(PROFILE_PATH.read_text())
+        recipe=canonical_digest({n:sha(pathlib.Path(__file__).with_name(n)) for n in ("build.sh","guest-build.sh","fixture-probe","fixture-probe.service","native-probe.py")})
+        layout=state_contract({"schema":"foundry-retained-state-contract/v1","runtime":{"policy":"disposable","rebuild_recipe_sha256":recipe},"scratch_policy":"disposable","secret_policy":"external-references-only","configuration_recipe_sha256":canonical_digest(spec),"retained":[{"slot":k,"role":"user-config" if k=="config" else "user-files","ownership":"independent","retention":"retain-data","schema_sha256":canonical_digest(s)} for k,s in spec.items()]})
+        envelope={"schema":"foundry-workload-artifact/v1","product_id":"linux-storage-fixture","kind":"vm","build_sha256":canonical_digest({"recipe":recipe,"packages":sha(d/"package-versions.txt"),"base":(d/"base.sha256").read_text().strip()}),"target":{"adapter":"truenas-native-vm","platform":"truenas","version":"25.10.7","profile_sha256":canonical_digest(profile)},"artifact":{"format":"qcow2","sha256":digest},"data":{"policy":"retain-data","contract_sha256":canonical_digest(layout)}}
+        if replay:
+            prior=json.loads((d/"artifact-contract.json").read_text())
+            original_layout=state_contract(prior["retained_layout"])
+            original=prior["envelope"]
+            check(prior["scope"]=="synthetic-native-vm-substrate-only" and prior["classification"]=="SOURCE_CONSISTENT_ONLY","fixture manifest scope")
+            check(original_layout["retained"]==layout["retained"] and original_layout["configuration_recipe_sha256"]==layout["configuration_recipe_sha256"],"reconstructed sentinel contract")
+            check(original["target"]==envelope["target"] and original["artifact"]==envelope["artifact"] and original["product_id"]=="linux-storage-fixture","original artifact and exact target binding")
+            envelope,layout=original,original_layout
+        releases=[(artifact,None,None,{"envelope":envelope,"retained_layout":layout})]
     inspected=inspect_layout(envelope,layout)
-    r={"classification":"ORACLE_FAILURE","oracleSatisfied":False,"scope":"synthetic-native-vm-substrate-only","target":"25.10.7","envelope":envelope,"retained_layout":layout,"source_inspection":inspected,"checks":[],"boot_ids":[],"native_cleanup":False,"replay_source":replay}
+    r={"classification":"ORACLE_FAILURE","oracleSatisfied":False,"scope":"synthetic-native-vm-substrate-only","target":"25.10.7","envelope":envelope,"retained_layout":layout,"source_inspection":inspected,"checks":[],"boot_ids":[],"native_cleanup":False,"replay_source":replay,"registry_replay":registry,"version_observations":[]}
     if a.plan_only:
         r.update(classification="SOURCE_CONSISTENT_ONLY",oracleSatisfied=False)
         a.out.write_text(json.dumps(r,indent=2,sort_keys=True)+"\n")
@@ -166,20 +212,31 @@ def main():
         check(not c.vm_rows(name),"preexisting vm")
         for path in (stage,sysvol,*slots.values()):check(not c.dataset(path),"preexisting storage")
         r["checks"].append("observed_exact_target_and_absent_owned_namespace")
+        c.phase="create_stage"
         c.call("pool.dataset.create",[{"name":stage,"type":"FILESYSTEM","exec":"OFF","share_type":"GENERIC"}])
         remote="/mnt/"+stage+"/"
-        c.upload(artifact,remote+"system.qcow2")
+        for i,(art,tag,manifest,rel) in enumerate(releases,1):
+            c.phase="upload_system_v"+str(i)
+            c.upload(art,remote+"system"+str(i)+".qcow2")
+            r["checks"].append(c.phase+"_verified_size")
         for k,path in slots.items():
+            c.phase="upload_"+k
             c.upload(d/(k+".raw"),remote+k+".raw")
+            c.phase="create_"+k
             c.call("pool.dataset.create",[{"name":path,"type":"VOLUME","volsize":spec[k]["size"],"sparse":True}])
-            c.job(c.call("vm.device.convert",[{"source":remote+k+".raw","destination":"/dev/zvol/"+path}]))
+            c.phase="convert_"+k
+            c.job(c.call("vm.device.convert",[{"source":remote+k+".raw","destination":"/dev/zvol/"+path}]),"vm.device.convert")
         check(all(c.dataset(path) for path in slots.values()),"retained creation readback")
         r["checks"].append("three_independent_retained_zvols")
-        def realize():
+        def realize(index,phase):
+            art,tag,manifest,rel=releases[index-1]
+            c.phase=phase+"_create_system"
             check(not c.vm_rows(name) and not c.dataset(sysvol),"stale plan")
             check(all(c.dataset(path) for path in slots.values()),"retained missing")
             c.call("pool.dataset.create",[{"name":sysvol,"type":"VOLUME","volsize":6*1024**3,"sparse":True}])
-            c.job(c.call("vm.device.convert",[{"source":remote+"system.qcow2","destination":"/dev/zvol/"+sysvol}]))
+            c.phase=phase+"_convert_system"
+            c.job(c.call("vm.device.convert",[{"source":remote+"system"+str(index)+".qcow2","destination":"/dev/zvol/"+sysvol}]),"vm.device.convert")
+            c.phase=phase+"_create_vm"
             vm=c.call("vm.create",[{"name":name,"description":"Disposable Foundry native VM fixture","vcpus":1,"cores":1,"threads":1,"memory":1536,"cpu_mode":"HOST-MODEL","autostart":False,"ensure_display_device":False,"time":"UTC","bootloader":"UEFI","enable_secure_boot":False,"suspend_on_snapshot":False,"shutdown_timeout":45}])["id"]
             paths=[sysvol,*slots.values()]
             for i,path in enumerate(paths):
@@ -190,7 +247,8 @@ def main():
             check(bindings()==sorted("/dev/zvol/"+p for p in paths),"native binding readback")
             check(c.status(vm)=="STOPPED","unexpected initial vm state")
             c.call("vm.start",[vm,{"overcommit":False}]);c.wait_state(vm,"RUNNING")
-            boot=c.console(vm,nonce)
+            c.phase=phase+"_console"
+            boot=c.console(vm,nonce,tag)
             check(boot not in r["boot_ids"],"fresh boot required");r["boot_ids"].append(boot)
             r["checks"].append("guest_console_locked_retained_full_bytes")
             # The management DDP session is idle while observing the separate console.
@@ -200,16 +258,27 @@ def main():
             check(len(rows)==1 and rows[0]["id"]==vm,"post-console VM identity")
             check(c.status(vm)=="RUNNING" and bindings()==sorted("/dev/zvol/"+p for p in paths),"repeat observation mismatch")
             r["checks"].append("running_binding_repeat_observation")
+            r["version_observations"].append({"phase":phase,"tag":tag,"digest":manifest,"system_sha256":rel["envelope"]["artifact"]["sha256"],"boot_id":boot})
+            if registry and phase=="update":
+                c.phase="same_digest_repeat_observation"
+                check(c.console(vm,nonce,tag)==boot,"same admitted version changed boot")
+                c.refresh("after-noop-console")
+                check(len(c.vm_rows(name))==1 and c.vm_rows(name)[0]["id"]==vm and c.status(vm)=="RUNNING" and bindings()==sorted("/dev/zvol/"+p for p in paths),"same digest repeat observation")
+                r["checks"].append("same_digest_noop_observed_without_mutation")
+            c.phase=phase+"_stop"
             c.call("vm.stop",[vm,{"force":False,"force_after_timeout":False}]);c.wait_state(vm,"STOPPED")
+            c.phase=phase+"_retire"
             c.call("vm.delete",[vm,{"zvols":False,"force":False}])
             check(not c.vm_rows(name),"vm removal readback")
             check(c.dataset(sysvol) and all(c.dataset(path) for path in slots.values()),"associated deletion violated retention")
             c.call("pool.dataset.delete",[sysvol,{"recursive":False,"force":False}])
             check(not c.dataset(sysvol),"owned SYSTEM cleanup")
             r["checks"].append("retire_vm_retain_all_three_slots")
-        realize();realize()
+        realize(1,"install");realize(2 if registry else 1,"update")
+        if registry:realize(1,"rollback")
         r["checks"].append("replacement_fresh_boot_retained_full_bytes")
         check(not c.vm_rows(name),"vm still exists")
+        c.phase="owned_cleanup"
         for path in slots.values():c.call("pool.dataset.delete",[path,{"recursive":False,"force":False}])
         c.call("pool.dataset.delete",[stage,{"recursive":False,"force":False}])
         check(not any(c.dataset(path) for path in (stage,sysvol,*slots.values())),"native residue")
@@ -220,6 +289,8 @@ def main():
         # No blind retry: outer lab disposes its own synthetic instance.
     finally:
         if c:
+            r["last_phase"]=c.phase
+            r["native_job_failure"]=c.job_failure
             r["management_session_refreshes"]=c.refreshes
             r["ambiguous_mutation"]=c.ambiguous_method
             r["reconcile_required"]=c.ambiguous_method is not None
