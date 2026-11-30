@@ -74,7 +74,7 @@ r={}
 for role in ("server","client"):
     lines=(d/f"{role}.txt").read_text().splitlines()
     metrics=[json.loads(x.removeprefix("FDY_LOAD METRIC ")) for x in lines if x.startswith("FDY_LOAD METRIC ")]
-    r[role]={"passed": "FDY_LOAD RESULT PASS" in lines,"samples":metrics,"last_phase":next((x for x in reversed(lines) if x.startswith("FDY_LOAD PHASE ")),None)}
+    r[role]={"passed": "FDY_LOAD RESULT PASS" in lines and f"FDY_LOAD PASS {role}-payload" in lines,"payload_oracle": f"FDY_LOAD PASS {role}-payload" in lines,"samples":metrics,"last_phase":next((x for x in reversed(lines) if x.startswith("FDY_LOAD PHASE ")),None)}
 expected={f"{kind}-{n}" for kind in ("seqwrite","seqread","randrw") for n in (1,2,4)}
 ok=int(sys.argv[3])==int(sys.argv[4])==0 and all(x["passed"] and {y["scenario"] for y in x["samples"]}==expected and len(x["samples"])==len(expected) for x in r.values())
 receipt={"protocol":sys.argv[2],"classification":"EXECUTED_PASSED" if ok else "EXECUTED_FAILED","scope":"two independent Debian guests, isolated virtual Ethernet, bounded buffered/fsync stress; not physical, WAN, power, secure transport parity or product qualification", "roles":r}

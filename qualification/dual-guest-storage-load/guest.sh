@@ -20,7 +20,7 @@ init=iqn.2026-01.example.fixture:client
 published=0
 retire(){
   local ok=0
-  if mountpoint -q "$w/data"; then timeout -k 5s 20s umount "$w/data" || ok=1; fi
+  if [[ "$role" = client ]] && mountpoint -q "$w/data"; then timeout -k 5s 20s umount "$w/data" || { say "PHASE client-unmount-failed"; ok=1; }; fi
   if [[ "$role" = client && "$mode" = iscsi ]]; then
     if iscsiadm -m session 2>/dev/null | grep -Fq "$iqn"; then timeout -k 5s 20s iscsiadm -m node -T "$iqn" -p "$portal" --logout >/dev/null || ok=1; fi
     iscsiadm -m node -T "$iqn" -p "$portal" -o delete >/dev/null 2>&1 || true
@@ -41,9 +41,19 @@ assert not any(s.name=="fdy_load" for s in r.storage_objects)
 PY
         ;;
       smb) if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; pid=""; fi;;
-      nfs) exportfs -u "192.0.2.2:$w/data" || ok=1; rpc.nfsd 0 || ok=1; if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; pid=""; fi;;
+      nfs)
+        say "PHASE nfs-withdraw-export"
+        exportfs -u "192.0.2.2:$w/data" || { say "PHASE nfs-unexport-failed"; ok=1; }
+        say "PHASE nfs-stop-server"
+        rpc.nfsd 0 || { say "PHASE nfs-stop-failed"; ok=1; }
+        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; pid=""; fi
+        ;;
     esac
     published=0
+  fi
+  if [[ "$role" = server ]] && mountpoint -q "$w/data"; then
+    say "PHASE server-unmount"
+    timeout -k 5s 20s umount "$w/data" || { say "PHASE server-unmount-failed"; ok=1; }
   fi
   return "$ok"
 }
@@ -153,9 +163,11 @@ EOF
   esac
   stage serving
   python3 "$w/measure.py" server "$nic" "$dev" "$w/data"
-  stage verify-server
+  stage withdraw-server
   retire
+  stage verify-server-remount
   mount -t ext4 "$dev" "$w/data"
+  stage verify-server-hash
   python3 "$w/measure.py" verify "$nic" "$dev" "$w/data"
   say "PASS server-payload"
 else
