@@ -90,7 +90,13 @@ def main():
                 devices=c.call("vm.device.query",[[["vm","=",vm]]])
                 return sorted(x["attributes"]["path"] for x in devices if x["attributes"]["dtype"]=="DISK")
             def explicit_ro_refusal(e):
-                return expected=="on" and re.search(r"read.only|EROFS|permission denied",str(e),re.I) is not None
+                if expected!="on":return False
+                detail=str(e)
+                if re.search(r"read.only|EROFS",detail,re.I):
+                    o["refusal_category"]="EXPLICIT_READONLY";return True
+                if target in detail and re.search(r"permission denied|EACCES",detail,re.I):
+                    o["refusal_category"]="EXACT_CLONE_ACCESS_DENIED";return True
+                return False
             c.phase=key+"_attach"
             try:
                 c.call("vm.device.create",[{"vm":vm,"attributes":{"dtype":"DISK","type":"VIRTIO","path":target,"create_zvol":False},"order":200}])
