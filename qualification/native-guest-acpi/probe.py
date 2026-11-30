@@ -10,9 +10,11 @@ assert d.parent==pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
 assert out.parent==d.parent
 release=json.loads((d/"registry-replay.json").read_text())
 spec=json.loads((d/"fixture-retained.json").read_text())
-v=release["versions"][0]
-assert v["digest"]=="sha256:1d59a701cc9790e14dd8bdb576b35c87a8eaeb6224e9f4228cc4a7b591e93cab"
-image=d/"v1/system.qcow2"
+i=int(sys.argv[3]); assert i in (1,2)
+assert release["source_sha"]=="5a91bac3795813f5b73ae1282e99cb31c791c8fb"
+v=release["versions"][i-1]
+assert v["digest"]==("sha256:566fb918f52e7fe7ec2a40b9df7c27453f04e74f3f1af9deaca82a0d1eb926d4","sha256:e06147721fb7fb11ebf7f7e46b0fb6946685b121018ef1171e184d90cc872303")[i-1]
+image=d/f"v{i}/system.qcow2"
 def sha(p):
     with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 def retained():
@@ -21,14 +23,14 @@ assert "sha256:"+sha(image)==v["system_sha256"] and retained()
 out.mkdir(exist_ok=True)
 report={"scope":"public synthetic exact-image direct QEMU ACPI diagnostic only","release":v,"classification":"INCOMPLETE","events":[]}
 pkgs={}
-for line in (d/"v1/packages.tsv").read_text().splitlines():
+for line in (d/f"v{i}/packages.tsv").read_text().splitlines():
     cols=line.split("\t")
     if len(cols)>=2:pkgs[cols[0]]=cols[1]
 report["package_census"]={k:pkgs.get(k) for k in ("systemd","systemd-sysv","libpam-systemd","dbus","dbus-daemon","dbus-broker","acpid")}
-overlay=d/"acpi-overlay.qcow2"
-sock=d/"acpi.qmp"
-serial=d/"acpi.serial"
-vars=d/"acpi-vars.fd"
+overlay=d/f"acpi-{i}-overlay.qcow2"
+sock=d/f"acpi-{i}.qmp"
+serial=d/f"acpi-{i}.serial"
+vars=d/f"acpi-{i}-vars.fd"
 proc=None
 s=None
 try:
@@ -44,7 +46,7 @@ try:
         args+=["-drive",f"file={d/(k+'.raw')},format=raw,if=virtio,readonly=on"]
     proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     deadline=time.monotonic()+240
-    marker=re.compile(rb"FDY_OCI fdy46425858935\.1 "+re.escape(v["tag"].encode())+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
+    marker=re.compile(rb"FDY_OCI fdy46445267839\.1 "+re.escape(v["tag"].encode())+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
     while time.monotonic()<deadline and proc.poll() is None:
         m=marker.search(serial.read_bytes()[-262144:]) if serial.exists() else None
         if m:
