@@ -95,7 +95,7 @@ def scenario(root,mode,run):
             "--service-type=exec","--uid="+pwd.getpwuid(os.getuid()).pw_name,
             "--property=MemoryMax=67108864","--property=MemorySwapMax=0",
             "--property=TasksMax=16","--property=CPUQuota=50%","--property=RuntimeMaxSec=35s",
-            "--property=OOMPolicy=continue","--property=MemoryOOMGroup=no",
+            "--property=OOMPolicy=continue",
             "--property=KillMode=control-group","--property=NoNewPrivileges=yes",
             sys.executable,str(SCRIPT),"worker",str(path),mode)
         require(prop(unit,"Description")==desc,"unit identity")
@@ -149,6 +149,20 @@ def scenario(root,mode,run):
         rec["classification"]="EXECUTED_PASSED"
     except Exception as e:
         rec["failure_class"]=type(e).__name__
+        if isinstance(e,subprocess.CalledProcessError):
+            # Preserve a bounded, typed failure category, never arbitrary command
+            # arguments, environment, paths, or raw command output.
+            err=(e.stderr or "").lower()
+            rec["command_returncode"]=e.returncode
+            categories={"unknown_property":("unknown property","unknown assignment","cannot set property"),
+                        "permission":("permission denied","access denied","authentication"),
+                        "unit_exists":("already exists","already loaded"),
+                        "exec":("failed to execute","failed at step exec","executable"),
+                        "resource":("resource temporarily unavailable","no space left"),
+                        "manager":("failed to connect to bus","connection refused")}
+            rec["command_error_categories"]=[k for k,terms in categories.items() if any(t in err for t in terms)] or ["unclassified"]
+            names=("MemoryMax","MemorySwapMax","TasksMax","CPUQuota","RuntimeMaxSec","OOMPolicy","KillMode","NoNewPrivileges")
+            rec["known_property_mentions"]=[k for k in names if k.lower() in err]
         if isinstance(e,(ValueError,TimeoutError)):rec["failure_label"]=str(e)
     finally:
         owned=prop(unit,"Description")==desc
