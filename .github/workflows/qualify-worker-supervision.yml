@@ -1,0 +1,37 @@
+name: Public bounded worker supervision donor
+on:
+  pull_request:
+    paths:
+      - 'qualification/worker-supervision/**'
+      - '.github/workflows/qualify-worker-supervision.yml'
+permissions:
+  contents: read
+jobs:
+  supervise:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/worker-supervision-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact public source and cgroup v2
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo -n true
+          python3 -m py_compile qualification/worker-supervision/probe.py
+      - name: Real isolated worker OOM and heartbeat-progress observations
+        run: python3 qualification/worker-supervision/probe.py "$RUNNER_TEMP/worker-supervision"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: worker-supervision-receipt
+          path: ${{ runner.temp }}/worker-supervision/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
