@@ -25,16 +25,13 @@ mkfs.ext4 -F -q -d "$work/contents" "$work/protected.raw"
 truncate -s 16M "$work/control.raw"
 sha256sum "$work/protected.raw" | cut -d' ' -f1 > "$out/protected-before.sha256"
 sha256sum "$work/control.raw" | cut -d' ' -f1 > "$out/control-before.sha256"
-# Explicit firmware and a local-only DHCP-capable virtual NIC. The user-mode
-# network is restricted: no guest access to host or external network.
-cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
+# Use the initial-build BIOS/virtio boot topology already exercised with
+# this exact Debian cloud base. UEFI is qualified in the separate native lane.
+# Retain restricted user-mode DHCP: no guest access to host or external network.
 touch "$work/serial.log" "$work/receipt-uart.log"
 set +e
-timeout -k 15s 300s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
- -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
- -drive "if=pflash,format=raw,file=$work/vars.fd" \
- -drive "file=$work/guest.qcow2,format=qcow2,if=none,id=system" \
- -device virtio-blk-pci,drive=system,bootindex=1 \
+timeout -k 15s 420s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
+ -drive "file=$work/guest.qcow2,format=qcow2,if=virtio" \
  -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
  -drive "file=$work/protected.raw,format=raw,if=none,id=protected,readonly=on" \
  -device virtio-blk-pci,drive=protected,serial=FDY_READONLY \
@@ -68,7 +65,14 @@ serial=(w/'serial.log').read_bytes()[-2*1024*1024:].decode('utf-8','replace')
 low=serial.lower()
 boot={'serial_nonempty':bool(serial),
       'uefi_observed':any(x in low for x in ('bdsdxe','uefi','edk ii')),
+      'firmware_path':'bios-virtio-initial-build',
       'kernel_observed':'linux version' in low,
+      'initramfs_observed':any(x in low for x in ('run /init as init process','unpacking initramfs','initramfs')),
+      'root_mount_observed':any(x in low for x in ('mounted filesystem','vfs: mounted root','mounted root')),
+      'root_mount_failure':any(x in low for x in ('unable to mount root','waiting for root device','gave up waiting for root file system','alert! uuid=','cannot open root device')),
+      'kernel_panic':'kernel panic' in low,
+      'systemd_observed':any(x in low for x in ('systemd[1]','systemd 257','welcome to debian')),
+      'seed_observed':any(x in low for x in ('nocloud','cidata')),
       'cloud_init_observed':'cloud-init' in low,
       'cloud_final_observed':any(x in low for x in ('cloud-final.service','cloud-init: final','cloud-init v.')) and 'finished at' in low,
       'userdata_entered':'FDY_RO_BOOT USERDATA_ENTERED' in serial,
