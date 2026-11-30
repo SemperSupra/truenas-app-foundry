@@ -13,20 +13,25 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-storage-substrate:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-vm-storage-substrate-20261130') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/rdte/native-vm-storage-substrate-20261130'))
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: fe90bcb5aa3fcc023587edc0217dbc7ad5c8ebda
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
           path: .rdte-ghcr-producer
           persist-credentials: false
       - name: Source and runner admission
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
           test -c /dev/kvm
           sudo -n test -r /dev/kvm
           sudo -n test -w /dev/kvm

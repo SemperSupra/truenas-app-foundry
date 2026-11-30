@@ -136,9 +136,9 @@ def main():
     registry=json.loads(registry_path.read_text()) if registry_path.is_file() else None
     if registry:
         check(not a.plan_only,"registry input requires live fixture lab")
-        check(registry["schema"]=="public-native-registry-replay/v1" and registry["source_sha"]=="fe90bcb5aa3fcc023587edc0217dbc7ad5c8ebda","exact public producer")
+        check(registry["schema"]=="public-native-registry-replay/v1" and registry["source_sha"]=="5a91bac3795813f5b73ae1282e99cb31c791c8fb","exact public producer")
         check(registry["repository"]=="ghcr.io/sempersupra/foundry-native-vm-fixture","fixed registry namespace")
-        nonce="fdy46425858935.1"
+        nonce="fdy46445267839.1"
         replay=None
         run_nonce="fdy"+os.environ["GITHUB_RUN_ID"]
         check(re.fullmatch(r"fdy[0-9]+",run_nonce),"run scope")
@@ -148,7 +148,7 @@ def main():
         spec=json.loads((d/"fixture-retained.json").read_text())
         profile=json.loads(PROFILE_PATH.read_text())
         releases=[]
-        pins=[("0.0.1-rdte.46425858935.1","sha256:1d59a701cc9790e14dd8bdb576b35c87a8eaeb6224e9f4228cc4a7b591e93cab","sha256:b461f61f3e270c693116af5068ffc257f0475d1ee7455406e8024353e586b347"),("0.0.2-rdte.46425858935.1","sha256:0101cfe62942756a9051d6d8594c15fd34b7d29ddf63a15d814993a4f934b790","sha256:b2c86fb930213f1e28ddbfa52d20da59542db37d3723cde6e740defdc5992d76")]
+        pins=[("0.0.1-rdte.46445267839.1","sha256:566fb918f52e7fe7ec2a40b9df7c27453f04e74f3f1af9deaca82a0d1eb926d4","sha256:dbf20c3b1a42d8491ec206435abc43cc31cf953f3c891af1893402592d2c226b"),("0.0.2-rdte.46445267839.1","sha256:e06147721fb7fb11ebf7f7e46b0fb6946685b121018ef1171e184d90cc872303","sha256:f69e0c3debf2d204b1f7742e03940999e73fc1a8205a80559a67409c5af5cce5")]
         check(len(registry["versions"])==2,"two pinned releases")
         for i,(tag,manifest,disk) in enumerate(pins,1):
             item=registry["versions"][i-1]
