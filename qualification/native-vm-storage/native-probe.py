@@ -14,7 +14,7 @@ READ_ONLY=frozenset({"system.version","core.get_methods","core.get_jobs","filesy
 class Native:
     def __init__(self,a,pw):
         self.a=a;self.pw=pw;self.seq=0;self.method="connect"
-        self.ws=None;self.refreshes=[];self.ambiguous_method=None;self.job_failure=None;self.phase="connect";self.conversion_observations=[]
+        self.ws=None;self.refreshes=[];self.ambiguous_method=None;self.job_failure=None;self.phase="connect";self.conversion_observations=[];self.console_observations=[]
         self._connect()
     def _raw(self,method,params):
         self.method=method;self.seq+=1
@@ -151,6 +151,20 @@ class Native:
         # Never replay an issuance or attach after an ambiguous transport loss.
         self.method="vm.console.token_session"
         issuer=None;shell=None
+        obs={"phase":self.phase,"vm_id":vm,"token_issued":False,"connected":False,
+             "marker_observed":False,"detach_sent":False,"server_close_observed":False,
+             "result":"FAILED","category":"UNCLASSIFIED"}
+        self.console_observations.append(obs)
+        def frame():
+            b1,b2=shell._read_exact(2)
+            op=b1&15;n=b2&127
+            if n==126:n=struct.unpack("!H",shell._read_exact(2))[0]
+            if n==127:n=struct.unpack("!Q",shell._read_exact(8))[0]
+            check(n<=1024*1024,"bounded console frame")
+            mask=shell._read_exact(4) if b2&128 else None
+            data=shell._read_exact(n)
+            if mask:data=bytes(b^mask[i%4] for i,b in enumerate(data))
+            return op,data
         try:
             issuer=Native(self.a,self.pw)
             self.method="auth.generate_token"
@@ -159,6 +173,7 @@ class Native:
             except (EOFError,OSError):
                 self.ambiguous_method="auth.generate_token"
                 raise
+            obs["token_issued"]=True
             self.method="vm.console"
             self.refreshes.append("independent-single-use-console-token")
             shell=WebSocket(self.a.host,self.a.port,path="/websocket/shell",timeout=5,tls=self.a.tls)
@@ -167,23 +182,53 @@ class Native:
             pattern=re.compile(prefix+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
             buf=bytearray();deadline=time.monotonic()+240
             while time.monotonic()<deadline:
-                try:b1,b2=shell._read_exact(2)
+                try:op,data=frame()
                 except TimeoutError:continue
-                op=b1&15;n=b2&127
-                if n==126:n=struct.unpack("!H",shell._read_exact(2))[0]
-                if n==127:n=struct.unpack("!Q",shell._read_exact(8))[0]
-                check(n<=1024*1024,"bounded console frame")
-                mask=shell._read_exact(4) if b2&128 else None
-                data=shell._read_exact(n)
-                if mask:data=bytes(b^mask[i%4] for i,b in enumerate(data))
-                if op==8:raise EOFError("console closed")
+                if op==8:
+                    obs["category"]="CLOSED_BEFORE_MARKER"
+                    raise EOFError("console closed")
                 if op==9:shell._send_frame(10,data);continue
+                if op==1:
+                    try:message=json.loads(data)
+                    except (ValueError,UnicodeError):continue
+                    if isinstance(message,dict) and message.get("msg")=="connected":
+                        obs["connected"]=True
+                    if isinstance(message,dict) and message.get("msg")=="failed":
+                        obs["category"]="SHELL_AUTH_REFUSED"
+                        raise ValueError("shell authentication refused")
                 if op==2:
                     buf.extend(data)
                     if len(buf)>65536:del buf[:-65536]
+                    if b"active console session" in buf.lower():
+                        obs["category"]="VIRSH_CONSOLE_BUSY"
+                        raise ValueError("native console already attached")
                     match=pattern.search(buf)
-                    if match:return match.group(1).decode()
+                    if match:
+                        obs["marker_observed"]=True
+                        boot=match.group(1).decode()
+                        # TrueNAS 25.10.7 starts an ordinary virsh console without
+                        # --force. Exit that client using its default Ctrl-] escape
+                        # rather than racing asynchronous websocket worker cleanup.
+                        self.method="vm.console.detach"
+                        shell._send_frame(2,b"\x1d")
+                        obs["detach_sent"]=True
+                        detach_deadline=time.monotonic()+30
+                        while time.monotonic()<detach_deadline:
+                            try:op,data=frame()
+                            except TimeoutError:continue
+                            if op==9:shell._send_frame(10,data);continue
+                            if op==8:
+                                obs["server_close_observed"]=True
+                                obs["result"]="SUCCESS";obs["category"]="NONE"
+                                return boot
+                        obs["category"]="DETACH_CLOSE_TIMEOUT"
+                        raise TimeoutError("native console detach not confirmed")
+            obs["category"]="MARKER_TIMEOUT"
             raise TimeoutError("retained locked guest nonce absent")
+        except (EOFError,OSError) as exc:
+            if obs["category"]=="UNCLASSIFIED":
+                obs["category"]="TRANSPORT_LOST_AFTER_DETACH" if obs["detach_sent"] else ("TRANSPORT_LOST_BEFORE_MARKER" if obs["token_issued"] else "TOKEN_SESSION_TRANSPORT_LOST")
+            raise
         finally:
             try:
                 if shell is not None:shell.close()
@@ -358,6 +403,7 @@ def main():
             r["native_job_failure"]=c.job_failure
             r["conversion_observations"]=c.conversion_observations
             r["management_session_refreshes"]=c.refreshes
+            r["console_observations"]=c.console_observations
             r["ambiguous_mutation"]=c.ambiguous_method
             r["reconcile_required"]=c.ambiguous_method is not None
             try:

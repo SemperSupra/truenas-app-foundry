@@ -8,7 +8,7 @@ class TransportTests(unittest.TestCase):
     def client(self):
         c=object.__new__(p.Native)
         c.a=types.SimpleNamespace(host="127.0.0.1",port=1,tls=False);c.pw="fixture-only"
-        c.seq=0;c.ws=Mock();c.refreshes=[];c.ambiguous_method=None;c.job_failure=None;c.phase="upload_system_v1";c.conversion_observations=[]
+        c.seq=0;c.ws=Mock();c.refreshes=[];c.ambiguous_method=None;c.job_failure=None;c.phase="upload_system_v1";c.conversion_observations=[];c.console_observations=[]
         return c
     def test_read_only_eof_reconnects_once(self):
         c=self.client();c.refresh=Mock()
@@ -56,15 +56,37 @@ class TransportTests(unittest.TestCase):
         c=self.client();original=c.ws
         issuer=Mock();issuer.call.return_value="fixture-token"
         shell=Mock();frame=b"FDY_OCI nonce version 01234567-1234-1234-1234-012345678901 RETAINED LOCKED"
-        shell._read_exact.side_effect=[bytes([130,len(frame)]),frame]
+        shell._read_exact.side_effect=[bytes([130,len(frame)]),frame,bytes([136,0]),b""]
         with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket",return_value=shell):
             self.assertEqual(c.console(17,"nonce","version"),"01234567-1234-1234-1234-012345678901")
         create.assert_called_once_with(c.a,c.pw)
         issuer.call.assert_called_once_with("auth.generate_token",[300,{},False,True])
         shell.send_json.assert_called_once_with({"token":"fixture-token","options":{"vm_id":17}})
+        shell._send_frame.assert_called_once_with(2,b"\x1d")
+        self.assertTrue(c.console_observations[0]["server_close_observed"])
+        self.assertEqual(c.console_observations[0]["result"],"SUCCESS")
         shell.close.assert_called_once();issuer.ws.close.assert_called_once()
         original.close.assert_not_called()
         self.assertEqual(c.refreshes,["independent-single-use-console-token"])
+    def test_console_detach_eof_not_treated_as_success(self):
+        c=self.client();issuer=Mock();issuer.call.return_value="fixture-token"
+        shell=Mock();frame=b"FDY_OCI nonce version 01234567-1234-1234-1234-012345678901 RETAINED LOCKED"
+        shell._read_exact.side_effect=[bytes([130,len(frame)]),frame,EOFError()]
+        with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket",return_value=shell):
+            with self.assertRaises(EOFError):c.console(17,"nonce","version")
+        create.assert_called_once();issuer.call.assert_called_once()
+        shell._send_frame.assert_called_once_with(2,b"\x1d")
+        self.assertEqual(c.console_observations[0]["category"],"TRANSPORT_LOST_AFTER_DETACH")
+        self.assertFalse(c.console_observations[0]["server_close_observed"])
+        self.assertEqual(c.console_observations[0]["result"],"FAILED")
+    def test_console_busy_refuses_without_force_or_reattach(self):
+        c=self.client();issuer=Mock();issuer.call.return_value="fixture-token"
+        shell=Mock();frame=b"error: Active console session exists for this domain"
+        shell._read_exact.side_effect=[bytes([130,len(frame)]),frame]
+        with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket",return_value=shell):
+            with self.assertRaisesRegex(ValueError,"already attached"):c.console(17,"nonce","version")
+        create.assert_called_once();issuer.call.assert_called_once();shell._send_frame.assert_not_called()
+        self.assertEqual(c.console_observations[0]["category"],"VIRSH_CONSOLE_BUSY")
     def test_console_token_eof_never_replayed_or_attached(self):
         c=self.client();issuer=Mock();issuer.call.side_effect=EOFError()
         with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket") as shell:
