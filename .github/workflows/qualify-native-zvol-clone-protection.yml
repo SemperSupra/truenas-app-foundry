@@ -40,6 +40,7 @@ jobs:
           bash -n qualification/native-vm-storage/prepare-registry.sh
           python3 qualification/native-vm-storage/prepare-harness.py "$PWD" "$RUNNER_TEMP/native-harness"
           python3 -m py_compile qualification/native-zvol-clone-protection/probe.py
+          PYTHONPATH="$PWD:$PWD/tools/rdte/vendor/truenas-kvm/scripts" python3 qualification/native-zvol-clone-protection/test-origin.py
           bash -n qualification/native-zvol-clone-protection/{derive,guest}.sh
           sed -i 's@qualification/native-vm-storage/native-probe.py@qualification/native-zvol-clone-protection/probe.py@' "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
           grep -q 'qualification/native-zvol-clone-protection/probe.py' "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
@@ -68,6 +69,8 @@ jobs:
           assert r["classification"]=="SUPPORTED" and r["oracleSatisfied"] is True and r["native_cleanup"] is True
           assert r["clone_custody_isolation"] is True
           assert len(r["trials"])==3 and all(x["cleanup"] for x in r["trials"])
+          assert [x["key"] for x in r["clone_origin_observations"]]==["cloneprotect","clonewrite","cloneverify"]
+          assert all(x["raw_exact"] and x["parsed_exact"] for x in r["clone_origin_observations"])
           assert r["trials"][0]["classification"] in ("READONLY_ATTACH_REFUSED","READONLY_START_REFUSED","GUEST_ROOT_WRITES_DENIED_AND_BYTES_PRESERVED")
           assert r["native_guest_readonly_barrier"] == (r["trials"][0]["classification"]=="GUEST_ROOT_WRITES_DENIED_AND_BYTES_PRESERVED")
           assert all(x["classification"]=="GUEST_WRITABLE_POSITIVE_AND_BYTES_RESTORED" for x in r["trials"][1:])

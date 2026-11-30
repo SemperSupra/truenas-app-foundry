@@ -6,6 +6,17 @@ s=importlib.util.spec_from_file_location("substrate",here.parent/"native-vm-stor
 m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 m.READ_ONLY=m.READ_ONLY|{"pool.snapshot.query"}
 check=m.check
+def exact_clone_origin(row,snapshot):
+    # TrueNAS 25.10.7 pool.dataset.query normalizes string-property display
+    # value to uppercase. ZFS identifiers are case-sensitive; use both exact
+    # rawvalue and parsed representations, never a case-folded identity.
+    prop=row.get("origin")
+    check(isinstance(prop,dict),"clone origin shape")
+    raw=prop.get("rawvalue");parsed=prop.get("parsed");display=prop.get("value")
+    check(isinstance(raw,str) and isinstance(parsed,str),"clone origin type")
+    check(raw==snapshot and parsed==snapshot,"clone origin exact raw and parsed identity")
+    check(display in (snapshot,snapshot.upper()),"clone origin display consistency")
+    return {"raw_exact":True,"parsed_exact":True,"display_normalized":display!=snapshot}
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--host",required=True);p.add_argument("--port",type=int,required=True)
@@ -22,7 +33,7 @@ def main():
     derivative=json.loads((d/"clone-derivative.json").read_text())
     check(derivative["base_sha256"]=="dbf20c3b1a42d8491ec206435abc43cc31cf953f3c891af1893402592d2c226b","exact base")
     check(m.sha(image)=="sha256:"+derivative["derivative_sha256"] and m.sha(raw)=="sha256:"+spec["sha256"] and spec["size"]==33554432,"exact derivative and fixture")
-    r={"scope":"synthetic native TrueNAS zvol snapshot-clone custody experiment; no physical media or product","classification":"ORACLE_FAILURE","oracleSatisfied":False,"target":"25.10.7","derivative":derivative,"source_initial_sha256":spec["sha256"],"trials":[],"checks":[],"native_cleanup":False}
+    r={"scope":"synthetic native TrueNAS zvol snapshot-clone custody experiment; no physical media or product","classification":"ORACLE_FAILURE","oracleSatisfied":False,"target":"25.10.7","derivative":derivative,"source_initial_sha256":spec["sha256"],"trials":[],"checks":[],"clone_origin_observations":[],"native_cleanup":False}
     c=None
     try:
         c=m.Native(a,a.password_file.read_text().strip())
@@ -65,7 +76,9 @@ def main():
             path=clones[key]
             check(not c.dataset(path),"clone already exists")
             check(c.call("pool.snapshot.clone",[{"snapshot":snapshot,"dataset_dst":path,"dataset_properties":{"readonly":expected}}]) is True,"clone create result")
-            row=ro(path,expected);check(prop(row,"origin")==snapshot,"clone origin")
+            row=ro(path,expected)
+            evidence=exact_clone_origin(row,snapshot)
+            r["clone_origin_observations"].append({"key":key,**evidence})
             check(row["volsize"]["parsed"]==spec["size"],"clone size")
             return path
         def trial(key,snapshot,expected):
@@ -125,7 +138,7 @@ def main():
             c.phase=key+"_retire"
             owned_vm(vm);check(c.status(vm)=="STOPPED","retire requires stopped")
             c.call("vm.delete",[vm,{"zvols":False,"force":False}]);check(not c.vm_rows(run),"VM removal readback")
-            ro(source,"on");ro(path,expected);check(snap(snaps[0])["createtxg"]==baseline,"source snapshot drift")
+            ro(source,"on");exact_clone_origin(ro(path,expected),snapshot);check(snap(snaps[0])["createtxg"]==baseline,"source snapshot drift")
             c.call("pool.dataset.delete",[path,{"recursive":False,"force":False}]);check(not c.dataset(path),"clone residue")
             o["cleanup"]=True
         trial("cloneprotect",snaps[0],"on")
