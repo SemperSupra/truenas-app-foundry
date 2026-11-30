@@ -1,0 +1,40 @@
+name: Public QEMU external read-only block barrier
+on:
+  pull_request:
+    paths:
+      - 'qualification/qemu-external-ro/**'
+      - '.github/workflows/qemu-external-ro.yml'
+permissions:
+  contents: read
+jobs:
+  external-ro:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/qemu-external-readonly-barrier-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and public runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/qemu-external-ro/guest.sh qualification/qemu-external-ro/run.sh
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso e2fsprogs
+      - name: Actual disposable guest root write denial and host byte contrast
+        run: bash qualification/qemu-external-ro/run.sh "$RUNNER_TEMP/external-ro-receipt"
+      - name: Retain bounded synthetic receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: external-ro-receipt
+          path: ${{ runner.temp }}/external-ro-receipt/
+          if-no-files-found: warn
+          retention-days: 7
