@@ -52,6 +52,26 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"exact release"):c.refresh("after-console")
         old.close.assert_called_once()
         self.assertEqual(c.refreshes,[])
+    def test_console_independent_single_use_issuer(self):
+        c=self.client();original=c.ws
+        issuer=Mock();issuer.call.return_value="fixture-token"
+        shell=Mock();frame=b"FDY_OCI nonce version 01234567-1234-1234-1234-012345678901 RETAINED LOCKED"
+        shell._read_exact.side_effect=[bytes([130,len(frame)]),frame]
+        with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket",return_value=shell):
+            self.assertEqual(c.console(17,"nonce","version"),"01234567-1234-1234-1234-012345678901")
+        create.assert_called_once_with(c.a,c.pw)
+        issuer.call.assert_called_once_with("auth.generate_token",[300,{},False,True])
+        shell.send_json.assert_called_once_with({"token":"fixture-token","options":{"vm_id":17}})
+        shell.close.assert_called_once();issuer.ws.close.assert_called_once()
+        original.close.assert_not_called()
+        self.assertEqual(c.refreshes,["independent-single-use-console-token"])
+    def test_console_token_eof_never_replayed_or_attached(self):
+        c=self.client();issuer=Mock();issuer.call.side_effect=EOFError()
+        with patch.object(p,"Native",return_value=issuer) as create,patch.object(p,"WebSocket") as shell:
+            with self.assertRaises(EOFError):c.console(17,"nonce","version")
+        create.assert_called_once();issuer.call.assert_called_once();shell.assert_not_called()
+        issuer.ws.close.assert_called_once();c.ws.close.assert_not_called()
+        self.assertEqual(c.ambiguous_method,"auth.generate_token")
     def conversion_fixture(self,choices,source_size=4096):
         c=self.client();c.phase="convert_dataa"
         src="/mnt/rdtepool/fdy123stage/dataa.raw";path="rdtepool/fdy123dataa"

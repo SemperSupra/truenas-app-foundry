@@ -146,10 +146,22 @@ class Native:
             time.sleep(1)
         raise TimeoutError("vm state transition")
     def console(self,vm,nonce,version=None):
-        self.method="vm.console"
-        token=self.call("auth.generate_token",[300,{},False])
-        shell=WebSocket(self.a.host,self.a.port,path="/websocket/shell",timeout=5,tls=self.a.tls)
+        # A shell token is issued exactly once on a fresh, independent
+        # authenticated session. Keep its issuer alive until shell closure.
+        # Never replay an issuance or attach after an ambiguous transport loss.
+        self.method="vm.console.token_session"
+        issuer=None;shell=None
         try:
+            issuer=Native(self.a,self.pw)
+            self.method="auth.generate_token"
+            try:
+                token=issuer.call("auth.generate_token",[300,{},False,True])
+            except (EOFError,OSError):
+                self.ambiguous_method="auth.generate_token"
+                raise
+            self.method="vm.console"
+            self.refreshes.append("independent-single-use-console-token")
+            shell=WebSocket(self.a.host,self.a.port,path="/websocket/shell",timeout=5,tls=self.a.tls)
             shell.send_json({"token":token,"options":{"vm_id":vm}})
             prefix=(rb"FDY_OCI "+re.escape(nonce.encode())+b" "+re.escape(version.encode())) if version else (rb"FOUNDRY_FIXTURE "+re.escape(nonce.encode()))
             pattern=re.compile(prefix+rb" ([0-9a-f-]{36}) RETAINED LOCKED")
@@ -172,7 +184,11 @@ class Native:
                     match=pattern.search(buf)
                     if match:return match.group(1).decode()
             raise TimeoutError("retained locked guest nonce absent")
-        finally:shell.close()
+        finally:
+            try:
+                if shell is not None:shell.close()
+            finally:
+                if issuer is not None and issuer.ws is not None:issuer.ws.close()
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--host",required=True);p.add_argument("--port",type=int,required=True)
