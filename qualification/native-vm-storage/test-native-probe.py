@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic transport-boundary regression tests; no native target."""
-import importlib.util,pathlib,types,unittest
+import importlib.util,os,pathlib,types,unittest
 from unittest.mock import Mock,patch
 spec=importlib.util.spec_from_file_location("probe",pathlib.Path(__file__).with_name("native-probe.py"))
 p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
@@ -8,7 +8,7 @@ class TransportTests(unittest.TestCase):
     def client(self):
         c=object.__new__(p.Native)
         c.a=types.SimpleNamespace(host="127.0.0.1",port=1,tls=False);c.pw="fixture-only"
-        c.seq=0;c.ws=Mock();c.refreshes=[];c.ambiguous_method=None;c.job_failure=None;c.phase="upload_system_v1"
+        c.seq=0;c.ws=Mock();c.refreshes=[];c.ambiguous_method=None;c.job_failure=None;c.phase="upload_system_v1";c.conversion_observations=[]
         return c
     def test_read_only_eof_reconnects_once(self):
         c=self.client();c.refresh=Mock()
@@ -52,4 +52,49 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"exact release"):c.refresh("after-console")
         old.close.assert_called_once()
         self.assertEqual(c.refreshes,[])
+    def conversion_fixture(self,choices,source_size=4096):
+        c=self.client();c.phase="convert_dataa"
+        src="/mnt/rdtepool/fdy123stage/dataa.raw";path="rdtepool/fdy123dataa"
+        dest="/dev/zvol/"+path; pending=iter(choices)
+        def rpc(method,args):
+            if method=="filesystem.stat":return {"type":"FILE","realpath":src,"size":source_size}
+            if method=="pool.dataset.query":return [{"id":path,"type":"VOLUME","volsize":{"parsed":4096}}]
+            if method=="vm.device.disk_choices":return next(pending)
+            if method=="vm.device.convert":return 23
+            raise AssertionError(method)
+        c.call=Mock(side_effect=rpc);c.job=Mock(return_value=True)
+        return c,src,path,dest
+    @patch.dict(os.environ,{"GITHUB_RUN_ID":"123"})
+    def test_device_publication_lag_waits_without_replaying_mutation(self):
+        dest="/dev/zvol/rdtepool/fdy123dataa"
+        c,src,path,_=self.conversion_fixture([{}, {}, {dest:"rdtepool/fdy123dataa"}])
+        with patch.object(p.time,"sleep") as pause:c.convert_owned(src,path,4096,4096,3)
+        self.assertEqual(pause.call_count,2)
+        self.assertEqual([x.args for x in c.call.call_args_list if x.args[0]=="vm.device.convert"],[("vm.device.convert",[{"source":src,"destination":dest}])])
+        c.job.assert_called_once_with(23,"vm.device.convert")
+        self.assertEqual(c.conversion_observations[0]["missing_device_observations"],2)
+    @patch.dict(os.environ,{"GITHUB_RUN_ID":"123"})
+    def test_missing_device_never_dispatches(self):
+        c,src,path,_=self.conversion_fixture([{},{}])
+        with patch.object(p.time,"sleep"),self.assertRaisesRegex(TimeoutError,"not observable"):c.convert_owned(src,path,4096,4096,2)
+        self.assertFalse(any(x.args[0]=="vm.device.convert" for x in c.call.call_args_list))
+        c.job.assert_not_called()
+    @patch.dict(os.environ,{"GITHUB_RUN_ID":"123"})
+    def test_wrong_device_refuses_without_mutation(self):
+        c,src,path,_=self.conversion_fixture([{"/dev/zvol/rdtepool/fdy123dataa":"rdtepool/foreign"}])
+        with self.assertRaisesRegex(ValueError,"device identity"):c.convert_owned(src,path,4096,4096,1)
+        c.job.assert_not_called()
+    @patch.dict(os.environ,{"GITHUB_RUN_ID":"123"})
+    def test_wrong_source_size_and_cross_slot_refused(self):
+        c,src,path,_=self.conversion_fixture([],source_size=1024)
+        with self.assertRaisesRegex(ValueError,"staged source identity"):c.convert_owned(src,path,4096,4096,1)
+        with self.assertRaisesRegex(ValueError,"owned conversion source"):c.convert_owned(src.replace("dataa","datab"),path,4096,4096,1)
+        c.job.assert_not_called()
+    @patch.dict(os.environ,{"GITHUB_RUN_ID":"123"})
+    def test_failed_conversion_never_replayed(self):
+        c,src,path,dest=self.conversion_fixture([{"/dev/zvol/rdtepool/fdy123dataa":"rdtepool/fdy123dataa"}])
+        c.job.side_effect=ValueError("native asynchronous job failed")
+        with self.assertRaises(ValueError):c.convert_owned(src,path,4096,4096,3)
+        self.assertEqual(sum(x.args[0]=="vm.device.convert" for x in c.call.call_args_list),1)
+        self.assertEqual(c.conversion_observations[0]["dispatches"],1)
 if __name__=="__main__":unittest.main(verbosity=2)

@@ -10,11 +10,11 @@ def sha(p):
     with open(p,"rb") as f:return "sha256:"+hashlib.file_digest(f,"sha256").hexdigest()
 def check(v,label):
     if not v:raise ValueError(label)
-READ_ONLY=frozenset({"system.version","core.get_methods","core.get_jobs","filesystem.stat","pool.dataset.query","vm.query","vm.status","vm.device.query"})
+READ_ONLY=frozenset({"system.version","core.get_methods","core.get_jobs","filesystem.stat","pool.dataset.query","vm.query","vm.status","vm.device.query","vm.device.disk_choices"})
 class Native:
     def __init__(self,a,pw):
         self.a=a;self.pw=pw;self.seq=0;self.method="connect"
-        self.ws=None;self.refreshes=[];self.ambiguous_method=None;self.job_failure=None;self.phase="connect"
+        self.ws=None;self.refreshes=[];self.ambiguous_method=None;self.job_failure=None;self.phase="connect";self.conversion_observations=[]
         self._connect()
     def _raw(self,method,params):
         self.method=method;self.seq+=1
@@ -88,6 +88,55 @@ class Native:
         self.job(job,"filesystem.put")
         stat=self.call("filesystem.stat",[remote])
         check(stat["type"]=="FILE" and stat["size"]==local.stat().st_size,"staged size mismatch")
+    def convert_owned(self,source,path,source_size,volume_size,attempts=60):
+        # The exact release validates the dataset AND its /dev/zvol node.
+        # disk_choices reads actual /dev/zvol + sysfs, not just ZFS metadata.
+        # Poll only the read-only readiness predicate; dispatch convert once.
+        check(type(attempts) is int and 1<=attempts<=60,"bounded readiness polling")
+        m=re.fullmatch(r"rdtepool/(fdy[0-9]+)(config|dataa|datab|system)",path)
+        check(m is not None,"owned conversion destination")
+        stem,slot=m.groups()
+        check(stem=="fdy"+os.environ.get("GITHUB_RUN_ID",""),"conversion run ownership")
+        allowed=([f"/mnt/rdtepool/{stem}stage/system{i}.qcow2" for i in (1,2)] if slot=="system"
+                 else [f"/mnt/rdtepool/{stem}stage/{slot}.raw"])
+        check(source in allowed,"owned conversion source")
+        check(type(source_size) is int and source_size>0 and type(volume_size) is int and volume_size>0,"conversion sizes")
+        dest="/dev/zvol/"+path
+        obs={"phase":self.phase,"dataset_observed":False,"source_observed":False,"device_observed":False,"polls":0,"missing_device_observations":0,"dispatches":0,"result":"PENDING"}
+        self.conversion_observations.append(obs)
+        def verify_source():
+            st=self.call("filesystem.stat",[source])
+            check(st.get("type")=="FILE" and st.get("realpath")==source and st.get("size")==source_size,"conversion staged source identity")
+            obs["source_observed"]=True
+        def verify_dataset():
+            rows=self.dataset(path)
+            check(len(rows)==1 and rows[0].get("id")==path and rows[0].get("type")=="VOLUME","conversion dataset identity")
+            prop=rows[0].get("volsize")
+            check(isinstance(prop,dict) and prop.get("parsed")==volume_size,"conversion dataset size")
+            obs["dataset_observed"]=True
+        verify_source()
+        for i in range(attempts):
+            obs["polls"]=i+1
+            verify_dataset()
+            choices=self.call("vm.device.disk_choices",[])
+            check(isinstance(choices,dict),"disk choice response type")
+            if dest in choices:
+                check(choices[dest]==path,"conversion device identity")
+                obs["device_observed"]=True
+                break
+            obs["missing_device_observations"]+=1
+            if i+1<attempts:time.sleep(1)
+        if not obs["device_observed"]:
+            obs["result"]="DEVICE_NOT_READY"
+            raise TimeoutError("owned zvol not observable before conversion")
+        verify_source()
+        verify_dataset()
+        obs["dispatches"]=1
+        obs["result"]="DISPATCHED"
+        jid=self.call("vm.device.convert",[{"source":source,"destination":dest}])
+        obs["job_id"]=jid if type(jid) is int else None
+        check(self.job(jid,"vm.device.convert") is True,"conversion result")
+        obs["result"]="SUCCESS"
     def dataset(self,path):return self.call("pool.dataset.query",[[["id","=",path]]])
     def vm_rows(self,name):return self.call("vm.query",[[["name","=",name]]])
     def status(self,vm):return self.call("vm.status",[vm])["state"]
@@ -207,7 +256,7 @@ def main():
         check(isinstance(methods,dict),"method census")
         for op in ("ENSURE_RUNNING","ENSURE_STOPPED","ENSURE_ABSENT"):
             check(inspect_native(profile,adapter="truenas-native-vm",version="25.10.7",observed_methods=list(methods),operation=op)["status"]=="SOURCE_COMPATIBLE_ONLY","source profile mismatch")
-        for m in ("vm.create","vm.device.create","vm.device.query","vm.device.convert","vm.status","filesystem.stat","pool.dataset.create","pool.dataset.delete"):
+        for m in ("vm.create","vm.device.create","vm.device.query","vm.device.convert","vm.device.disk_choices","vm.status","filesystem.stat","pool.dataset.create","pool.dataset.delete"):
             check(m in methods,"native capability missing "+m)
         check(not c.vm_rows(name),"preexisting vm")
         for path in (stage,sysvol,*slots.values()):check(not c.dataset(path),"preexisting storage")
@@ -225,7 +274,7 @@ def main():
             c.phase="create_"+k
             c.call("pool.dataset.create",[{"name":path,"type":"VOLUME","volsize":spec[k]["size"],"sparse":True}])
             c.phase="convert_"+k
-            c.job(c.call("vm.device.convert",[{"source":remote+k+".raw","destination":"/dev/zvol/"+path}]),"vm.device.convert")
+            c.convert_owned(remote+k+".raw",path,(d/(k+".raw")).stat().st_size,spec[k]["size"])
         check(all(c.dataset(path) for path in slots.values()),"retained creation readback")
         r["checks"].append("three_independent_retained_zvols")
         def realize(index,phase):
@@ -235,7 +284,7 @@ def main():
             check(all(c.dataset(path) for path in slots.values()),"retained missing")
             c.call("pool.dataset.create",[{"name":sysvol,"type":"VOLUME","volsize":6*1024**3,"sparse":True}])
             c.phase=phase+"_convert_system"
-            c.job(c.call("vm.device.convert",[{"source":remote+"system"+str(index)+".qcow2","destination":"/dev/zvol/"+sysvol}]),"vm.device.convert")
+            c.convert_owned(remote+"system"+str(index)+".qcow2",sysvol,art.stat().st_size,6*1024**3)
             c.phase=phase+"_create_vm"
             vm=c.call("vm.create",[{"name":name,"description":"Disposable Foundry native VM fixture","vcpus":1,"cores":1,"threads":1,"memory":1536,"cpu_mode":"HOST-MODEL","autostart":False,"ensure_display_device":False,"time":"UTC","bootloader":"UEFI","enable_secure_boot":False,"suspend_on_snapshot":False,"shutdown_timeout":45}])["id"]
             paths=[sysvol,*slots.values()]
@@ -291,6 +340,7 @@ def main():
         if c:
             r["last_phase"]=c.phase
             r["native_job_failure"]=c.job_failure
+            r["conversion_observations"]=c.conversion_observations
             r["management_session_refreshes"]=c.refreshes
             r["ambiguous_mutation"]=c.ambiguous_method
             r["reconcile_required"]=c.ambiguous_method is not None

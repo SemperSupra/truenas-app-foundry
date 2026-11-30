@@ -65,6 +65,7 @@ jobs:
           assert [x["digest"] for x in r["version_observations"]]==[r["registry_replay"]["versions"][i]["digest"] for i in (0,1,0)]
           assert "same_digest_noop_observed_without_mutation" in r["checks"]
           assert r["checks"].count("retire_vm_retain_all_three_slots")==3
+          assert len(r["conversion_observations"])==6 and all(x["result"]=="SUCCESS" and x["dispatches"]==1 and x["source_observed"] and x["dataset_observed"] and x["device_observed"] for x in r["conversion_observations"])
           assert not (p/"native-state").exists()
           print("NATIVE_GHCR_SYNTHETIC_LIFECYCLE_PASS; NOT_PRIVATE_PRODUCT_OR_SITE_ACCEPTANCE")
           PY
