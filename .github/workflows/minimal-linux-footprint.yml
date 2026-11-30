@@ -1,0 +1,35 @@
+name: Public minimal Linux package footprint census
+on:
+  pull_request:
+    paths:
+      - 'qualification/minimal-linux-footprint/**'
+      - '.github/workflows/minimal-linux-footprint.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debian-cloud, debian-full, alpine-virt, alpine-full]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate source and execute package closure census
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          bash -n qualification/minimal-linux-footprint/census.sh
+          bash qualification/minimal-linux-footprint/census.sh "$PROFILE" "$RUNNER_TEMP/census"
+      - name: Retain small nonsecret census receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: footprint-${{ matrix.profile }}
+          path: ${{ runner.temp }}/census/
+          if-no-files-found: warn
+          retention-days: 7

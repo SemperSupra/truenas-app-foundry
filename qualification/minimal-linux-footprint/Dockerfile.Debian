@@ -1,0 +1,10 @@
+ARG BASE
+FROM ${BASE}
+ARG KERNEL
+RUN set -eu; case "$KERNEL" in linux-image-amd64|linux-image-cloud-amd64) ;; *) exit 2;; esac; \
+    printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d; \
+    apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      systemd-sysv udev iproute2 ca-certificates kmod e2fsprogs mount util-linux \
+      initramfs-tools grub-efi-amd64-bin "$KERNEL" \
+      cryptsetup-bin dmsetup ntfs-3g exfatprogs samba; \
+    apt-get clean; rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d
