@@ -1,0 +1,37 @@
+name: Public upstream TCRYPT KDF comparison
+on:
+  pull_request:
+    paths:
+      - 'qualification/upstream-tcrypt-kdf/**'
+      - '.github/workflows/qualify-upstream-tcrypt-kdf.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/upstream-tcrypt-kdf-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and public build dependencies
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          bash -n qualification/upstream-tcrypt-kdf/compare.sh
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc make autoconf automake autopoint pkg-config libtool gettext libssl-dev libdevmapper-dev libpopt-dev uuid-dev libsepol-dev libjson-c-dev libssh-dev libblkid-dev libargon2-dev xz-utils
+      - name: Build exact upstream sources and compare regular-file headers
+        run: bash qualification/upstream-tcrypt-kdf/compare.sh "$RUNNER_TEMP/upstream-tcrypt-kdf"
+      - name: Retain public build and comparison evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: upstream-tcrypt-kdf-evidence
+          path: ${{ runner.temp }}/upstream-tcrypt-kdf/
+          if-no-files-found: warn
+          retention-days: 7
