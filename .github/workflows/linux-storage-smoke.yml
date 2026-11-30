@@ -1,0 +1,63 @@
+name: Public Linux storage protocol smoke
+on:
+  pull_request:
+    paths:
+      - 'qualification/linux-storage-smoke/**'
+      - '.github/workflows/linux-storage-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: legacy
+            target: legacy
+          - mode: vc-ntfs
+            target: veracrypt
+          - mode: vc-exfat
+            target: veracrypt
+          - mode: samba
+            target: base
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build disposable Debian fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipt"
+          docker pull debian:13-slim
+          docker image inspect debian:13-slim --format '{{json .RepoDigests}}' > "$RUNNER_TEMP/receipt/base-image.txt"
+          docker build --target ${{ matrix.target }} -t storage-smoke:local qualification/linux-storage-smoke
+          docker image inspect storage-smoke:local --format '{{.Id}}' > "$RUNNER_TEMP/receipt/image-id.txt"
+      - name: Execute isolated synthetic fixture
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          if [ "$MODE" != samba ]; then
+            sudo modprobe loop
+            sudo modprobe dm_mod
+            sudo modprobe dm_crypt
+            if [ "$MODE" = vc-exfat ]; then sudo modprobe exfat; fi
+            if [ "$MODE" = vc-ntfs ]; then sudo modprobe fuse; fi
+            privilege=(--privileged)
+          else
+            privilege=()
+          fi
+          docker run --rm --network none "${privilege[@]}" \
+            --mount type=bind,src="$PWD/qualification/linux-storage-smoke",dst=/fixture,readonly \
+            --mount type=bind,src="$RUNNER_TEMP/receipt",dst=/evidence \
+            --tmpfs /run:exec,nosuid,nodev,size=512m \
+            storage-smoke:local bash /fixture/smoke.sh "$MODE"
+      - name: Retain nonsecret receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-storage-${{ matrix.mode }}
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
+          retention-days: 7
