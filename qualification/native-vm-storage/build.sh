@@ -47,12 +47,13 @@ for name,mb in (("config",16),("dataa",32),("datab",48)):
 PY
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$work/seed.iso" "$work/seed"
 # Real guest boot, no listening host ports and no credentials.
+touch "$work/build.log"
 timeout 900 sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
  -drive "file=$work/build.qcow2,format=qcow2,if=virtio" \
  -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
  -nic user,model=virtio-net-pci -display none -monitor none \
  -serial "file:$work/build.log" -no-reboot
-grep -q '^FOUNDRY_BUILD_PASS' "$work/build.log"
+grep -q '^FOUNDRY_BUILD_PASS' "$work/build.log" || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
 for pkg in veracrypt-console samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
     grep -m1 -E "^$pkg[[:space:]]" "$work/build.log" || exit 1
 done > "$out/package-versions.txt"
@@ -62,7 +63,11 @@ qemu-img info --output=json "$out/system.qcow2" > "$out/image-info.json"
 sha256sum "$out/system.qcow2" | cut -d' ' -f1 > "$out/system.sha256"
 # Fresh boot of a disposable copy, not the exported SYSTEM bytes.
 qemu-img create -q -f qcow2 -F qcow2 -b "$out/system.qcow2" "$work/check.qcow2"
+touch "$work/check.log"
+cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
 sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
+ -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+ -drive "if=pflash,format=raw,file=$work/vars.fd" \
  -drive "file=$work/check.qcow2,format=qcow2,if=virtio" \
  -nic none -display none -monitor none -serial "file:$work/check.log" \
  -daemonize -pidfile "$work/check.pid"
