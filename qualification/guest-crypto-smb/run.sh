@@ -8,11 +8,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="$1"; mkdir -p "$out"
 work="$(mktemp -d "$RUNNER_TEMP/guest-composition.XXXXXX")"
 cid=""
+root_mounted=0
 export DOCKER_CONFIG="$work/registry-auth"
 mkdir -m 700 "$DOCKER_CONFIG"
 cleanup(){
   if [[ -n "$cid" ]]; then docker rm "$cid" >/dev/null 2>&1 || true; fi
   docker logout ghcr.io >/dev/null 2>&1 || true
+  if [[ "$root_mounted" = 1 ]]; then sudo -n umount "$work/root-mount" || return 1; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -48,6 +50,45 @@ assert p["partitions"][1]["start"]==133120 and p["partitions"][1]["size"]==31457
 PY
 dd if="$work/guest.raw" of="$work/root.ext4" bs=1M skip=65 count=1536 iflag=fullblock conv=sparse status=none
 test "$(stat -c %s "$work/root.ext4")" = 1610612736
+# Exact published minimal image recipe omitted explicit client/runtime packages.
+# Read the actual installed inventory before adding only needed stock dependencies
+# to the disposable offline derivative. No registry credential or host device
+# is passed to the package container; no network interface on the eventual VM.
+mkdir "$work/root-mount"
+sudo -n mount -o loop "$work/root.ext4" "$work/root-mount"
+root_mounted=1
+docker run --rm --mount "type=bind,src=$work/root-mount,dst=/target" \
+  debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+  bash -euc '
+    export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+    for p in smbclient python3 openssl; do
+      if v=$(chroot /target dpkg-query -W -f="\${Version}" "$p" 2>/dev/null); then echo "BEFORE $p $v"; else echo "BEFORE $p absent"; fi
+    done
+    test ! -e /target/usr/sbin/policy-rc.d
+    test ! -e /target/etc/fdy-resolv.original
+    if test -e /target/etc/resolv.conf || test -L /target/etc/resolv.conf; then mv /target/etc/resolv.conf /target/etc/fdy-resolv.original; fi
+    cp -L /etc/resolv.conf /target/etc/resolv.conf
+    printf "#!/bin/sh\nexit 101\n" > /target/usr/sbin/policy-rc.d
+    chmod 755 /target/usr/sbin/policy-rc.d
+    restore() {
+      rm -f /target/usr/sbin/policy-rc.d /target/etc/resolv.conf
+      if test -e /target/etc/fdy-resolv.original || test -L /target/etc/fdy-resolv.original; then mv /target/etc/fdy-resolv.original /target/etc/resolv.conf; fi
+    }
+    trap restore EXIT
+    # Standard device nodes within the disposable guest root only.
+    for spec in "null 1 3" "zero 1 5" "random 1 8" "urandom 1 9"; do
+      set -- $spec
+      test -e "/target/dev/$1" || mknod -m 666 "/target/dev/$1" c "$2" "$3"
+    done
+    chroot /target apt-get update -qq >&2
+    chroot /target apt-get install -y --no-install-recommends smbclient python3 openssl >&2
+    chroot /target apt-get clean
+    rm -rf /target/var/lib/apt/lists/*
+    chroot /target dpkg-query -W -f="AFTER \${Package} \${Version}\n" smbclient python3 openssl
+  ' > "$out/guest-package-delta.txt"
+sudo -n umount "$work/root-mount"
+root_mounted=0
+cat "$out/guest-package-delta.txt"
 cp "$here/guest.sh" "$work/guest-test.sh"
 debugfs -w -R "rm /usr/local/sbin/fdy-observe" "$work/root.ext4"
 debugfs -w -R "write $work/guest-test.sh /usr/local/sbin/fdy-observe" "$work/root.ext4"

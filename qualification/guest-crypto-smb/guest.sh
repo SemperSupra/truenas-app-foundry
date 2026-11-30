@@ -13,7 +13,7 @@ phase=preflight
 stage(){ phase="$1"; say "BEGIN $phase"; }
 w=""
 pid=""
-declare -A loops=() owned_users=() before=()
+declare -A loops=() owned_users=() owned_groups=() before=()
 close_slot(){
   local s="$1"
   if mountpoint -q "$w/$s"; then timeout -k 5s 20s umount "$w/$s" || return 1; fi
@@ -27,9 +27,9 @@ close_slot(){
 }
 stop_smb(){
   if [[ -n "$pid" ]]; then
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
-    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; wait "$pid" || true; pid=""; return 1; fi
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 -- "-$pid" 2>/dev/null || break; sleep .1; done
+    if kill -0 -- "-$pid" 2>/dev/null; then kill -KILL -- "-$pid" 2>/dev/null || true; wait "$pid" || true; pid=""; return 1; fi
     wait "$pid" || true
     pid=""
   fi
@@ -47,26 +47,47 @@ finish(){
       fi
     done
     for u in "${!owned_users[@]}"; do
-      userdel "$u" >/dev/null 2>&1 || cr=1
+      if [[ "$(id -u "$u" 2>/dev/null)" == "${owned_users[$u]}" && "$(id -g "$u" 2>/dev/null)" == "${owned_groups[$u]}" ]]; then
+        userdel "$u" >/dev/null 2>&1 || cr=1
+      else cr=1; fi
       if getent passwd "$u" >/dev/null; then cr=1; fi
+      if getent group "$u" >/dev/null; then
+        if [[ "$(getent group "$u" | cut -d: -f3)" == "${owned_groups[$u]}" ]]; then groupdel "$u" >/dev/null 2>&1 || cr=1; else cr=1; fi
+      fi
+      if getent group "$u" >/dev/null; then cr=1; fi
     done
-    if [[ "$cr" == 0 ]]; then rm -rf -- "$w"; fi
+    if [[ "$cr" == 0 ]]; then rm -rf -- "$w" || cr=1; test ! -e "$w" || cr=1; fi
   fi
   if [[ "$rc" == 0 && "$cr" == 0 ]]; then say "PASS owned-cleanup"; say "RESULT PASS"; else say "RESULT FAIL phase=$phase rc=$rc cleanup=$cr"; fi
   sync
   systemctl poweroff --no-wall
 }
 trap finish EXIT
+stage preflight-root
 test "$(id -u)" = 0
+stage preflight-efi
 test -d /sys/firmware/efi
+stage preflight-nonce
 test "$(cat /etc/fdy-fixture-nonce)" = fdy46445267839.1
-for cmd in cryptsetup losetup mkfs.ntfs mkfs.exfat mount smbd smbclient smbpasswd smbcontrol testparm python3 openssl; do command -v "$cmd" >/dev/null; done
-! command -v veracrypt >/dev/null
+for cmd in cryptsetup losetup mkfs.ntfs mkfs.exfat mount umount mountpoint findmnt blockdev smbd smbclient smbpasswd smbcontrol testparm python3 openssl useradd userdel groupdel getent setsid timeout modprobe; do
+  stage "preflight-command-$cmd"
+  command -v "$cmd" >/dev/null
+done
+stage preflight-no-veracrypt
+if command -v veracrypt >/dev/null; then exit 1; fi
+stage preflight-no-swap
 test -z "$(swapon --show --noheadings)"
+stage preflight-mappers
 for s in alpha beta; do test ! -e "/dev/mapper/fdycomp-$s"; done
-for u in fdycomp_reader fdycomp_other; do ! getent passwd "$u" >/dev/null; ! getent group "$u" >/dev/null; done
-! systemctl is-active --quiet smbd
+stage preflight-identities
+for u in fdycomp_reader fdycomp_other; do
+  if getent passwd "$u" >/dev/null || getent group "$u" >/dev/null; then exit 1; fi
+done
+stage preflight-smb-inactive
+if systemctl is-active --quiet smbd; then exit 1; fi
+stage preflight-loop
 modprobe loop
+stage preflight-dm-crypt
 modprobe dm_crypt
 say "PASS locked-preflight"
 say "KERNEL $(uname -r)"
@@ -140,8 +161,10 @@ EOF
 testparm -s "$cfg" >/dev/null 2>&1
 for who in reader other; do
   u="fdycomp_$who"
-  useradd -M -s /usr/sbin/nologin "$u"
-  owned_users[$u]=1
+  useradd -U -M -s /usr/sbin/nologin "$u"
+  owned_users[$u]="$(id -u "$u")"
+  owned_groups[$u]="$(id -g "$u")"
+  test "$(getent group "$u" | cut -d: -f3)" = "${owned_groups[$u]}"
   pw="$(openssl rand -hex 24)"
   printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -c "$cfg" -a "$u" >/dev/null
   printf 'username = %s\npassword = %s\n' "$u" "$pw" > "$w/$who.auth"
