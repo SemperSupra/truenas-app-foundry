@@ -92,7 +92,7 @@ boot() {
     -drive "file=$work/retained/config.raw,format=raw,if=virtio,readonly=on" \
     -drive "file=$work/retained/dataa.raw,format=raw,if=virtio,readonly=on" \
     -drive "file=$work/retained/datab.raw,format=raw,if=virtio,readonly=on" \
-    -nic none -display none -monitor none -serial "file:$log" \
+    -nic none -display none -monitor "unix:$work/$phase.monitor,server=on,wait=off" -serial "file:$log" \
     -daemonize -pidfile "$work/$phase.pid"
   pid="$(sudo -n cat "$work/$phase.pid")"
   for _ in $(seq 1 120); do
@@ -102,9 +102,17 @@ boot() {
   done
   marker="$(grep -F "FDY_OCI $nonce $tag " "$log" | grep -m1 'RETAINED LOCKED' | sed -E 's/^.*(FDY_OCI .*RETAINED LOCKED).*$/\1/' | tr -d '\r')" || { tail -n 30 "$log" | grep -Ei 'FDY_OCI|error|fail|root|panic' || true; return 1; }
   printf '%s %s\n' "$phase" "$marker" >>"$out/boots.txt"
-  sudo -n kill "$pid"
-  for _ in $(seq 1 50); do if ! sudo -n kill -0 "$pid" 2>/dev/null; then break; fi; sleep .2; done
-  if sudo -n kill -0 "$pid" 2>/dev/null; then echo "owned guest did not exit"; return 1; fi
+  # ACPI request, not host signal: distinguish guest shutdown from cleanup.
+  sudo -n python3 - "$work/$phase.monitor" <<'PY'
+import socket,sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(5)
+    s.connect(sys.argv[1])
+    s.sendall(b"system_powerdown\n")
+PY
+  for _ in $(seq 1 120); do if ! sudo -n kill -0 "$pid" 2>/dev/null; then break; fi; sleep 1; done
+  if sudo -n kill -0 "$pid" 2>/dev/null; then echo "ACPI_SHUTDOWN_TIMEOUT $phase"; tail -n 40 "$log"; return 1; fi
+  printf "PASS ACPI graceful shutdown %s\n" "$phase" | tee -a "$out/shutdown.txt"
   pid=""
   rm -f "$overlay" "$vars"
   verify_retained
@@ -128,7 +136,7 @@ for line,phase,v in zip(lines,("install","update","rollback"),(a,b,a)):
     assert m,line
     ids.append(m[1])
 assert len(set(ids))==3
-r={"scope":"public OCI transport plus direct UEFI VM fixture only; NOT nested TrueNAS or product qualification","classification":"EXECUTED_PASSED","versions":[{"tag":a,"digest":d1},{"tag":b,"digest":d2}],"checks":["registry_discovery","manifest_digest_pin","payload_and_contract_verification","three_distinct_guest_boots","update","same_digest_transport_noop","rollback","retained_full_bytes","original_system_bytes","owned_guest_exit"],"boot_ids":ids}
+r={"scope":"public OCI transport plus direct UEFI VM fixture only; NOT nested TrueNAS or product qualification","classification":"EXECUTED_PASSED","versions":[{"tag":a,"digest":d1},{"tag":b,"digest":d2}],"checks":["registry_discovery","manifest_digest_pin","payload_and_contract_verification","three_distinct_guest_boots","update","same_digest_transport_noop","rollback","retained_full_bytes","original_system_bytes","acpi_graceful_guest_exit"],"boot_ids":ids}
 (p/"receipt.json").write_text(json.dumps(r,indent=2)+"\n")
 print(json.dumps(r,indent=2))
 PY
