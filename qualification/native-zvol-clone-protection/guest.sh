@@ -11,8 +11,8 @@ probe() {
     read -r label size expected < <(grep '^dataa ' /etc/fdy-fixture-retained.tsv) || return 1
     [[ "$label" = dataa && "$size" = 33554432 && "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
     mapfile -t disks < <(lsblk -b -d -n -r -o PATH,SIZE,TYPE | awk -v sz="$size" '$2==sz && $3=="disk"{print $1}')
-    [[ "$(printf '%s\n' "$disks[@]" | wc -l)" = 1 && -n "$disks" ]] || return 1
-    path="$disks"
+    [[ "${#disks[@]}" = 1 ]] || return 1
+    path="${disks[0]}"
     [[ -b "$path" && "$(id -u)" = 0 && "$(blockdev --getsize64 "$path")" = "$size" ]] || return 1
     before=$(sha256sum "$path" | cut -d' ' -f1) || return 1
     [[ "$before" = "$expected" ]] || return 1
