@@ -10,8 +10,11 @@ work="$(mktemp -d "$RUNNER_TEMP/vm-build.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 base_url=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
 base_sha512='9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
+echo "PHASE acquire exact Debian base"
 curl -fsSL --retry 3 "$base_url" -o "$work/base.qcow2"
-test "$(openssl dgst -sha512 -binary "$work/base.qcow2" | base64 -w0)" = "$base_sha512"
+observed_sha512="$(openssl dgst -sha512 -binary "$work/base.qcow2" | base64 -w0 | tr -d '=')"
+if [ "$observed_sha512" != "$base_sha512" ]; then printf 'Debian base SHA512 mismatch: observed %s\n' "$observed_sha512"; exit 1; fi
+echo "PASS Debian base SHA512"
 sha256sum "$work/base.qcow2" | cut -d' ' -f1 > "$out/base.sha256"
 qemu-img convert -f qcow2 -O qcow2 "$work/base.qcow2" "$work/build.qcow2"
 qemu-img resize "$work/build.qcow2" 6G
@@ -23,6 +26,7 @@ url=https://github.com/veracrypt/VeraCrypt/releases/download/VeraCrypt_1.26.31
 curl -fsSL --retry 3 "$url/$pkg" -o "$work/seed/veracrypt-console.deb"
 curl -fsSL --retry 3 "$url/$pkg.sig" -o "$work/package.sig"
 curl -fsSL --retry 3 https://amcrypto.jp/VeraCrypt/VeraCrypt_PGP_public_key.asc -o "$work/pub.asc"
+echo "PHASE verify VeraCrypt signing identity"
 test "$(gpg --batch --with-colons --show-keys "$work/pub.asc" | awk -F: '$1=="fpr"{print $10;exit}')" = 5069A233D55A0EEB174A5FC3821ACD02680D16DE
 gpg --batch --import "$work/pub.asc"
 gpg --batch --verify "$work/package.sig" "$work/seed/veracrypt-console.deb"
@@ -47,12 +51,13 @@ for name,mb in (("config",16),("dataa",32),("datab",48)):
 PY
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$work/seed.iso" "$work/seed"
 # Real guest boot, no listening host ports and no credentials.
+echo "PHASE build guest boot"
 touch "$work/build.log"
 timeout 900 sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
  -drive "file=$work/build.qcow2,format=qcow2,if=virtio" \
  -drive "file=$work/seed.iso,format=raw,media=cdrom,readonly=on" \
  -nic user,model=virtio-net-pci -display none -monitor none \
- -serial "file:$work/build.log" -no-reboot
+ -serial "file:$work/build.log" -no-reboot || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 30; exit 1; }
 grep -q '^FOUNDRY_BUILD_PASS' "$work/build.log" || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
 for pkg in veracrypt-console samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
     grep -m1 -E "^$pkg[[:space:]]" "$work/build.log" || exit 1
