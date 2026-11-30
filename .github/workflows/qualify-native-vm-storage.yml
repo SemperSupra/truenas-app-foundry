@@ -25,7 +25,8 @@ jobs:
           sudo -n test -r /dev/kvm
           sudo -n test -w /dev/kvm
           python3 -m py_compile qualification/native-vm-storage/native-probe.py qualification/native-vm-storage/prepare-harness.py qualification/native-vm-storage/fixture-probe
-          bash -n qualification/native-vm-storage/build.sh qualification/native-vm-storage/guest-build.sh
+          bash -n qualification/native-vm-storage/build.sh
+          bash -n qualification/native-vm-storage/guest-build.sh
           python3 qualification/native-vm-storage/prepare-harness.py "$PWD" "$RUNNER_TEMP/native-harness"
           bash -n "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
           sudo apt-get update -qq
