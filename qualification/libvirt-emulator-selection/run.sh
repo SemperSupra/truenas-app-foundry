@@ -22,6 +22,9 @@ v(){ virsh --connect qemu:///system "$@"; }
 names=("$prefix-stock" "$prefix-alternate" "$prefix-negative")
 owned=()
 alt_owned=false
+policy="/etc/apparmor.d/local/abstractions/libvirt-qemu"
+policy_touched=false
+policy_existed=false
 cleanup(){
   rc=$?
   trap - EXIT
@@ -34,6 +37,16 @@ cleanup(){
     fi
     if v dominfo "$n" >/dev/null 2>&1; then bad=1; fi
   done
+  if [[ "$policy_touched" = true ]]; then
+    if [[ "$policy_existed" = true ]]; then
+      cp -a -- "$work/policy.original" "$policy" || bad=1
+      cmp -s -- "$work/policy.original" "$policy" || bad=1
+    else
+      rm -f -- "$policy" || bad=1
+      test ! -e "$policy" || bad=1
+    fi
+    if [[ "$bad" = 0 ]]; then echo "PASS local_policy_restored" >> "$out/checks.txt"; fi
+  fi
   if [[ "$alt_owned" = true ]]; then rm -f -- "$alt" || bad=1; fi
   rm -rf -- "$work" || bad=1
   if [[ "$bad" = 0 ]]; then echo "PASS owned_cleanup" >> "$out/checks.txt"; else echo "FAIL owned_cleanup" >> "$out/checks.txt"; fi
@@ -65,12 +78,12 @@ for role in stock alternate negative; do cp "$work/boot.raw" "$work/$role.raw"; 
 xml(){
   local name="$1" exe="$2" disk="$3" serial="$4" file="$5"
   python3 - "$name" "$exe" "$disk" "$serial" "$file" <<'PY'
-import sys,xml.etree.ElementTree as E
+import sys,uuid,xml.etree.ElementTree as E
 name,exe,disk,serial,file=sys.argv[1:]
 d=E.Element('domain',type='kvm')
 def add(p,t,val=None,**a):
     e=E.SubElement(p,t,a);e.text=val;return e
-add(d,'name',name);add(d,'memory','128',unit='MiB');add(d,'vcpu','1')
+add(d,'name',name);add(d,'uuid',str(uuid.uuid5(uuid.NAMESPACE_URL,'public-libvirt-fixture:'+name)));add(d,'memory','128',unit='MiB');add(d,'vcpu','1')
 o=add(d,'os');add(o,'type','hvm',arch='x86_64',machine='pc');add(o,'boot',dev='hd')
 add(d,'on_poweroff','destroy');add(d,'on_reboot','destroy');add(d,'on_crash','destroy')
 dev=add(d,'devices');add(dev,'emulator',exe)
@@ -94,6 +107,9 @@ observe(){
   [[ "$pid" =~ ^[0-9]+$ ]]
   test "$(readlink "/proc/$pid/exe")" = "$exe"
   test "$(sha256sum "/proc/$pid/exe" | cut -d' ' -f1)" = "$hash"
+  local uuid
+  uuid="$(v domuuid "$n")"
+  test "$(cat "/proc/$pid/attr/current")" = "libvirt-$uuid (enforce)"
   v dumpxml "$n" > "$work/$phase.observed.xml"
   python3 - "$work/$phase.observed.xml" "$exe" <<'PY'
 import sys,xml.etree.ElementTree as E
@@ -118,8 +134,50 @@ v define "$work/stock.xml"; v start "$s"
 observe "$s" "$stock" "$work/stock.serial" stock_actual_kvm_boot
 xml "$a" "$alt" "$work/alternate.raw" "$work/alt.serial" "$work/alt.xml"
 owned+=("$a")
-v define "$work/alt.xml"; v start "$a"
+v define "$work/alt.xml"
+# Preserve the stock security boundary. Confirm the exact refusal before any
+# narrowly scoped policy admission. Never disable AppArmor or change seclabel.
+uuid="$(v domuuid "$a")"
+if v start "$a" >"$work/unadmitted.log" 2>&1; then
+  echo 'unadmitted alternate unexpectedly started in this protected profile' >&2
+  exit 1
+fi
+test "$(v domstate "$a")" = "shut off"
+grep -Fq "$alt" "$work/unadmitted.log"
+grep -Fqi 'Permission denied' "$work/unadmitted.log"
+for _ in $(seq 1 5); do
+  dmesg >"$work/kernel.log"
+  if grep -F 'apparmor="DENIED"' "$work/kernel.log" | grep -F 'operation="exec"' | grep -F "profile=\"libvirt-$uuid\"" | grep -Fq "name=\"$alt\""; then
+    echo 'PASS exact_apparmor_exec_refusal' | tee -a "$out/checks.txt"
+    break
+  fi
+  sleep 1
+done
+grep -Fxq 'PASS exact_apparmor_exec_refusal' "$out/checks.txt"
+# Documented Ubuntu local abstraction override, scoped to this one
+# root-owned, digest-verified executable path in a disposable hosted runner.
+# No wildcard, no unconfined execution, no global profile reload.
+test -d "$(dirname "$policy")"
+grep -Eq 'include.*local/abstractions/libvirt-qemu' /etc/apparmor.d/abstractions/libvirt-qemu
+test "$(stat -Lc '%u:%a' "$alt")" = '0:755'
+test "$(sha256sum "$alt" | cut -d' ' -f1)" = "$hash"
+test ! -L "$policy"
+if [[ -e "$policy" ]]; then
+  test -f "$policy"
+  cp -a -- "$policy" "$work/policy.original"
+  policy_existed=true
+fi
+policy_touched=true
+if [[ "$policy_existed" = false ]]; then install -m 0644 /dev/null "$policy"; fi
+printf '\n%s rmix,\n' "$alt" >> "$policy"
+# Re-create the stopped run-owned definition to regenerate its dynamic profile.
+# Stock remains active and confined throughout.
+v undefine "$a"
+v define "$work/alt.xml"
+test "$(v domuuid "$a")" = "$uuid"
+v start "$a"
 observe "$a" "$alt" "$work/alt.serial" alternate_actual_kvm_boot
+mark scoped_executable_admission_enforced
 test "$(v domstate "$s")" = running
 test "$(cat "$work/stock_actual_kvm_boot.pid")" != "$(cat "$work/alternate_actual_kvm_boot.pid")"
 mark concurrent_distinct_processes
@@ -146,6 +204,9 @@ fi
 test ! -s "$work/negative.serial"
 mark missing_emulator_refused
 test "$(v domstate "$s")" = running
+# Verify both positive paths and the stopped switch were under enforcing
+# domain profiles (observe() fails otherwise).
+mark confinement_preserved
 v destroy "$s"; v undefine "$s"
 test "$(sha256sum "$stock" | cut -d' ' -f1)" = "$hash"
 test "$(sha256sum "$alt" | cut -d' ' -f1)" = "$hash"
