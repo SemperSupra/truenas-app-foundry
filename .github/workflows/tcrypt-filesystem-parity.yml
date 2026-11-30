@@ -26,7 +26,8 @@ jobs:
           test -c /dev/kvm
           sudo -n test -r /dev/kvm
           sudo -n test -w /dev/kvm
-          bash -n qualification/tcrypt-filesystem-parity/guest.sh qualification/tcrypt-filesystem-parity/run.sh
+          bash -n qualification/tcrypt-filesystem-parity/guest.sh
+          bash -n qualification/tcrypt-filesystem-parity/run.sh
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs fdisk
       - name: Actual synthetic TC and VC normal-volume filesystem read-only parity
