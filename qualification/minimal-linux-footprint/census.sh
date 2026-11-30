@@ -73,7 +73,7 @@ def symbol(s):
         if line=="# "+s+" is not set":return "n"
     return "UNKNOWN"
 r={"scope":"stock package closure / rootfs census only; NOT bootable image, runtime qualification or security acceptance",
-   "profile":profile,"base":(d/"base.txt").read_text().strip(),
+   "profile":profile,"package_install_mode":"apk-no-scripts-census-only" if profile.startswith("alpine-") else "normal-dpkg-install","base":(d/"base.txt").read_text().strip(),
    "oci_image_id":(d/"image-id.txt").read_text().strip(),
    "package_count":len(rows),"package_installed_bytes_sum":sum(s for _,_,s in rows),
    "exported_rootfs_tar_bytes":int((d/"rootfs-tar-bytes.txt").read_text()),
