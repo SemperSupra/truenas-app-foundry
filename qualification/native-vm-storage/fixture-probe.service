@@ -1,0 +1,9 @@
+[Unit]
+Description=Disposable storage substrate observation fixture
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/fdy-fixture-probe
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
