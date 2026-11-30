@@ -10,17 +10,40 @@ def sha(p):
     with open(p,"rb") as f:return "sha256:"+hashlib.file_digest(f,"sha256").hexdigest()
 def check(v,label):
     if not v:raise ValueError(label)
+READ_ONLY=frozenset({"system.version","core.get_methods","core.get_jobs","filesystem.stat","pool.dataset.query","vm.query","vm.status","vm.device.query"})
 class Native:
     def __init__(self,a,pw):
         self.a=a;self.pw=pw;self.seq=0;self.method="connect"
-        self.ws=WebSocket(a.host,a.port,timeout=20,tls=a.tls)
-        self.ws.send_json({"msg":"connect","version":"1","support":["1"]})
-        check(wait_for(self.ws,lambda m:m.get("msg") in ("connected","failed")).get("msg")=="connected","connect")
-        auth=self.call("auth.login_ex",[{"mechanism":"PASSWORD_PLAIN","username":"truenas_admin","password":pw}])
-        check(auth.get("response_type")=="SUCCESS","auth")
-    def call(self,method,params):
+        self.ws=None;self.refreshes=[];self.ambiguous_method=None
+        self._connect()
+    def _raw(self,method,params):
         self.method=method;self.seq+=1
         return ddp_call(self.ws,str(self.seq),method,params)
+    def _connect(self):
+        self.method="connect"
+        self.ws=WebSocket(self.a.host,self.a.port,timeout=20,tls=self.a.tls)
+        self.ws.send_json({"msg":"connect","version":"1","support":["1"]})
+        check(wait_for(self.ws,lambda m:m.get("msg") in ("connected","failed")).get("msg")=="connected","connect")
+        auth=self._raw("auth.login_ex",[{"mechanism":"PASSWORD_PLAIN","username":"truenas_admin","password":self.pw}])
+        check(auth.get("response_type")=="SUCCESS","auth")
+        check(self._raw("system.version",[]).removeprefix("TrueNAS-")=="25.10.7","exact release on connection")
+    def refresh(self,reason):
+        if self.ws is not None:
+            try:self.ws.close()
+            except OSError:pass
+        self.ws=None
+        self._connect()
+        self.refreshes.append(reason)
+    def call(self,method,params):
+        try:return self._raw(method,params)
+        except (EOFError,OSError):
+            if method not in READ_ONLY:
+                # Apply may already have happened: never replay a mutation.
+                self.ambiguous_method=method
+                raise
+            self.refresh("read-only:"+method)
+            # Exactly one retry, and only after fresh target/version authentication.
+            return self._raw(method,params)
     def job(self,j):
         check(type(j) is int,"expected job id")
         for _ in range(300):
@@ -100,10 +123,14 @@ def main():
     a=p.parse_args();d=a.artifact_dir
     check(os.environ.get("GITHUB_ACTIONS")=="true" and a.host=="127.0.0.1" and a.pool=="rdtepool","disposable lab only")
     nonce=(d/"fixture-nonce").read_text().strip()
-    check(re.fullmatch(r"fdy[0-9]+",nonce) and nonce=="fdy"+os.environ["GITHUB_RUN_ID"],"run scope")
-    stage=a.pool+"/"+nonce+"stage";name=nonce
-    slots={k:a.pool+"/"+nonce+k for k in ("config","dataa","datab")}
-    sysvol=a.pool+"/"+nonce+"system"
+    replay=json.loads((d/"replay-source.json").read_text()) if (d/"replay-source.json").is_file() else None
+    run_nonce="fdy"+os.environ["GITHUB_RUN_ID"]
+    check(re.fullmatch(r"fdy[0-9]+",run_nonce) and re.fullmatch(r"fdy[0-9]+",nonce),"run scope")
+    check(nonce==("fdy"+str(replay["run_id"]) if replay else run_nonce),"artifact boot nonce")
+    # Artifact identity and run-owned native resource namespace are independent.
+    stage=a.pool+"/"+run_nonce+"stage";name=run_nonce
+    slots={k:a.pool+"/"+run_nonce+k for k in ("config","dataa","datab")}
+    sysvol=a.pool+"/"+run_nonce+"system"
     spec=json.loads((d/"fixture-retained.json").read_text())
     artifact=d/"system.qcow2";digest=sha(artifact)
     check(digest=="sha256:"+(d/"system.sha256").read_text().strip(),"exact SYSTEM bytes")
@@ -112,8 +139,16 @@ def main():
     recipe=canonical_digest({n:sha(pathlib.Path(__file__).with_name(n)) for n in ("build.sh","guest-build.sh","fixture-probe","fixture-probe.service","native-probe.py")})
     layout=state_contract({"schema":"foundry-retained-state-contract/v1","runtime":{"policy":"disposable","rebuild_recipe_sha256":recipe},"scratch_policy":"disposable","secret_policy":"external-references-only","configuration_recipe_sha256":canonical_digest(spec),"retained":[{"slot":k,"role":"user-config" if k=="config" else "user-files","ownership":"independent","retention":"retain-data","schema_sha256":canonical_digest(s)} for k,s in spec.items()]})
     envelope={"schema":"foundry-workload-artifact/v1","product_id":"linux-storage-fixture","kind":"vm","build_sha256":canonical_digest({"recipe":recipe,"packages":sha(d/"package-versions.txt"),"base":(d/"base.sha256").read_text().strip()}),"target":{"adapter":"truenas-native-vm","platform":"truenas","version":"25.10.7","profile_sha256":canonical_digest(profile)},"artifact":{"format":"qcow2","sha256":digest},"data":{"policy":"retain-data","contract_sha256":canonical_digest(layout)}}
+    if replay:
+        prior=json.loads((d/"artifact-contract.json").read_text())
+        original_layout=state_contract(prior["retained_layout"])
+        original=prior["envelope"]
+        check(prior["scope"]=="synthetic-native-vm-substrate-only" and prior["classification"]=="SOURCE_CONSISTENT_ONLY","fixture manifest scope")
+        check(original_layout["retained"]==layout["retained"] and original_layout["configuration_recipe_sha256"]==layout["configuration_recipe_sha256"],"reconstructed sentinel contract")
+        check(original["target"]==envelope["target"] and original["artifact"]==envelope["artifact"] and original["product_id"]=="linux-storage-fixture","original artifact and exact target binding")
+        envelope,layout=original,original_layout
     inspected=inspect_layout(envelope,layout)
-    r={"classification":"ORACLE_FAILURE","oracleSatisfied":False,"scope":"synthetic-native-vm-substrate-only","target":"25.10.7","envelope":envelope,"retained_layout":layout,"source_inspection":inspected,"checks":[],"boot_ids":[],"native_cleanup":False}
+    r={"classification":"ORACLE_FAILURE","oracleSatisfied":False,"scope":"synthetic-native-vm-substrate-only","target":"25.10.7","envelope":envelope,"retained_layout":layout,"source_inspection":inspected,"checks":[],"boot_ids":[],"native_cleanup":False,"replay_source":replay}
     if a.plan_only:
         r.update(classification="SOURCE_CONSISTENT_ONLY",oracleSatisfied=False)
         a.out.write_text(json.dumps(r,indent=2,sort_keys=True)+"\n")
@@ -157,6 +192,12 @@ def main():
             c.call("vm.start",[vm,{"overcommit":False}]);c.wait_state(vm,"RUNNING")
             boot=c.console(vm,nonce)
             check(boot not in r["boot_ids"],"fresh boot required");r["boot_ids"].append(boot)
+            r["checks"].append("guest_console_locked_retained_full_bytes")
+            # The management DDP session is idle while observing the separate console.
+            # A new authenticated connection prevents using a possibly expired socket.
+            c.refresh("after-console")
+            rows=c.vm_rows(name)
+            check(len(rows)==1 and rows[0]["id"]==vm,"post-console VM identity")
             check(c.status(vm)=="RUNNING" and bindings()==sorted("/dev/zvol/"+p for p in paths),"repeat observation mismatch")
             r["checks"].append("running_binding_repeat_observation")
             c.call("vm.stop",[vm,{"force":False,"force_after_timeout":False}]);c.wait_state(vm,"STOPPED")
@@ -179,7 +220,11 @@ def main():
         # No blind retry: outer lab disposes its own synthetic instance.
     finally:
         if c:
-            try:c.ws.close()
+            r["management_session_refreshes"]=c.refreshes
+            r["ambiguous_mutation"]=c.ambiguous_method
+            r["reconcile_required"]=c.ambiguous_method is not None
+            try:
+                if c.ws is not None:c.ws.close()
             except Exception:pass
         a.out.write_text(json.dumps(r,indent=2,sort_keys=True)+"\n")
     return 0 if r["oracleSatisfied"] else 1

@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: foundry-native-truenas-heavyweight
   cancel-in-progress: false
@@ -24,23 +25,35 @@ jobs:
           test -c /dev/kvm
           sudo -n test -r /dev/kvm
           sudo -n test -w /dev/kvm
-          python3 -m py_compile qualification/native-vm-storage/native-probe.py qualification/native-vm-storage/prepare-harness.py qualification/native-vm-storage/fixture-probe
+          python3 -m py_compile qualification/native-vm-storage/native-probe.py qualification/native-vm-storage/prepare-harness.py qualification/native-vm-storage/fixture-probe qualification/native-vm-storage/rehydrate.py
+          PYTHONPATH="$PWD:$PWD/tools/rdte/vendor/truenas-kvm/scripts" python3 qualification/native-vm-storage/test-native-probe.py
           bash -n qualification/native-vm-storage/build.sh
           bash -n qualification/native-vm-storage/guest-build.sh
           python3 qualification/native-vm-storage/prepare-harness.py "$PWD" "$RUNNER_TEMP/native-harness"
           bash -n "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso
-      - name: Build Debian SYSTEM without held VeraCrypt dependency
+      - name: Prepare exact Debian SYSTEM fixture
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/native-image"
-          bash qualification/native-vm-storage/build.sh "$RUNNER_TEMP/native-image"
-          PYTHONPATH="$PWD:$RUNNER_TEMP/native-harness/scripts" \
-            python3 qualification/native-vm-storage/native-probe.py --plan-only \
-              --host 127.0.0.1 --port 1 --password-file /dev/null --pool rdtepool \
-              --artifact-dir "$RUNNER_TEMP/native-image" --out "$RUNNER_TEMP/native-image/artifact-contract.json"
-      - name: Upload independently booted public fixture SYSTEM and manifest
+          if [ -f qualification/native-vm-storage/replay-input.json ]; then
+            PYTHONPATH="$PWD:$RUNNER_TEMP/native-harness/scripts" python3 qualification/native-vm-storage/rehydrate.py "$RUNNER_TEMP/native-image"
+            qemu-img check "$RUNNER_TEMP/native-image/system.qcow2"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          else
+            bash qualification/native-vm-storage/build.sh "$RUNNER_TEMP/native-image"
+            PYTHONPATH="$PWD:$RUNNER_TEMP/native-harness/scripts" \
+              python3 qualification/native-vm-storage/native-probe.py --plan-only \
+                --host 127.0.0.1 --port 1 --password-file /dev/null --pool rdtepool \
+                --artifact-dir "$RUNNER_TEMP/native-image" --out "$RUNNER_TEMP/native-image/artifact-contract.json"
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload new independently booted public fixture SYSTEM
+        if: steps.prepare.outputs.built == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: debian-storage-substrate-system
@@ -70,6 +83,7 @@ jobs:
           p=pathlib.Path(sys.argv[1])
           outer=json.loads((p/"native-outer.json").read_text())
           r=json.loads((p/"native-probe.json").read_text())
+          print(json.dumps({k:r.get(k) for k in ("classification","failure","checks","boot_ids","management_session_refreshes","ambiguous_mutation","native_cleanup")},sort_keys=True))
           assert outer["classification"]=="SUPPORTED" and outer["oracleSatisfied"] is True
           assert outer["target"]["version"]=="25.10.7"
           assert r["classification"]=="SUPPORTED" and r["oracleSatisfied"] is True
@@ -86,5 +100,10 @@ jobs:
           path: |
             ${{ runner.temp }}/native-outer.json
             ${{ runner.temp }}/native-probe.json
+            ${{ runner.temp }}/native-image/artifact-contract.json
+            ${{ runner.temp }}/native-image/replay-source.json
+            ${{ runner.temp }}/native-image/system.sha256
+            ${{ runner.temp }}/native-image/package-versions.txt
+            ${{ runner.temp }}/native-image/direct-boot.txt
           if-no-files-found: warn
           retention-days: 7
