@@ -44,7 +44,7 @@ jobs:
             sudo modprobe dm_crypt
             if [ "$MODE" = vc-exfat ]; then sudo modprobe exfat; fi
             if [ "$MODE" = vc-ntfs ]; then sudo modprobe fuse; fi
-            privilege=(--privileged)
+            privilege=(--privileged --mount type=bind,src=/dev,dst=/dev --mount type=bind,src=/run/udev,dst=/run/udev,readonly)
           else
             privilege=()
           fi
