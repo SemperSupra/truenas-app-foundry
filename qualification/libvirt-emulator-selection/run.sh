@@ -138,6 +138,14 @@ v define "$work/alt.xml"
 # Preserve the stock security boundary. Confirm the exact refusal before any
 # narrowly scoped policy admission. Never disable AppArmor or change seclabel.
 uuid="$(v domuuid "$a")"
+audit_start="$(date +%s)"
+# A version-only invocation as the existing stock process UID distinguishes
+# executable/DAC availability from domain-confined startup. No VM launch.
+stock_pid="$(cat "$work/stock_actual_kvm_boot.pid")"
+stock_uid="$(awk '/^Uid:/{print $2}' "/proc/$stock_pid/status")"
+[[ "$stock_uid" =~ ^[0-9]+$ && "$stock_uid" != 0 ]]
+dac_rc=0
+setpriv --reuid "$stock_uid" --regid "$(stat -c %g "/proc/$stock_pid")" --clear-groups -- "$alt" --version >"$work/dac-version.log" 2>&1 || dac_rc=$?
 if v start "$a" >"$work/unadmitted.log" 2>&1; then
   echo 'unadmitted alternate unexpectedly started in this protected profile' >&2
   exit 1
@@ -145,15 +153,50 @@ fi
 test "$(v domstate "$a")" = "shut off"
 grep -Fq "$alt" "$work/unadmitted.log"
 grep -Fqi 'Permission denied' "$work/unadmitted.log"
+# Audit delivery differs among kernel images. Collect only bounded classifications
+# from independently available sources; never retain raw audit/daemon logs.
 for _ in $(seq 1 5); do
-  dmesg >"$work/kernel.log"
-  if grep -F 'apparmor="DENIED"' "$work/kernel.log" | grep -F 'operation="exec"' | grep -F "profile=\"libvirt-$uuid\"" | grep -Fq "name=\"$alt\""; then
-    echo 'PASS exact_apparmor_exec_refusal' | tee -a "$out/checks.txt"
+  dmesg >"$work/kernel.log" 2>/dev/null || true
+  journalctl -k --since "@$audit_start" --no-pager -o cat >"$work/journal-kernel.log" 2>/dev/null || true
+  journalctl _TRANSPORT=audit --since "@$audit_start" --no-pager -o cat >"$work/journal-audit.log" 2>/dev/null || true
+  if [[ -r /var/log/audit/audit.log ]]; then tail -n 2000 /var/log/audit/audit.log > "$work/audit-tail.log"; fi
+  journalctl -u libvirtd -u virtqemud --since "@$audit_start" --no-pager -o cat >"$work/daemon.log" 2>/dev/null || true
+  if python3 - "$work" "$out" "$alt" "$uuid" "$dac_rc" <<'PY'
+import json,pathlib,re,sys
+w,o=map(pathlib.Path,sys.argv[1:3])
+alt,uuid,dac=sys.argv[3:]
+sources={}
+profile_matches={"domain":0,"daemon":0,"other":0}
+operations={}
+for name in ("kernel","journal-kernel","journal-audit","audit-tail","daemon"):
+    p=w/(name+".log")
+    lines=p.read_text(errors="replace").splitlines() if p.exists() else []
+    matched=[line for line in lines if 'apparmor="DENIED"' in line and ('name="'+alt+'"') in line]
+    exact=0
+    for line in matched:
+        op=re.search(r'operation="([^"]+)"',line)
+        profile=re.search(r'profile="([^"]+)"',line)
+        operation=op.group(1) if op else ""
+        category=operation if operation in ("exec","open","file_mmap","capable") else "other"
+        operations[category]=operations.get(category,0)+1
+        label=profile.group(1) if profile else ""
+        kind="domain" if label=="libvirt-"+uuid else ("daemon" if label in ("libvirtd","virtqemud","/usr/sbin/libvirtd","/usr/sbin/virtqemud") else "other")
+        profile_matches[kind]+=1
+        if kind=="domain" and operation=="exec":exact+=1
+    sources[name]={"available":p.exists(),"nonempty":bool(lines),"exact_path_denials":len(matched),"exact_domain_exec_denials":exact}
+result={"scope":"disposable exact alternate executable refusal","dac_version_exit":int(dac),"libvirt_exact_path_eacces":True,"audit_sources":sources,"profile_categories":profile_matches,"operation_categories":operations,"exact_domain_exec_denial":any(x["exact_domain_exec_denials"]>0 for x in sources.values())}
+(o/"refusal-diagnostic.json").write_text(json.dumps(result,sort_keys=True)+"\n")
+sys.exit(0 if result["exact_domain_exec_denial"] else 1)
+PY
+  then
+    mark exact_apparmor_exec_refusal
     break
   fi
   sleep 1
 done
+cat "$out/refusal-diagnostic.json"
 grep -Fxq 'PASS exact_apparmor_exec_refusal' "$out/checks.txt"
+
 # Documented Ubuntu local abstraction override, scoped to this one
 # root-owned, digest-verified executable path in a disposable hosted runner.
 # No wildcard, no unconfined execution, no global profile reload.
