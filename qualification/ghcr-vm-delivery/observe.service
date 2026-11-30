@@ -1,0 +1,11 @@
+[Unit]
+Description=Disposable native boot and retained-byte observer
+After=local-fs.target systemd-udev-trigger.service
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/fdy-observe
+StandardOutput=journal+console
+StandardError=journal+console
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

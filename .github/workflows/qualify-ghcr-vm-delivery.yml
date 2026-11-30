@@ -1,0 +1,88 @@
+name: Public GHCR versioned native VM delivery
+on:
+  pull_request:
+    paths:
+      - 'qualification/ghcr-vm-delivery/**'
+      - '.github/workflows/qualify-ghcr-vm-delivery.yml'
+permissions:
+  contents: read
+concurrency:
+  group: foundry-public-native-vm-oci-fixture
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ghcr-vm-delivery-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag1: ${{ steps.publish.outputs.tag1 }}
+      tag2: ${{ steps.publish.outputs.tag2 }}
+      digest1: ${{ steps.publish.outputs.digest1 }}
+      digest2: ${{ steps.publish.outputs.digest2 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Validate source and install image construction tools
+        run: |
+          set -euo pipefail
+          for p in qualification/ghcr-vm-delivery/*.sh; do bash -n "$p"; done
+          python3 -m py_compile qualification/ghcr-vm-delivery/contract.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-utils grub-common grub-efi-amd64-bin gdisk dosfstools mtools e2fsprogs skopeo
+      - name: Build two minimal bootable SYSTEM fixtures
+        run: bash qualification/ghcr-vm-delivery/build.sh "$RUNNER_TEMP/vm-bundles"
+      - name: Publish uniquely versioned synthetic scratch OCI packages
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qualification/ghcr-vm-delivery/publish.sh "$RUNNER_TEMP/vm-bundles"
+      - name: Retain small build metadata
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ghcr-vm-build-metadata
+          path: |
+            ${{ runner.temp }}/vm-bundles/v*/release.json
+            ${{ runner.temp }}/vm-bundles/v*/packages.tsv
+          if-no-files-found: warn
+          retention-days: 7
+  consume:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install consumer test tools
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf skopeo
+      - name: Fresh runner registry discovery and actual install/update/rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG1: ${{ needs.publish.outputs.tag1 }}
+          TAG2: ${{ needs.publish.outputs.tag2 }}
+          DIGEST1: ${{ needs.publish.outputs.digest1 }}
+          DIGEST2: ${{ needs.publish.outputs.digest2 }}
+        run: bash qualification/ghcr-vm-delivery/consume.sh "$RUNNER_TEMP/ghcr-receipts"
+      - name: Retain small verified delivery receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ghcr-vm-delivery-receipts
+          path: ${{ runner.temp }}/ghcr-receipts/
+          if-no-files-found: warn
+          retention-days: 7
