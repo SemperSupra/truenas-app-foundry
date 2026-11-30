@@ -1,0 +1,46 @@
+name: Public dual guest encrypted storage load
+on:
+  pull_request:
+    paths:
+      - 'qualification/dual-guest-storage-load/**'
+      - '.github/workflows/dual-guest-storage-load.yml'
+permissions:
+  contents: read
+jobs:
+  load:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/dual-guest-storage-load-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [iscsi, smb, nfs]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and private VM lab
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/dual-guest-storage-load/{run,guest}.sh
+          python3 -m py_compile qualification/dual-guest-storage-load/measure.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Exercise two independent guests
+        env:
+          PROTOCOL: ${{ matrix.protocol }}
+        run: bash qualification/dual-guest-storage-load/run.sh "$PROTOCOL" "$RUNNER_TEMP/load-receipt"
+      - name: Retain separate client and server evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dual-guest-load-${{ matrix.protocol }}
+          path: ${{ runner.temp }}/load-receipt/
+          if-no-files-found: warn
+          retention-days: 7
