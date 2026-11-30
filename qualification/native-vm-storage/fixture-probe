@@ -15,10 +15,11 @@ def digest(path, size):
             h.update(block); remaining -= len(block)
     return h.hexdigest()
 def inspect():
-    for exe in ("veracrypt","cryptsetup","smbd","smbclient","mkfs.ntfs","mkfs.exfat"):
+    for exe in ("cryptsetup","smbd","smbclient","mkfs.ntfs","mkfs.exfat"):
         cmd("which", exe)
     assert not cmd("swapon","--show","--noheadings").strip()
-    assert not pathlib.Path("/dev/mapper/veracrypt7").exists()
+    assert subprocess.run(["which","veracrypt"],stdout=subprocess.DEVNULL).returncode != 0
+    assert not pathlib.Path("/dev/mapper/fdy-tcrypt").exists()
     assert subprocess.run(["systemctl","is-active","--quiet","smbd"]).returncode != 0
     assert subprocess.run(["systemctl","is-active","--quiet","ssh"]).returncode != 0
     rows=json.loads(cmd("lsblk","-bJ","-o","PATH,TYPE,SIZE"))["blockdevices"]

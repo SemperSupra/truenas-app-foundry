@@ -30,7 +30,7 @@ jobs:
           bash -n "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso
-      - name: Build real Debian SYSTEM with verified upstream package
+      - name: Build Debian SYSTEM without held VeraCrypt dependency
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/native-image"
@@ -47,7 +47,7 @@ jobs:
             ${{ runner.temp }}/native-image/system.qcow2
             ${{ runner.temp }}/native-image/system.sha256
             ${{ runner.temp }}/native-image/base.sha256
-            ${{ runner.temp }}/native-image/veracrypt.sha256
+            ${{ runner.temp }}/native-image/tcrypt-vectors.sha256
             ${{ runner.temp }}/native-image/package-versions.txt
             ${{ runner.temp }}/native-image/image-info.json
             ${{ runner.temp }}/native-image/direct-boot.txt

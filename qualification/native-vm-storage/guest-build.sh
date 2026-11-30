@@ -12,11 +12,12 @@ chmod 0755 /usr/local/sbin/fdy-fixture-probe
 install -m 0644 /run/fdy-seed/fixture-probe.service /etc/systemd/system/fdy-fixture-probe.service
 install -m 0644 /run/fdy-seed/fixture-nonce /etc/fdy-fixture-nonce
 install -m 0644 /run/fdy-seed/fixture-retained.json /etc/fdy-fixture-retained.json
-install -m 0600 /run/fdy-seed/veracrypt-console.deb /var/tmp/veracrypt-console.deb
+install -d -m 0755 /usr/share/fdy-fixtures
+install -m 0644 /run/fdy-seed/tcrypt-images.tar.xz /usr/share/fdy-fixtures/tcrypt-images.tar.xz
 umount /run/fdy-seed
 apt-get update -qq
-apt-get install -y --no-install-recommends cryptsetup-bin dmsetup ntfs-3g exfatprogs fuse3 samba smbclient linux-image-amd64 python3 openssl /var/tmp/veracrypt-console.deb
-rm -f /var/tmp/veracrypt-console.deb
+apt-get install -y --no-install-recommends cryptsetup-bin dmsetup ntfs-3g exfatprogs fuse3 samba smbclient linux-image-amd64 python3 openssl xz-utils
+! command -v veracrypt >/dev/null
 # This artifact is deliberately a locked, non-serving substrate. No credential or
 # private product source is present. The observation service is fixture-only.
 for service in smbd.service nmbd.service samba-ad-dc.service ssh.service ssh.socket; do
@@ -33,7 +34,7 @@ printf '* hard core 0\n' >/etc/security/limits.d/99-fixture.conf
 systemctl daemon-reload
 systemctl enable fdy-fixture-probe.service
 dpkg-query -W > /etc/fdy-fixture-package-manifest
-for pkg in veracrypt-console samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
+for pkg in samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
     dpkg-query -W "$pkg"
 done
 apt-get clean

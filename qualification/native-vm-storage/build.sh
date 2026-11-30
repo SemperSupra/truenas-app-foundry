@@ -18,19 +18,11 @@ echo "PASS Debian base SHA512"
 sha256sum "$work/base.qcow2" | cut -d' ' -f1 > "$out/base.sha256"
 qemu-img convert -f qcow2 -O qcow2 "$work/base.qcow2" "$work/build.qcow2"
 qemu-img resize "$work/build.qcow2" 6G
-mkdir "$work/seed" "$work/gpg"
-chmod 700 "$work/gpg"
-export GNUPGHOME="$work/gpg"
-pkg=veracrypt-console-1.26.31-Debian-13-amd64.deb
-url=https://github.com/veracrypt/VeraCrypt/releases/download/VeraCrypt_1.26.31
-curl -fsSL --retry 3 "$url/$pkg" -o "$work/seed/veracrypt-console.deb"
-curl -fsSL --retry 3 "$url/$pkg.sig" -o "$work/package.sig"
-curl -fsSL --retry 3 https://amcrypto.jp/VeraCrypt/VeraCrypt_PGP_public_key.asc -o "$work/pub.asc"
-echo "PHASE verify VeraCrypt signing identity"
-test "$(gpg --batch --with-colons --show-keys "$work/pub.asc" | awk -F: '$1=="fpr"{print $10;exit}')" = 5069A233D55A0EEB174A5FC3821ACD02680D16DE
-gpg --batch --import "$work/pub.asc"
-gpg --batch --verify "$work/package.sig" "$work/seed/veracrypt-console.deb"
-sha256sum "$work/seed/veracrypt-console.deb" | cut -d' ' -f1 > "$out/veracrypt.sha256"
+mkdir "$work/seed"
+echo "PHASE acquire immutable public cryptsetup compatibility vectors"
+curl -fsSL --retry 3 https://raw.githubusercontent.com/mbroz/cryptsetup/3c3a8210e4927b5ce06481f91468c6ad9779b3aa/tests/tcrypt-images.tar.xz -o "$work/seed/tcrypt-images.tar.xz"
+echo "1ed3b775a6d93ed018299cd30877dc09144ec48791bf9e1c9c70a73ac0528a7f  $work/seed/tcrypt-images.tar.xz" | sha256sum -c -
+sha256sum "$work/seed/tcrypt-images.tar.xz" | cut -d' ' -f1 > "$out/tcrypt-vectors.sha256"
 cp "$here/guest-build.sh" "$work/seed/user-data"
 cp "$here/fixture-probe" "$here/fixture-probe.service" "$work/seed/"
 printf 'instance-id: fdy-build-%s\nlocal-hostname: fdy-fixture\n' "$GITHUB_RUN_ID" > "$work/seed/meta-data"
@@ -59,7 +51,7 @@ timeout 900 sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
  -nic user,model=virtio-net-pci -display none -monitor none \
  -serial "file:$work/build.log" -no-reboot || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 30; exit 1; }
 grep -q '^FOUNDRY_BUILD_PASS' "$work/build.log" || { grep -E 'FOUNDRY_BUILD_|Error|error|Unable|failed' "$work/build.log" | tail -n 25; exit 1; }
-for pkg in veracrypt-console samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
+for pkg in samba smbclient cryptsetup-bin ntfs-3g exfatprogs linux-image-amd64; do
     grep -m1 -E "^$pkg[[:space:]]" "$work/build.log" || exit 1
 done > "$out/package-versions.txt"
 qemu-img convert -f qcow2 -O qcow2 -c "$work/build.qcow2" "$out/system.qcow2"
