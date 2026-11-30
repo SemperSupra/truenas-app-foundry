@@ -5,7 +5,7 @@ here=pathlib.Path(__file__).resolve().parent
 s=importlib.util.spec_from_file_location("substrate",here.parent/"native-vm-storage/native-probe.py")
 m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 queries=("iscsi.portal","iscsi.initiator","iscsi.extent","iscsi.target","iscsi.targetextent")
-m.READ_ONLY=m.READ_ONLY|{q+".query" for q in queries}|{"iscsi.global.config","iscsi.global.sessions","iscsi.portal.listen_ip_choices","iscsi.extent.disk_choices","service.started"}
+m.READ_ONLY=m.READ_ONLY|{q+".query" for q in queries}|{"iscsi.global.config","iscsi.global.sessions","iscsi.portal.listen_ip_choices","iscsi.extent.disk_choices","service.started","interface.query","interface.has_pending_changes","interface.checkin_waiting"}
 check=m.check
 def main():
     p=argparse.ArgumentParser()
@@ -33,7 +33,7 @@ def main():
     try:
         c=m.Native(a,a.password_file.read_text().strip())
         methods=c.call("core.get_methods",[])
-        required={q+"."+op for q in queries for op in ("query","create","delete")}|{"iscsi.global.config","iscsi.global.sessions","iscsi.portal.listen_ip_choices","iscsi.extent.disk_choices","service.control","service.started"}
+        required={q+"."+op for q in queries for op in ("query","create","delete")}|{"iscsi.global.config","iscsi.global.sessions","iscsi.portal.listen_ip_choices","iscsi.extent.disk_choices","service.control","service.started","interface.query","interface.has_pending_changes","interface.checkin_waiting","interface.update","interface.commit","interface.checkin"}
         check(required<=set(methods),"native service capability census")
         for q in queries:check(c.call(q+".query",[])==[],"preexisting iSCSI resource")
         check(c.call("service.started",["iscsitarget"]) is False,"preexisting service")
@@ -46,7 +46,49 @@ def main():
         # No wildcard portal. The harness binds the forward to runner loopback
         # and uses restricted user networking inside the disposable lab.
         listen="10.0.2.15"
+        # Release 25.10.7 portal choices list configured aliases, not DHCP state.
+        # Convert only the single owned lab NIC's already observed address to
+        # an exact static alias. Keep the loopback forwarding and no wildcard.
+        phase="isolated_portal_address";c.phase=phase
+        choices=c.call("iscsi.portal.listen_ip_choices",[])
+        check(isinstance(choices,dict),"portal choice response")
+        rows=c.call("interface.query",[])
+        physical=[i for i in rows if i.get("type")=="PHYSICAL" and i.get("fake") is False]
+        def runtime_match(i):
+            return any(x.get("type")=="INET" and x.get("address")==listen and x.get("netmask")==24 for x in i["state"]["aliases"])
+        r["portal_admission"]={"initial_static_choice":listen in choices,"physical_count":len(physical),
+            "runtime_address_match":len(physical)==1 and runtime_match(physical[0]),
+            "initial_dhcp":physical[0].get("ipv4_dhcp") if len(physical)==1 else None,
+            "static_update_dispatches":0,"commit_dispatches":0,"checkin_dispatches":0,"final_static_choice":False}
+        obs=r["portal_admission"]
+        check(len(physical)==1 and runtime_match(physical[0]),"exact owned lab runtime interface unavailable")
+        nic=physical[0];nid=nic["id"]
+        check(isinstance(nid,str) and re.fullmatch(r"(en|eth)[a-zA-Z0-9]+",nid),"owned fixture interface name")
+        check(c.call("interface.has_pending_changes",[]) is False and c.call("interface.checkin_waiting",[]) is None,"preexisting pending interface changes")
+        if listen not in choices:
+            check(nic.get("ipv4_dhcp") is True and nic.get("aliases")==[],"static conversion precondition")
+            alias={"type":"INET","address":listen,"netmask":24}
+            obs["static_update_dispatches"]=1
+            updated=c.call("interface.update",[nid,{"ipv4_dhcp":False,"aliases":[alias]}])
+            check(updated.get("id")==nid and updated.get("ipv4_dhcp") is False and alias in updated.get("aliases",[]),"static config readback")
+            check(c.call("interface.has_pending_changes",[]) is True,"staged static alias")
+            obs["commit_dispatches"]=1
+            # This may interrupt the management connection; never replay a
+            # mutation if the result is ambiguous. Native rollback is armed.
+            c.call("interface.commit",[{"rollback":True,"checkin_timeout":60}])
+            c.refresh("fresh-auth-after-owned-static-interface-commit")
+            current=c.call("interface.query",[[["id","=",nid]]])
+            check(len(current)==1 and current[0]["id"]==nid and runtime_match(current[0]) and current[0].get("ipv4_dhcp") is False and alias in current[0].get("aliases",[]),"committed static alias runtime readback")
+            check(listen in c.call("iscsi.portal.listen_ip_choices",[]),"committed static alias not offered")
+            waiting=c.call("interface.checkin_waiting",[])
+            check(type(waiting) is int and waiting>0,"bounded native network rollback timer")
+            obs["checkin_dispatches"]=1
+            c.call("interface.checkin",[])
+            check(c.call("interface.checkin_waiting",[]) is None and c.call("interface.has_pending_changes",[]) is False,"static config confirmed")
         check(listen in c.call("iscsi.portal.listen_ip_choices",[]),"exact isolated portal address unavailable")
+        obs["final_static_choice"]=True
+        # The static NIC is owned by this disposable outer lab only; its
+        # retirement is the existing harness's whole-instance cleanup.
         r["checks"].append("isolated_empty_native_target")
         def ds(path,readonly):
             rows=c.dataset(path)
