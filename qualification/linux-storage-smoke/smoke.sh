@@ -26,8 +26,12 @@ cleanup() {
   if [ -b "/dev/mapper/$mapper" ]; then cryptsetup close "$mapper" >/dev/null 2>&1 || rc=1; fi
   if [ -n "$loop" ]; then losetup -d "$loop" || rc=1; fi
   if mountpoint -q "$mnt" || [ -b /dev/mapper/veracrypt7 ] || [ -b "/dev/mapper/$mapper" ]; then rc=1; fi
-  rm -rf -- "$w"
+  if ! mountpoint -q "$mnt"; then rm -rf -- "$w"; fi
   if [ "$rc" = 0 ]; then echo CLEANUP_PASS >> /evidence/checks.txt; else echo FAILED_OR_INCOMPLETE >> /evidence/checks.txt; fi
+  # Only named, deliberately nonsecret evidence files leave the fixture.
+  for receipt in checks.txt kernel.txt os.txt packages.txt mode.txt upstream-archive.sha256 veracrypt-version.txt samba-version.txt; do
+    if [ -f "/evidence/$receipt" ]; then chmod 0644 "/evidence/$receipt" || rc=1; fi
+  done
   exit "$rc"
 }
 trap cleanup EXIT
@@ -45,7 +49,7 @@ if [ "$mode" = legacy ]; then
   for kind in tc vc; do
     img="$(find "$w/tcrypt-images" -maxdepth 1 -name "$kind"'_*-*-xts-aes-hidden' -type f | sort | head -n 1)"
     test -n "$img"
-    hash="$(basename "$img" | cut -d- -f3)"
+    hash="$(basename "$img" | cut -d- -f2)"
     before="$(sha256sum "$img" | cut -d' ' -f1)"
     loop="$(losetup --find --show --read-only "$img")"
     test "$(blockdev --getro "$loop")" = 1
@@ -70,6 +74,7 @@ if [ "$mode" = legacy ]; then
   done
 elif [[ "$mode" == vc-* ]]; then
   test -c /dev/mapper/control
+  test ! -e /dev/mapper/veracrypt7
   veracrypt --version > /evidence/veracrypt-version.txt
   vol="$w/generated.hc"
   pw="$(openssl rand -hex 24)"
@@ -105,7 +110,7 @@ elif [[ "$mode" == vc-* ]]; then
   test "$(sha256sum "$w/generated.hc" | cut -d' ' -f1)" = "$before"
   record "$mode-closed-full-byte-preservation"
 elif [ "$mode" = samba ]; then
-  samba --version > /evidence/samba-version.txt
+  smbd --version > /evidence/samba-version.txt
   chmod 755 "$w"
   mkdir "$w/alpha" "$w/beta" "$w/private" "$w/state" "$w/cache" "$w/lock" "$w/pid" "$w/rpc"
   chmod 755 "$w/alpha" "$w/beta"
