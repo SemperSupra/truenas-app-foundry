@@ -1,0 +1,7 @@
+ARG BASE
+FROM ${BASE}
+ARG KERNEL
+RUN set -eu; case "$KERNEL" in linux-virt|linux-lts) ;; *) exit 2;; esac; \
+    apk add --no-cache --no-scripts alpine-base openrc eudev eudev-openrc iproute2 ca-certificates kmod \
+      e2fsprogs util-linux mkinitfs grub-efi "$KERNEL" \
+      cryptsetup device-mapper ntfs-3g ntfs-3g-progs exfatprogs samba-server samba-common-tools
