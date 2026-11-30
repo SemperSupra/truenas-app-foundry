@@ -80,11 +80,49 @@ timeout -k 15s 420s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2
  -device virtio-blk-pci,drive=protected,serial=FDY_READONLY \
  -drive "file=$work/control.raw,format=raw,if=none,id=control" \
  -device virtio-blk-pci,drive=control,serial=FDY_CONTROL \
- -nic none -display none -monitor none -serial "file:$work/serial.log" -serial "file:$work/receipt-uart.log" -no-reboot
+ -nic none -display none -monitor none -serial "file:$work/serial.log" -serial "file:$work/receipt-uart.log" \
+ -qmp "unix:$work/observe.qmp,server=on,wait=off" -no-reboot &
+qpid=$!
+# Read-only independent host observation. The launch requires KVM; no fallback.
+sudo -n python3 - "$work/observe.qmp" > "$out/host-qmp.json" <<'PY'
+import json,socket,sys,time
+path=sys.argv[1]
+s=None
+for _ in range(50):
+    try:
+        s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        s.settimeout(3);s.connect(path);break
+    except OSError:
+        if s:s.close()
+        s=None;time.sleep(.1)
+assert s is not None
+with s, s.makefile('rwb') as f:
+    def receive():
+        b=f.readline(65537)
+        assert b and len(b)<=65536
+        return json.loads(b)
+    assert 'QMP' in receive()
+    def call(command):
+        f.write((json.dumps({'execute':command,'id':command})+'\n').encode());f.flush()
+        for _ in range(20):
+            row=receive()
+            if row.get('id')==command:
+                assert 'return' in row
+                return row['return']
+        raise RuntimeError('QMP response absent')
+    call('qmp_capabilities')
+    k=call('query-kvm')
+    state=call('query-status')
+    assert k.get('enabled') is True and k.get('present') is True and state.get('running') is True
+    print(json.dumps({'kvm_enabled':True,'kvm_present':True,'running':True}))
+PY
+qmp_rc=$?
+wait "$qpid"
 qrc=$?
 set -e
+printf '%s\n' "$qmp_rc" > "$out/qmp-exit.txt"
 printf '%s\n' "$qrc" > "$out/qemu-exit.txt"
-tr -d '\r' < "$work/receipt-uart.log" | grep -E '^FDY_RO (BEGIN|PASS|RESULT|KERNEL|HASH_BEFORE|HASH_AFTER|SETRW_RC|GUEST_RO_AFTER_SETRW) [A-Za-z0-9_.:+ =-]+$' > "$out/checks.txt" || true
+tr -d '\r' < "$work/receipt-uart.log" | grep -E '^FDY_RO (BEGIN|PASS|RESULT|KERNEL|VIRT|HASH_BEFORE|HASH_AFTER|SETRW_RC|GUEST_RO_AFTER_SETRW) [A-Za-z0-9_.:+ =-]+$' > "$out/checks.txt" || true
 python3 - "$work" "$out" <<'PY'
 import hashlib,json,pathlib,sys
 w,d=map(pathlib.Path,sys.argv[1:])
@@ -104,7 +142,8 @@ result=[x for x in lines if x.startswith('FDY_RO RESULT ')]
 base_ok=digest(w/'base.qcow2')==(d/'base.sha256').read_text().strip()
 derivative_after=digest(w/'guest.raw')
 derivative_ok=derivative_after==(d/'derivative-before.sha256').read_text().strip()
-passes=qrc==0 and expected==actual and result==['FDY_RO RESULT PASS'] and before==after and hash_before==[before] and hash_after==[after] and control_exact and base_ok and derivative_ok
+host_kvm_ok=int((d/'qmp-exit.txt').read_text())==0 and json.loads((d/'host-qmp.json').read_text())=={'kvm_enabled':True,'kvm_present':True,'running':True}
+passes=qrc==0 and host_kvm_ok and expected==actual and result==['FDY_RO RESULT PASS'] and before==after and hash_before==[before] and hash_after==[after] and control_exact and base_ok and derivative_ok
 # Classify only fixed milestones from the synthetic serial stream, no raw
 # serial or generated host keys are published.
 serial=(w/'serial.log').read_bytes()[-2*1024*1024:].decode('utf-8','replace')
@@ -125,7 +164,7 @@ boot={'serial_nonempty':bool(serial),
       'uart_ready':'FDY_RO_BOOT UART_READY' in serial}
 receipt={'boot_milestones':boot,'scope':'synthetic QEMU external readonly block backend; not a host/product qualification',
  'classification':'EXECUTED_PASSED' if passes else 'EXECUTED_FAILED',
- 'qemu_exit':qrc,'original_system_unchanged':base_ok,'derived_backing_unchanged':derivative_ok,'derived_backing_sha256':derivative_after,'passed_checks':sorted(actual),'missing_checks':sorted(expected-actual),
+ 'qemu_exit':qrc,'host_kvm_observed':host_kvm_ok,'guest_virt_category':[x for x in lines if x.startswith('FDY_RO VIRT ')],'original_system_unchanged':base_ok,'derived_backing_unchanged':derivative_ok,'derived_backing_sha256':derivative_after,'passed_checks':sorted(actual),'missing_checks':sorted(expected-actual),
  'protected_before_sha256':before,'protected_after_sha256':after,'host_protected_bytes_unchanged':before==after,
  'host_writable_control_exact':control_exact,'guest_hashes_match_host':hash_before==[before] and hash_after==[after],
  'guest_setrw_result':[x for x in lines if x.startswith(('FDY_RO SETRW_RC ','FDY_RO GUEST_RO_AFTER_SETRW '))],

@@ -25,10 +25,18 @@ finish() {
 }
 trap finish EXIT
 stage(){ phase="$1"; say "BEGIN $phase"; }
+stage preflight-root
 test "$(id -u)" = 0
+stage preflight-efi
 test -d /sys/firmware/efi
+stage preflight-nonce
 test "$(cat /etc/fdy-fixture-nonce)" = fdy46445267839.1
-test "$(systemd-detect-virt)" = kvm || test "$(systemd-detect-virt)" = qemu
+# A container-derived filesystem and nested host CPUID can confuse guest
+# virtualization heuristics. Record a bounded category; require independent
+# actual KVM evidence via host QMP in the runner oracle instead.
+stage preflight-virtualization
+virt="$(systemd-detect-virt --vm 2>/dev/null || true)"
+case "$virt" in kvm|qemu) say "VIRT $virt";; "") say "VIRT unavailable";; *) say "VIRT other";; esac
 say "KERNEL $(uname -r)"
 stage attachment
 ro=/dev/disk/by-id/virtio-FDY_READONLY
