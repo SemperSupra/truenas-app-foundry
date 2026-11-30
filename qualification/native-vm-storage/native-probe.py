@@ -96,7 +96,7 @@ def main():
     p.add_argument("--host",required=True);p.add_argument("--port",type=int,required=True)
     p.add_argument("--tls",action="store_true");p.add_argument("--password-file",type=pathlib.Path,required=True)
     p.add_argument("--pool",required=True);p.add_argument("--artifact-dir",type=pathlib.Path,required=True)
-    p.add_argument("--out",type=pathlib.Path,required=True)
+    p.add_argument("--out",type=pathlib.Path,required=True);p.add_argument("--plan-only",action="store_true")
     a=p.parse_args();d=a.artifact_dir
     check(os.environ.get("GITHUB_ACTIONS")=="true" and a.host=="127.0.0.1" and a.pool=="rdtepool","disposable lab only")
     nonce=(d/"fixture-nonce").read_text().strip()
@@ -114,6 +114,10 @@ def main():
     envelope={"schema":"foundry-workload-artifact/v1","product_id":"linux-storage-fixture","kind":"vm","build_sha256":canonical_digest({"recipe":recipe,"packages":sha(d/"package-versions.txt"),"base":(d/"base.sha256").read_text().strip()}),"target":{"adapter":"truenas-native-vm","platform":"truenas","version":"25.10.7","profile_sha256":canonical_digest(profile)},"artifact":{"format":"qcow2","sha256":digest},"data":{"policy":"retain-data","contract_sha256":canonical_digest(layout)}}
     inspected=inspect_layout(envelope,layout)
     r={"classification":"ORACLE_FAILURE","oracleSatisfied":False,"scope":"synthetic-native-vm-substrate-only","target":"25.10.7","envelope":envelope,"retained_layout":layout,"source_inspection":inspected,"checks":[],"boot_ids":[],"native_cleanup":False}
+    if a.plan_only:
+        r.update(classification="SOURCE_CONSISTENT_ONLY",oracleSatisfied=False)
+        a.out.write_text(json.dumps(r,indent=2,sort_keys=True)+"\n")
+        return 0
     c=None
     try:
         c=Native(a,a.password_file.read_text().strip())
