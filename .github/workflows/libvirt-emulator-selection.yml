@@ -1,0 +1,50 @@
+name: Public libvirt per-VM emulator selection
+on:
+  pull_request:
+    paths:
+      - 'qualification/libvirt-emulator-selection/**'
+      - '.github/workflows/libvirt-emulator-selection.yml'
+permissions:
+  contents: read
+jobs:
+  selection:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/libvirt-per-vm-emulator-selection-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and disposable runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/libvirt-emulator-selection/run.sh
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libvirt-daemon-system libvirt-clients qemu-system-x86 nasm
+          sudo systemctl start libvirtd
+          sudo virsh --connect qemu:///system version
+      - name: Actual parallel KVM guests and stopped emulator selection
+        run: |
+          sudo -n env GITHUB_ACTIONS=true GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" bash qualification/libvirt-emulator-selection/run.sh "$RUNNER_TEMP/emulator-selection"
+          python3 - "$RUNNER_TEMP/emulator-selection/checks.txt" <<'PY'
+          import pathlib,sys
+          expected={'distinct_same_byte_executables','stock_actual_kvm_boot','alternate_actual_kvm_boot','concurrent_distinct_processes','stopped_profile_switch','missing_emulator_refused','stock_and_fixture_bytes_preserved','all_domains_absent','owned_cleanup'}
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert len(lines)==len(expected) and set(lines)=={'PASS '+x for x in expected},lines
+          print('\n'.join(lines))
+          PY
+      - name: Retain bounded public synthetic observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: libvirt-emulator-selection
+          path: ${{ runner.temp }}/emulator-selection/
+          if-no-files-found: warn
+          retention-days: 7
