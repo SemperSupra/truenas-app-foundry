@@ -112,7 +112,14 @@ def nfsparse(p):
     # Require each selected case to actually pass, not just dependencies.
     required={"OPEN1","OPEN2","CSID1","CSID2"}
     seen={code:[] for code in required}
-    for line in lines:
+    # Upstream verbose execution emits each result as well as printresults().
+    # Only the terminal block, delimited by the last two 50-star separators
+    # before the unique aggregate, is the authoritative per-code summary.
+    summary_index=next(i for i,line in enumerate(lines) if re.fullmatch(r"Of those: (\d+) Skipped, (\d+) Failed, (\d+) Warned, (\d+) Passed",line.strip()))
+    bounds=[i for i,line in enumerate(lines[:summary_index]) if line.strip()=="*"*50]
+    if len(bounds)<2:
+        return {"error_class":"MissingTerminalCaseBlock","passed":0,"failed":failures}
+    for line in lines[bounds[-2]+1:bounds[-1]]:
         m=re.fullmatch(r"(OPEN1|OPEN2|CSID1|CSID2)\s+.+?\s+:\s+(PASS|FAIL|WARN|NOTSUPP|SKIP|OMIT|NOTRUN)\s*",line)
         if m:seen[m.group(1)].append(m.group(2))
     selected_ok=all(status==["PASS"] for status in seen.values())
@@ -132,7 +139,7 @@ if mode=="smb":
         results.append(suite(name,["smbtorture","//127.0.0.1/fixture","-U","fixture%fixture-public-pass","--option=client smb encrypt=required","--format=subunit",name],parser=smbparse,limit=160))
 elif mode=="nfs":
     # Upstream test client, AUTH_SYS in isolated fixture only.
-    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","-v","--jsonout="+str(w/"pynfs.json"),"OPEN1","OPEN2","CSID1","CSID2"],parser=nfsparse,limit=360,cwd=w/"pynfs/nfs4.1"))
+    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","--showpass","--jsonout="+str(w/"pynfs.json"),"OPEN1","OPEN2","CSID1","CSID2"],parser=nfsparse,limit=360,cwd=w/"pynfs/nfs4.1"))
 else:
     env=dict(os.environ,LIBISCSI_CHAP_USERNAME="fixture",LIBISCSI_CHAP_PASSWORD="fixture-public-pass")
     for name in ("SCSI.Inquiry","SCSI.ReadCapacity10","SCSI.Read10"):
