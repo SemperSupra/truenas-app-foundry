@@ -65,21 +65,53 @@ def server():
     if mode!="iscsi":assert all((p,k) in seen for p,k in (("a","lock-held"),("b","lock-conflict"),("a","lock-released"),("b","lock-acquired")))
 def lock():
     p=root/"shared/lock.bin"
-    if role=="a":
-        with p.open("r+b") as f:
-            fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1);mark("lock-held")
-            wait("b:lock-conflict")
-            fcntl.lockf(f,fcntl.LOCK_UN,1);mark("lock-released")
-            wait("b:lock-acquired")
-    else:
-        wait("a:lock-held")
-        with p.open("r+b") as f:
-            try:fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
-            except OSError as e:assert e.errno in (errno.EACCES,errno.EAGAIN)
-            else:raise RuntimeError("conflicting byte lock incorrectly granted")
-            mark("lock-conflict");wait("a:lock-released")
-            fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1);fcntl.lockf(f,fcntl.LOCK_UN,1);mark("lock-acquired")
-    say("lock-tested")
+    stage="preflight"
+    def note(name,**kwargs):
+        emit("EVENT",{"kind":"lock-observation","role":role,"stage":name,**kwargs})
+    try:
+        # Keep the identities, permissions and locking semantics unchanged.
+        note(stage,euid=os.geteuid(),egid=os.getegid())
+        stage="stat"
+        st=p.stat()
+        note(stage,mode=st.st_mode&0o7777,uid=st.st_uid,gid=st.st_gid)
+        if role=="a":
+            stage="open"
+            with p.open("r+b") as f:
+                note(stage)
+                stage="acquire"
+                fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
+                note(stage)
+                stage="mark-held";mark("lock-held")
+                stage="await-conflict";wait("b:lock-conflict")
+                stage="unlock";fcntl.lockf(f,fcntl.LOCK_UN,1)
+                note(stage)
+                stage="mark-released";mark("lock-released")
+                stage="await-acquired";wait("b:lock-acquired")
+        else:
+            stage="await-held";wait("a:lock-held")
+            stage="open"
+            with p.open("r+b") as f:
+                note(stage)
+                stage="conflict"
+                try:fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
+                except OSError as e:
+                    note(stage,errno=e.errno)
+                    if e.errno not in (errno.EACCES,errno.EAGAIN):raise
+                else:
+                    fcntl.lockf(f,fcntl.LOCK_UN,1)
+                    raise RuntimeError("conflicting byte lock incorrectly granted")
+                stage="mark-conflict";mark("lock-conflict")
+                stage="await-release";wait("a:lock-released")
+                stage="reacquire"
+                fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
+                note(stage)
+                stage="unlock";fcntl.lockf(f,fcntl.LOCK_UN,1)
+                stage="mark-acquired";mark("lock-acquired")
+        note("completed")
+        say("lock-tested")
+    except Exception as e:
+        note(stage,classification="failed",error_class=type(e).__name__,errno=getattr(e,"errno",None))
+        raise
 def data_for(r):return hashlib.shake_256(("synthetic multi-host "+r).encode()).digest(16*1024*1024)
 def payload(path,r,write):
     expected=hashlib.sha256(data_for(r)).digest()
@@ -89,7 +121,12 @@ def payload(path,r,write):
 def runner():
     uid="20001" if role=="a" else "20002"
     group=["setpriv","--reuid="+uid,"--regid=20000","--clear-groups"] if mode=="nfs" else []
-    if mode!="iscsi":subprocess.run(group+[sys.executable,__file__,"lock",role,mode,nic,dev,work],check=True,timeout=300)
+    if mode!="iscsi":
+        try:
+            subprocess.run(group+[sys.executable,__file__,"lock",role,mode,nic,dev,work],check=True,timeout=300)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError) as e:
+            emit("EVENT",{"kind":"lock-child-failure","role":role,"error_class":type(e).__name__,"returncode":getattr(e,"returncode",None),"errno":getattr(e,"errno",None)})
+            raise
     mark("attached");wait("a:attached");wait("b:attached")
     dest=root if mode=="iscsi" else root/("private-"+role)
     for s in scenarios:
