@@ -108,8 +108,20 @@ def nfsparse(p):
     skipped,failures,warned,passed=map(int,matches[0].groups())
     if failures!=int(data["failures"]):
         return {"error_class":"ReportSummaryMismatch","passed":0,"failed":failures,"suite_reported_failures":int(data["failures"])}
+    # Explicit case codes from the pinned v4.1 suite: there is no "lock" flag.
+    # Require each selected case to actually pass, not just dependencies.
+    required={"OPEN1","OPEN2","CSID1","CSID2"}
+    seen={code:[] for code in required}
+    for line in lines:
+        m=re.fullmatch(r"(OPEN1|OPEN2|CSID1|CSID2)\s+.+?\s+:\s+(PASS|FAIL|WARN|NOTSUPP|SKIP|OMIT|NOTRUN)\s*",line)
+        if m:seen[m.group(1)].append(m.group(2))
+    selected_ok=all(status==["PASS"] for status in seen.values())
+    cleanup_warning=any("WARNING: could not clean testdir" in line for line in lines)
+    interrupted=any("Tests interrupted!" in line for line in lines)
+    if not selected_ok or cleanup_warning or interrupted:
+        return {"error_class":"SelectedCaseOrCleanupUnproven","passed":passed,"failed":failures,"warned":warned,"skipped":skipped,"selected_cases":seen,"cleanup_warning":cleanup_warning,"interrupted":interrupted}
     bad=[t["code"] for t in data.get("testcase",[]) if "failure" in t and isinstance(t.get("code"),str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}",t["code"])][:128]
-    return {"passed":passed,"failed":failures,"warned":warned,"skipped":skipped,"suite_reported_tests":data["tests"],"suite_reported_skips":data["skipped"],"nonpassing_case_names":bad,"format":"pynfs-json-plus-terminal-summary",**({"error_class":"SuiteWarningsRequireReview"} if warned else {})}
+    return {"passed":passed,"failed":failures,"warned":warned,"skipped":skipped,"suite_reported_tests":data["tests"],"suite_reported_skips":data["skipped"],"nonpassing_case_names":bad,"selected_cases":seen,"format":"pynfs-json-plus-terminal-summary",**({"error_class":"SuiteWarningsRequireReview"} if warned else {})}
 def iscparse(p):
     x=ET.parse(w/"CUnitAutomated-Results.xml").getroot()
     passed=len(x.findall(".//CUNIT_RUN_TEST_SUCCESS"));failed=len(x.findall(".//CUNIT_RUN_TEST_FAILURE"))
@@ -120,7 +132,7 @@ if mode=="smb":
         results.append(suite(name,["smbtorture","//127.0.0.1/fixture","-U","fixture%fixture-public-pass","--option=client smb encrypt=required","--format=subunit",name],parser=smbparse,limit=160))
 elif mode=="nfs":
     # Upstream test client, AUTH_SYS in isolated fixture only.
-    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","-v","--jsonout="+str(w/"pynfs.json"),"lock","open"],parser=nfsparse,limit=360,cwd=w/"pynfs/nfs4.1"))
+    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","-v","--jsonout="+str(w/"pynfs.json"),"OPEN1","OPEN2","CSID1","CSID2"],parser=nfsparse,limit=360,cwd=w/"pynfs/nfs4.1"))
 else:
     env=dict(os.environ,LIBISCSI_CHAP_USERNAME="fixture",LIBISCSI_CHAP_PASSWORD="fixture-public-pass")
     for name in ("SCSI.Inquiry","SCSI.ReadCapacity10","SCSI.Read10"):
