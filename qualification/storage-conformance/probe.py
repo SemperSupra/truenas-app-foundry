@@ -63,7 +63,7 @@ def snap(suite,point):
                 try:d["lio_statistics"][f.parent.name+"/"+f.name]=int(f.read_text().strip())
                 except (OSError,ValueError):pass
     emit("METRIC",d)
-def suite(name,cmd,env=None,parser=None,limit=150):
+def suite(name,cmd,env=None,parser=None,limit=150,cwd=None):
     snap(name,"before")
     stop=threading.Event()
     def sample():
@@ -71,7 +71,7 @@ def suite(name,cmd,env=None,parser=None,limit=150):
     th=threading.Thread(target=sample,daemon=True);th.start()
     start=time.monotonic_ns();rc=None;summary={}
     try:
-        p=subprocess.run(cmd,cwd=w,env=env,capture_output=True,timeout=limit)
+        p=subprocess.run(cmd,cwd=cwd if cwd is not None else w,env=env,capture_output=True,timeout=limit)
         rc=p.returncode
         summary=parser(p) if parser else {}
     except subprocess.TimeoutExpired:summary={"timeout":True}
@@ -91,13 +91,25 @@ def smbparse(p):
         if m and len(cases)<128:cases.append({"status":m[1],"case":m[2]})
     return {"passed":c["success"],"failed":c["failure"]+c["error"]+c["uxsuccess"],"skipped":c["skip"],"expected_failures":c["xfail"],"format":"subunit","nonpassing_case_names":cases}
 def nfsparse(p):
-    data=json.loads((w/"pynfs.json").read_text())
-    # JSON may include unselected cases; count only explicit terminal PASS/FAIL lines,
-    # preserve JSON aggregate and require a positive explicit PASS count.
+    # The upstream launcher writes JSON only after execution; report missing
+    # output separately from launch errors, retaining subprocess exit status.
     lines=p.stdout.decode(errors="replace").splitlines()
-    success=sum(bool(re.search(r"\bPASS\b",l)) and not re.search(r"\b(?:FAIL|WARN|OMIT)\b",l) for l in lines)
-    failures=int(data["failures"])
-    return {"passed":success,"failed":failures,"suite_reported_tests":data["tests"],"suite_reported_skips":data["skipped"],"format":"pynfs-json-plus-text"}
+    report=w/"pynfs.json"
+    if not report.is_file():
+        diag=p.stderr.decode(errors="replace")+"\n"+"\n".join(lines)
+        labels={"module-not-found":"ModuleNotFoundError","import-error":"ImportError","unknown-code-or-flag":"Unknown code or flag","initialization-failed":"Initialization failed","permission-denied":"Permission denied","connection-refused":"Connection refused","traceback":"Traceback (most recent call last)"}
+        return {"error_class":"MissingSuiteReport","diagnostic_classes":[k for k,v in labels.items() if v in diag],"failed":0,"passed":0}
+    data=json.loads(report.read_text())
+    # Exact upstream terminal aggregate, not a count of arbitrary PASS words.
+    matches=[re.fullmatch(r"Of those: (\d+) Skipped, (\d+) Failed, (\d+) Warned, (\d+) Passed",l.strip()) for l in lines]
+    matches=[m for m in matches if m]
+    if len(matches)!=1:
+        return {"error_class":"MissingOrAmbiguousSummary","passed":0,"failed":0}
+    skipped,failures,warned,passed=map(int,matches[0].groups())
+    if failures!=int(data["failures"]):
+        return {"error_class":"ReportSummaryMismatch","passed":0,"failed":failures,"suite_reported_failures":int(data["failures"])}
+    bad=[t["code"] for t in data.get("testcase",[]) if "failure" in t and isinstance(t.get("code"),str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}",t["code"])][:128]
+    return {"passed":passed,"failed":failures,"warned":warned,"skipped":skipped,"suite_reported_tests":data["tests"],"suite_reported_skips":data["skipped"],"nonpassing_case_names":bad,"format":"pynfs-json-plus-terminal-summary",**({"error_class":"SuiteWarningsRequireReview"} if warned else {})}
 def iscparse(p):
     x=ET.parse(w/"CUnitAutomated-Results.xml").getroot()
     passed=len(x.findall(".//CUNIT_RUN_TEST_SUCCESS"));failed=len(x.findall(".//CUNIT_RUN_TEST_FAILURE"))
@@ -108,7 +120,7 @@ if mode=="smb":
         results.append(suite(name,["smbtorture","//127.0.0.1/fixture","-U","fixture%fixture-public-pass","--option=client smb encrypt=required","--format=subunit",name],parser=smbparse,limit=160))
 elif mode=="nfs":
     # Upstream test client, AUTH_SYS in isolated fixture only.
-    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","-v","--jsonout="+str(w/"pynfs.json"),"lock","open"],parser=nfsparse,limit=360))
+    results.append(suite("pynfs-v4.1-lock-open",[sys.executable,str(w/"pynfs/nfs4.1/testserver.py"),"127.0.0.1:/","--minorversion=1","--maketree","--rundeps","-v","--jsonout="+str(w/"pynfs.json"),"lock","open"],parser=nfsparse,limit=360,cwd=w/"pynfs/nfs4.1"))
 else:
     env=dict(os.environ,LIBISCSI_CHAP_USERNAME="fixture",LIBISCSI_CHAP_PASSWORD="fixture-public-pass")
     for name in ("SCSI.Inquiry","SCSI.ReadCapacity10","SCSI.Read10"):
