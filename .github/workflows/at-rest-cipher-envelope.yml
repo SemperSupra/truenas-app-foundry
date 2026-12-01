@@ -1,0 +1,47 @@
+name: Public storage at-rest cipher envelope and offline metadata
+on:
+  pull_request:
+    paths:
+      - 'qualification/at-rest-cipher-envelope/**'
+      - '.github/workflows/at-rest-cipher-envelope.yml'
+permissions:
+  contents: read
+jobs:
+  cipher:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/at-rest-cipher-envelope-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [host, no-aes]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and disposable guest
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/at-rest-cipher-envelope/run.sh
+          bash -n qualification/at-rest-cipher-envelope/guest.sh
+          python3 -m py_compile qualification/at-rest-cipher-envelope/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Exercise actual kernel ciphers and KDF costs
+        env:
+          CPU: ${{ matrix.cpu }}
+        run: bash qualification/at-rest-cipher-envelope/run.sh "$RUNNER_TEMP/cipher-receipt" "$CPU"
+      - name: Retain numeric synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: at-rest-cipher-${{ matrix.cpu }}
+          path: ${{ runner.temp }}/cipher-receipt/
+          if-no-files-found: warn
+          retention-days: 7
