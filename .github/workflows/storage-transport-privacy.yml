@@ -1,0 +1,56 @@
+name: Public storage transport privacy comparison
+on:
+  pull_request:
+    paths:
+      - 'qualification/storage-transport-privacy/**'
+      - '.github/workflows/storage-transport-privacy.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/storage-transport-privacy-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        protocol: [iscsi, smb, nfs]
+        transport: [direct, wg, esp]
+        include:
+          - protocol: smb
+            transport: native-seal
+          - protocol: smb
+            transport: wg-seal
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit source and disposable guests
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/storage-transport-privacy/run.sh
+          bash -n qualification/storage-transport-privacy/guest.sh
+          bash -n qualification/storage-transport-privacy/transport.sh
+          python3 -m py_compile qualification/storage-transport-privacy/measure.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso wireguard-tools
+      - name: Exercise actual protocol and transport on owned link
+        env:
+          PROTOCOL: ${{ matrix.protocol }}
+          PROFILE: ${{ matrix.transport }}
+        run: bash qualification/storage-transport-privacy/run.sh "$PROTOCOL" "$RUNNER_TEMP/wire-receipt" "$PROFILE"
+      - name: Retain aggregated traffic and performance receipts only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: storage-transport-${{ matrix.protocol }}-${{ matrix.transport }}
+          path: ${{ runner.temp }}/wire-receipt/
+          if-no-files-found: warn
+          retention-days: 7
