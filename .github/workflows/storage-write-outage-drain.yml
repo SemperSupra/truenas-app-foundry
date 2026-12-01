@@ -1,0 +1,46 @@
+name: Public storage active-write outage and safe drain
+on:
+  pull_request:
+    paths:
+      - 'qualification/storage-write-outage-drain/**'
+      - '.github/workflows/storage-write-outage-drain.yml'
+permissions:
+  contents: read
+jobs:
+  faults:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/storage-write-outage-drain-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [iscsi, smb, nfs]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and disposable guests
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/storage-write-outage-drain/{run,guest}.sh
+          python3 -m py_compile qualification/storage-write-outage-drain/measure.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Exercise actual write outage and new-access fence
+        env:
+          PROTOCOL: ${{ matrix.protocol }}
+        run: bash qualification/storage-write-outage-drain/run.sh "$PROTOCOL" "$RUNNER_TEMP/drain-receipt"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: storage-write-outage-drain-${{ matrix.protocol }}
+          path: ${{ runner.temp }}/drain-receipt/
+          if-no-files-found: warn
+          retention-days: 7
