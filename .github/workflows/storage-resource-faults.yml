@@ -1,0 +1,52 @@
+name: Public encrypted storage resource and abrupt guest faults
+on:
+  pull_request:
+    paths:
+      - 'qualification/storage-resource-faults/**'
+      - '.github/workflows/storage-resource-faults.yml'
+permissions:
+  contents: read
+jobs:
+  faults:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/storage-resource-power-faults-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [resources, power]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit source and disposable guest prerequisites
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          for script in qualification/storage-resource-faults/*.sh; do bash -n "$script"; done
+          python3 -m py_compile qualification/storage-resource-faults/*.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Exercise actual kernel resource faults or abrupt guest termination
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          case "$SCENARIO" in
+            resources) bash qualification/storage-resource-faults/run.sh "$RUNNER_TEMP/fault-receipt" ;;
+            power) bash qualification/storage-resource-faults/powerrun.sh "$RUNNER_TEMP/fault-receipt" ;;
+            *) exit 2 ;;
+          esac
+      - name: Retain numeric synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: storage-resource-faults-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/fault-receipt/
+          if-no-files-found: warn
+          retention-days: 7
