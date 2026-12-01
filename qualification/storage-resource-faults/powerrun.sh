@@ -14,7 +14,7 @@ finish(){
   set +e
   if [[ -n "$child" ]]; then
     # QMP quit only on the private, run-owned UNIX socket.
-    if [[ -S "$w/qmp.sock" ]]; then python3 "$here/qmp.py" "$w/qmp.sock" >/dev/null 2>&1 || true; fi
+    if [[ -S "$w/qmp.sock" ]]; then sudo -n python3 "$here/qmp.py" "$w/qmp.sock" >/dev/null 2>&1 || true; fi
     wait "$child" 2>/dev/null || true
   fi
   for mode in prepare recover; do
@@ -26,7 +26,7 @@ finish(){
 }
 trap finish EXIT
 base=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
-phase acquire
+phase=acquire
 curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
 test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
 qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/os.qcow2"
@@ -52,7 +52,7 @@ launch(){
     -nic user,model=virtio-net-pci -display none -monitor none -qmp "unix:$w/qmp.sock,server=on,wait=off" \
     -serial "file:$w/$mode.serial" -serial "file:$w/$mode.receipt" -no-reboot
 }
-phase first-boot
+phase=first-boot
 launch prepare & child=$!
 for n in {1..600}; do
   if tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER READY pending-unflushed-write'; then break; fi
@@ -60,12 +60,12 @@ for n in {1..600}; do
 done
 tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER PASS committed-fsync'
 tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER READY pending-unflushed-write'
-phase abrupt-guest-stop
+phase=abrupt-guest-stop
 # QMP quit ends execution without guest ACPI shutdown; host caches may still flush.
 sudo -n python3 "$here/qmp.py" "$w/qmp.sock" > "$out/injection.json"
 wait "$child"; child=""
 if tr -d '\r' < "$w/prepare.receipt" | grep -q '^FDY_POWER RESULT '; then exit 1; fi
-phase second-boot-same-disk
+phase=second-boot-same-disk
 launch recover & child=$!
 wait "$child"; child=""
 for mode in prepare recover; do tr -d '\r' < "$w/$mode.receipt" | grep -E '^FDY_POWER (PASS|READY|RESULT|METRIC) ' > "$out/$mode.txt"; done
