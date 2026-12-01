@@ -11,7 +11,7 @@ say(){ printf 'FDY_MULTI %s\n' "$*"; }
 phase=preflight
 stage(){ phase="$1"; say "PHASE $phase"; }
 w="$(mktemp -d /var/tmp/fdy-multi.XXXXXX)"
-mkdir "$w/seed" "$w/data"
+mkdir "$w/seed" "$w/data" "$w/code"
 role=unknown; mode=unknown; nic=""; published=0; pid=""
 declare -a loops=() maps=()
 baseiqn=iqn.2026-01.example.fixture:multi
@@ -68,9 +68,9 @@ finish(){
 }
 trap finish EXIT
 mount -o ro /dev/disk/by-label/cidata "$w/seed" || mount -o ro /dev/disk/by-label/CIDATA "$w/seed"
-role="$(cat "$w/seed/role")"; mode="$(cat "$w/seed/mode")"; cp "$w/seed"/{coord,telemetry}.py "$w/"
+role="$(cat "$w/seed/role")"; mode="$(cat "$w/seed/mode")"; cp "$w/seed"/{coord,telemetry}.py "$w/code/"
 umount "$w/seed"
-chmod 711 "$w"; chmod 644 "$w"/{coord,telemetry}.py
+chmod 711 "$w"; chmod 755 "$w/code"; chmod 644 "$w/code"/{coord,telemetry}.py
 say "KERNEL $(uname -r)"
 stage private-link
 case "$role" in server) addr=192.0.2.1; mac=52:54:00:12:34:01;; a) addr=192.0.2.2; mac=52:54:00:12:34:02;; b) addr=192.0.2.3; mac=52:54:00:12:34:03;; *) exit 2;; esac
@@ -173,19 +173,19 @@ EOF
       ;;
   esac
   stage serve
-  python3 "$w/coord.py" server "$role" "$mode" "$nic" "$dev" "$w"
+  python3 "$w/code/coord.py" server "$role" "$mode" "$nic" "$dev" "$w"
   stage withdraw
   retire
   stage independent-verify
   if [[ "$mode" = iscsi ]]; then
-    for r in a b; do mount -t ext4 "/dev/mapper/fdy-multi-$r" "$w/data"; python3 "$w/coord.py" verify "$r" "$mode" "$nic" - "$w"; umount "$w/data"; say "PASS server-integrity-$r"; done
+    for r in a b; do mount -t ext4 "/dev/mapper/fdy-multi-$r" "$w/data"; python3 "$w/code/coord.py" verify "$r" "$mode" "$nic" - "$w"; umount "$w/data"; say "PASS server-integrity-$r"; done
   else
     mount -t ext4 "$dev" "$w/data"
-    for r in a b; do python3 "$w/coord.py" verify "$r" "$mode" "$nic" - "$w"; say "PASS server-integrity-$r"; done
+    for r in a b; do python3 "$w/code/coord.py" verify "$r" "$mode" "$nic" - "$w"; say "PASS server-integrity-$r"; done
   fi
 else
   stage wait-server
-  python3 "$w/coord.py" ping "$role" "$mode" "$nic" - "$w"
+  python3 "$w/code/coord.py" ping "$role" "$mode" "$nic" - "$w"
   other=a; [[ "$role" != a ]] || other=b
   uid=20001; [[ "$role" != b ]] || uid=20002
   otheruid=20001; [[ "$other" != b ]] || otheruid=20002
@@ -214,7 +214,7 @@ else
       grep -qx "synthetic private $other" "$w/same.txt"
       say "PASS same-identity-other-machine"
       printf 'username=fdy_%s\npassword=public-fixture-%s\n' "$role" "$role" > "$w/credentials"
-      timeout -k 5s 25s mount -t cifs //192.0.2.1/fixture "$w/data" -o "credentials=$w/credentials,vers=3.1.1,seal,cache=none,uid=$uid,gid=20000,nosharesock"
+      timeout -k 5s 25s mount -t cifs //192.0.2.1/fixture "$w/data" -o "credentials=$w/credentials,vers=3.1.1,seal,cache=none,nolease,forcemandatorylock,uid=$uid,gid=20000,nosharesock"
       ;;
     nfs)
       timeout -k 5s 25s mount -t nfs -o vers=4.2,proto=tcp,actimeo=0,soft,timeo=20,retrans=2 192.0.2.1:/ "$w/data"
@@ -252,9 +252,9 @@ else
       ;;
   esac
   stage shared-load
-  python3 "$w/coord.py" client "$role" "$mode" "$nic" "$dev" "$w"
+  python3 "$w/code/coord.py" client "$role" "$mode" "$nic" "$dev" "$w"
   stage detach
   retire
   say "PASS client-detached"
-  python3 "$w/coord.py" retired "$role" "$mode" "$nic" - "$w"
+  python3 "$w/code/coord.py" retired "$role" "$mode" "$nic" - "$w"
 fi

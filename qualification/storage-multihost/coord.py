@@ -30,6 +30,15 @@ def server():
     def record(who,key):
         if key not in allowed or (who,key) in seen:raise ValueError("invalid mark")
         seen[(who,key)]=time.monotonic_ns()
+        if mode=="smb" and key in ("lock-held","lock-conflict","lock-released","lock-acquired"):
+            # Independent server census. No filenames, principals or raw status are emitted.
+            try:
+                p=subprocess.run(["smbstatus","--json","--configfile="+str(w/"smb.conf")],capture_output=True,timeout=4)
+                data=json.loads(p.stdout)
+                locks=data.get("byte_range_locks")
+                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"status_rc":p.returncode,"count":len(locks) if isinstance(locks,(dict,list)) else None})
+            except (OSError,ValueError,subprocess.TimeoutExpired):
+                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"count":None})
         for s in scenarios:
             people=members[s]
             if key=="ready-"+s and all((p,key) in seen for p in people):snap("server",mode,nic,dev.split(","),work,s,"before")
@@ -123,9 +132,12 @@ def runner():
     group=["setpriv","--reuid="+uid,"--regid=20000","--clear-groups"] if mode=="nfs" else []
     if mode!="iscsi":
         try:
-            subprocess.run(group+[sys.executable,__file__,"lock",role,mode,nic,dev,work],check=True,timeout=300)
+            subprocess.run(group+[sys.executable,__file__,"lock",role,mode,nic,dev,work],stderr=subprocess.PIPE,check=True,timeout=300)
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError) as e:
-            emit("EVENT",{"kind":"lock-child-failure","role":role,"error_class":type(e).__name__,"returncode":getattr(e,"returncode",None),"errno":getattr(e,"errno",None)})
+            err=getattr(e,"stderr",None) or b""
+            if isinstance(err,str):err=err.encode()
+            categories=[name for name,needle in (("module-import",b"ModuleNotFoundError"),("permission",b"PermissionError"),("cannot-open-script",b"can't open file"),("runtime",b"RuntimeError")) if needle in err]
+            emit("EVENT",{"kind":"lock-child-failure","role":role,"error_class":type(e).__name__,"returncode":getattr(e,"returncode",None),"errno":getattr(e,"errno",None),"stderr_bytes":len(err),"categories":categories})
             raise
     mark("attached");wait("a:attached");wait("b:attached")
     dest=root if mode=="iscsi" else root/("private-"+role)
