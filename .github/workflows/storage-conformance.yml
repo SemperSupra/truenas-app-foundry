@@ -1,0 +1,46 @@
+name: Public encrypted storage conformance and native metrics
+on:
+  pull_request:
+    paths:
+      - 'qualification/storage-conformance/**'
+      - '.github/workflows/storage-conformance.yml'
+permissions:
+  contents: read
+jobs:
+  conformance:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/storage-conformance-native-metrics-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [nfs]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and disposable guest
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          sudo -n test -w /dev/kvm
+          bash -n qualification/storage-conformance/{run,guest}.sh
+          python3 -m py_compile qualification/storage-conformance/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Execute stock suite subsets with native instrumentation
+        env:
+          PROTOCOL: ${{ matrix.protocol }}
+        run: bash qualification/storage-conformance/run.sh "$RUNNER_TEMP/conformance-receipt" "$PROTOCOL"
+      - name: Retain bounded suite and counter evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: storage-conformance-${{ matrix.protocol }}
+          path: ${{ runner.temp }}/conformance-receipt/
+          if-no-files-found: warn
+          retention-days: 7
