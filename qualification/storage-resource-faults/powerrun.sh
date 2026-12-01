@@ -18,8 +18,32 @@ finish(){
     wait "$child" 2>/dev/null || true
   fi
   for mode in prepare recover; do
-    if [[ -f "$w/$mode.receipt" ]]; then tr -d '\r' < "$w/$mode.receipt" | grep -E '^FDY_POWER (PASS|READY|RESULT|METRIC) ' > "$out/$mode.txt" || true; fi
+    if [[ -f "$w/$mode.receipt" ]]; then tr -d '\r' < "$w/$mode.receipt" | grep -E '^FDY_POWER (BEGIN|PASS|READY|RESULT|METRIC) ' > "$out/$mode.txt" || true; fi
   done
+  # Retain only bounded stage counts/classifications, never raw boot logs.
+  python3 - "$w" "$out" <<'PY'
+import json,pathlib,re,sys
+w,out=map(pathlib.Path,sys.argv[1:])
+report={}
+for m in ("prepare","recover"):
+    p=w/(m+".serial")
+    s=p.read_bytes()[-2**20:].decode(errors="replace") if p.exists() else ""
+    r=w/(m+".receipt")
+    u=r.read_bytes()[-2**20:].decode(errors="replace") if r.exists() else ""
+    report[m]={
+      "console_bytes":p.stat().st_size if p.exists() else 0,
+      "uart_bytes":r.stat().st_size if r.exists() else 0,
+      "early_start": "FDY_POWER_EARLY START" in s,
+      "early_fail":re.findall(r"FDY_POWER_EARLY FAIL phase=(early-[a-z-]+) rc=([0-9]+)",s)[-4:],
+      "cloud_init_seen":bool(re.search(r"cloud-init|cloudinit",s,re.I)),
+      "cloud_init_final_seen":bool(re.search(r"cloud-init.*finished|Cloud-init.*final",s,re.I)),
+      "cloud_init_failure_seen":bool(re.search(r"Failed to run module scripts-user|Failed to start.*Cloud-init|scripts-user.*failed",s,re.I)),
+      "kernel_panic_seen":"Kernel panic" in s,
+      "login_seen":bool(re.search(r"login:",s)),
+      "last_uart_phase":re.findall(r"FDY_POWER BEGIN ([a-z-]+)",u)[-1:]
+    }
+(out/"boot-diagnostics.json").write_text(json.dumps(report,indent=2)+"\n")
+PY
   printf 'exit=%s phase=%s\n' "$rc" "$phase" > "$out/runner-status.txt"
   rm -rf "$w"
   exit "$rc"
@@ -40,13 +64,13 @@ for mode in prepare recover; do
   printf '%s\n' "$mode" > "$w/$mode.seed/mode"
   printf 'instance-id: fdy-power-%s-%s\nlocal-hostname: fdy-power\n' "$GITHUB_RUN_ID" "$mode" > "$w/$mode.seed/meta-data"
   xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/$mode.iso" "$w/$mode.seed"
-  touch "$w/$mode.receipt"
+  touch "$w/$mode.receipt" "$w/$mode.serial"
 done
 launch(){
   mode="$1"
   rm -f "$w/qmp.sock"
-  timeout -k 10s 700s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
-    -drive "file=$w/os.qcow2,format=qcow2,if=virtio,cache=none" \
+  timeout -k 10s 700s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 \
+    -drive "file=$w/os.qcow2,format=qcow2,if=virtio" \
     -drive "file=$w/data.raw,format=raw,if=none,id=data,cache=none" -device virtio-blk-pci,drive=data,serial=fdy-fault-data \
     -drive "file=$w/$mode.iso,format=raw,media=cdrom,readonly=on" \
     -nic user,model=virtio-net-pci -display none -monitor none -qmp "unix:$w/qmp.sock,server=on,wait=off" \
@@ -56,7 +80,9 @@ phase=first-boot
 launch prepare & child=$!
 for n in {1..600}; do
   if tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER READY pending-unflushed-write'; then break; fi
-  kill -0 "$child"; sleep 1
+  if tr -d '\r' < "$w/prepare.receipt" | grep -q "^FDY_POWER RESULT FAIL "; then phase=first-guest-reported-failure; exit 1; fi
+  if ! kill -0 "$child" 2>/dev/null; then phase=first-guest-exited; wait "$child" || true; child=""; exit 1; fi
+  sleep 1
 done
 tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER PASS committed-fsync'
 tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER READY pending-unflushed-write'
@@ -68,7 +94,7 @@ if tr -d '\r' < "$w/prepare.receipt" | grep -q '^FDY_POWER RESULT '; then exit 1
 phase=second-boot-same-disk
 launch recover & child=$!
 wait "$child"; child=""
-for mode in prepare recover; do tr -d '\r' < "$w/$mode.receipt" | grep -E '^FDY_POWER (PASS|READY|RESULT|METRIC) ' > "$out/$mode.txt"; done
+for mode in prepare recover; do tr -d '\r' < "$w/$mode.receipt" | grep -E '^FDY_POWER (BEGIN|PASS|READY|RESULT|METRIC) ' > "$out/$mode.txt"; done
 python3 - "$out" <<'PY'
 import json,pathlib,sys
 d=pathlib.Path(sys.argv[1]);a=(d/"prepare.txt").read_text().splitlines();b=(d/"recover.txt").read_text().splitlines()
