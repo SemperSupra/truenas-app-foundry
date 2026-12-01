@@ -137,10 +137,20 @@ PY
       systemctl stop smbd nmbd || true
       mkdir -p "$w/smb-private" "$w/smb-lock" "$w/smb-state" "$w/smb-cache" "$w/smb-pid"
       enc=off; [[ "$profile" != native-seal && "$profile" != wg-seal ]] || enc=required
+      bindaddr="$serveraddr"
+      # Samba 4.22.11 source3/lib/interface.c rejects probed non-broadcast
+      # interfaces. A specific non-network/non-broadcast IP/prefix instead
+      # constructs the explicit descriptor. Never bind to wildcard or underlay.
+      if [[ "$profile" = wg || "$profile" = wg-seal ]]; then
+        stage smb-wireguard-bind
+        test "$serveraddr" = 198.18.0.1
+        ip -4 -o addr show dev fdywg | awk '{print $4}' | grep -Fxq "$serveraddr/30"
+        bindaddr="$serveraddr/30"
+      fi
       cat > "$w/smb.conf" <<EOF
 [global]
 server role = standalone server
-interfaces = $serveraddr
+interfaces = $bindaddr
 bind interfaces only = yes
 smb ports = 445
 server min protocol = SMB3_00
@@ -164,6 +174,19 @@ EOF
       test "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid"
       test "$(ps -o pgid= -p "$" | tr -d ' ')" != "$pid"
       say "PASS smbd-process-group-isolated"
+      if [[ "$profile" = wg || "$profile" = wg-seal ]]; then
+        stage smb-wireguard-listener
+        for attempt in {1..30}; do
+          listeners="$(ss -H -ltn 'sport = :445' | awk '{print $4}' | sort -u)"
+          if [[ -n "$listeners" ]]; then break; fi
+          kill -0 "$pid"; sleep .2
+        done
+        if [[ "$listeners" != "$serveraddr:445" ]]; then
+          if [[ -z "$listeners" ]]; then say "DIAG smb-listener-absent"; else say "DIAG smb-listener-scope-mismatch"; fi
+          exit 1
+        fi
+        say "PASS smb-tunnel-only-listener"
+      fi
       ;;
     nfs)
       systemctl stop nfs-kernel-server || true
@@ -210,7 +233,26 @@ else
     smb)
       securityopt=sign; [[ "$profile" != native-seal && "$profile" != wg-seal ]] || securityopt=seal
       printf 'username=nobody\npassword=fixture-public-pass\n' > "$w/credentials"
-      timeout -k 5s 25s mount -t cifs "//$serveraddr/fixture" "$w/data" -o "credentials=$w/credentials,vers=3.1.1,$securityopt,cache=none"
+      set +e
+      timeout -k 5s 25s mount -t cifs "//$serveraddr/fixture" "$w/data" -o "credentials=$w/credentials,vers=3.1.1,$securityopt,cache=none" >"$w/cifs-attach.log" 2>&1
+      mount_rc=$?
+      set -e
+      if [[ "$mount_rc" != 0 ]]; then
+        reason=unclassified
+        if [[ "$mount_rc" = 124 || "$mount_rc" = 137 ]]; then reason=timeout
+        elif grep -Eqi 'error\(111\)|connection refused' "$w/cifs-attach.log"; then reason=connection-refused
+        elif grep -Eqi 'error\(113\)|no route to host|network is unreachable' "$w/cifs-attach.log"; then reason=route-unavailable
+        elif grep -Eqi 'error\(13\)|permission denied|access denied' "$w/cifs-attach.log"; then reason=access-denied
+        elif grep -Eqi 'error\(95\)|operation not supported|protocol not supported' "$w/cifs-attach.log"; then reason=protocol-unsupported
+        elif grep -Eqi 'error\(22\)|invalid argument' "$w/cifs-attach.log"; then reason=invalid-argument
+        fi
+        say "DIAG smb-attach-$reason"
+        exit "$mount_rc"
+      fi
+      if [[ "$profile" = wg || "$profile" = wg-seal ]]; then
+        test "$(findmnt -n -o SOURCE --mountpoint "$w/data")" = "//$serveraddr/fixture"
+        say "PASS smb-tunnel-mount"
+      fi
       ;;
     nfs)
       timeout -k 5s 25s mount -t nfs -o vers=4.2,proto=tcp,actimeo=0,soft,timeo=20,retrans=2 "$serveraddr:/" "$w/data"

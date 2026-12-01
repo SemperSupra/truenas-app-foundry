@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        protocol: [iscsi, smb, nfs]
-        transport: [direct, wg, esp]
+        # The nine accepted initial arms are retained at their original pin.
+        # Correct only the two failed SMB/WireGuard arms.
         include:
           - protocol: smb
-            transport: native-seal
+            transport: wg
           - protocol: smb
             transport: wg-seal
     steps:

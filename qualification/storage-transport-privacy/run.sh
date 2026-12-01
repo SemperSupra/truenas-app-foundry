@@ -22,7 +22,7 @@ finish(){
       if sudo -n test -r "/proc/$pid/cmdline" && sudo -n cat "/proc/$pid/cmdline" | tr '\0' ' ' | grep -Fq "file=$w/$role.qcow2,"; then sudo -n kill -TERM "$pid"; fi
     fi
     if [[ -f "$w/$role.receipt" ]]; then
-      tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_WIRE (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|OFFLOAD) ' > "$out/$role.txt" || true
+      tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_WIRE (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|OFFLOAD|DIAG) ' > "$out/$role.txt" || true
     fi
   done
   [[ -z "$sp" ]] || wait "$sp" 2>/dev/null
@@ -78,7 +78,7 @@ wait "$cp"; c=$?; cp=
 wait "$sp"; s=$?; sp=
 set -e
 printf 'server_exit=%s\nclient_exit=%s\n' "$s" "$c" > "$out/exits.txt"
-for role in server client; do tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_WIRE (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|OFFLOAD) ' > "$out/$role.txt" || true; done
+for role in server client; do tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_WIRE (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|OFFLOAD|DIAG) ' > "$out/$role.txt" || true; done
 python3 - "$out" "$mode" "$profile" "$s" "$c" <<'PY'
 import json,pathlib,sys
 d=pathlib.Path(sys.argv[1]);mode,profile=sys.argv[2:4];r={}
@@ -87,6 +87,11 @@ for role in ("server","client"):
     lines=(d/f"{role}.txt").read_text().splitlines()
     metrics=[json.loads(x.removeprefix("FDY_WIRE METRIC ")) for x in lines if x.startswith("FDY_WIRE METRIC ")]
     r[role]={"passed":"FDY_WIRE RESULT PASS" in lines and f"FDY_WIRE PASS {role}-payload" in lines and "FDY_WIRE PASS transport-configured" in lines,"samples":metrics,"last_phase":next((x for x in reversed(lines) if x.startswith("FDY_WIRE PHASE ")),None)}
+    if mode=="smb" and profile in ("wg","wg-seal"):
+        marker="smb-tunnel-only-listener" if role=="server" else "smb-tunnel-mount"
+        r[role]["tunnel_binding_observed"]="FDY_WIRE PASS "+marker in lines
+        r[role]["passed"] &= r[role]["tunnel_binding_observed"]
+    r[role]["diagnostic_categories"]=[x.removeprefix("FDY_WIRE DIAG ") for x in lines if x.startswith("FDY_WIRE DIAG ")]
     r[role]["traffic_ok"]=len(metrics)==4 and {m["scenario"] for m in metrics}==expected and all(m["capture"]["kernel_drops"]==0 for m in metrics)
     for m in metrics:
         if m["scenario"]=="idle":continue
