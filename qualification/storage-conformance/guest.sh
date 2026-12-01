@@ -60,7 +60,7 @@ say "KERNEL $(uname -r)"
 stage packages
 case "$mode" in
   smb) extra=(samba smbclient samba-testsuite);;
-  nfs) extra=(nfs-kernel-server nfs-common git build-essential libkrb5-dev python3-dev swig python3-gssapi python3-ply python3-standard-xdrlib);;
+  nfs) extra=(nfs-kernel-server nfs-common git build-essential libkrb5-dev python3-dev swig python3-gssapi python3-ply python3-standard-xdrlib python3-setuptools);;
   iscsi) extra=(targetcli-fb libiscsi-bin);;
   *) exit 2;;
 esac
@@ -68,13 +68,19 @@ timeout -k 10s 120s apt-get update -qq
 timeout -k 10s 360s apt-get install -y --no-install-recommends cryptsetup-bin dmsetup e2fsprogs python3 "${extra[@]}"
 for p in cryptsetup-bin dmsetup "${extra[@]}"; do say "PACKAGE $(dpkg-query -W "$p" | tr '\t' ' ')"; done
 if [[ "$mode" = nfs ]]; then
-  stage pynfs-source
+  stage pynfs-fetch
   git init "$w/pynfs"
   git -C "$w/pynfs" remote add origin https://github.com/linux-nfs/pynfs.git
   timeout 90s git -C "$w/pynfs" fetch --depth=1 origin e315fb80532a0d304d5abc8b5cd2801c00a4fe4e
   git -C "$w/pynfs" checkout --detach FETCH_HEAD
   test "$(git -C "$w/pynfs" rev-parse HEAD)" = e315fb80532a0d304d5abc8b5cd2801c00a4fe4e
-  (cd "$w/pynfs"; timeout 120s python3 setup.py build)
+  stage pynfs-build
+  # Only bounded classifications are exported, not raw stderr or environment.
+  if ! (cd "$w/pynfs"; timeout 120s python3 setup.py build) > "$w/pynfs-build.log" 2>&1; then
+    if grep -Fq "No module named" "$w/pynfs-build.log"; then say "DIAG pynfs-build missing-module"; elif grep -Eqi 'error:|failed' "$w/pynfs-build.log"; then say "DIAG pynfs-build compile-error"; else say "DIAG pynfs-build unclassified"; fi
+    exit 1
+  fi
+  say "PASS pynfs-build"
 fi
 stage mapping
 modprobe loop; modprobe dm_crypt
@@ -115,7 +121,11 @@ read only = no
 guest ok = no
 EOF
     printf '%s\n' fixture-public-pass fixture-public-pass | smbpasswd -c "$w/smb.conf" -s -a fixture >/dev/null
-    smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+    # Keep daemon's kill(0,SIGTERM) away from the guest orchestrator.
+    setsid smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+    for n in {1..20}; do [[ "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid" ]] && break; sleep .1; done
+    test "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid"
+    test "$pid" != "$(ps -o pgid= -p $ | tr -d ' ')"
     for n in {1..20}; do if smbclient //127.0.0.1/fixture -U fixture%fixture-public-pass --client-protection=encrypt -c ls >/dev/null 2>&1; then break; fi; sleep 1; done
     smbclient //127.0.0.1/fixture -U fixture%fixture-public-pass --client-protection=encrypt -c ls >/dev/null
     ;;

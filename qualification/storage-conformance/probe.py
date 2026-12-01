@@ -84,7 +84,12 @@ def smbparse(p):
     lines=p.stdout.decode(errors="replace").splitlines()
     # Subunit statuses are explicit; no credit for a zero-case command.
     c={k:sum(l.startswith(k+": ") for l in lines) for k in ("success","failure","error","skip","xfail","uxsuccess")}
-    return {"passed":c["success"],"failed":c["failure"]+c["error"]+c["uxsuccess"],"skipped":c["skip"],"expected_failures":c["xfail"],"format":"subunit"}
+    # Bounded upstream case names, no raw test output or credentials.
+    cases=[]
+    for l in lines:
+        m=re.fullmatch(r"(failure|error|skip|uxsuccess): ([A-Za-z0-9_.-]{1,180})(?: \[)?",l)
+        if m and len(cases)<128:cases.append({"status":m[1],"case":m[2]})
+    return {"passed":c["success"],"failed":c["failure"]+c["error"]+c["uxsuccess"],"skipped":c["skip"],"expected_failures":c["xfail"],"format":"subunit","nonpassing_case_names":cases}
 def nfsparse(p):
     data=json.loads((w/"pynfs.json").read_text())
     # JSON may include unselected cases; count only explicit terminal PASS/FAIL lines,
