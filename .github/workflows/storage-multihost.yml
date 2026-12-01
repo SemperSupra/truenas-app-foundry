@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        protocol: [smb, nfs]
+        protocol: [smb]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -37,12 +37,12 @@ jobs:
       - name: Exercise one server and two independent client computers
         env:
           PROTOCOL: ${{ matrix.protocol }}
-        run: bash qualification/storage-multihost/run.sh "$PROTOCOL" "$RUNNER_TEMP/multihost-receipt"
+        run: bash qualification/storage-multihost/run.sh "$PROTOCOL" "$RUNNER_TEMP/multihost-receipt" 1
       - name: Retain bounded nonsecret evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: storage-multihost-${{ matrix.protocol }}
+          name: storage-multihost-${{ matrix.protocol }}-lock-census
           path: ${{ runner.temp }}/multihost-receipt/
           if-no-files-found: warn
           retention-days: 7

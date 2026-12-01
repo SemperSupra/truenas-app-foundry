@@ -22,23 +22,42 @@ def ping():
         except OSError:pass
         time.sleep(1)
     raise RuntimeError("server unavailable")
-scenarios=("single-1","parallel-1","parallel-2","parallel-4")
+lock_only=os.environ.get("FDY_LOCK_ONLY")=="1"
+scenarios=() if lock_only else ("single-1","parallel-1","parallel-2","parallel-4")
+lock_stages={"lock-held":1,"lock-conflict":1,"lock-released":0,"lock-acquired":1,"lock-final-released":0}
+def lock_census(data):
+    # Missing/malformed sections are unknown, never zero. Count exact lock
+    # records (not files) for the owned synthetic fixture only.
+    locks=data["byte_range_locks"]
+    if not isinstance(locks,dict):raise ValueError("invalid locks section")
+    wanted=(root/"shared/lock.bin").resolve()
+    count=0; matching=0
+    for entry in locks.values():
+        if not isinstance(entry,dict):raise ValueError("invalid lock entry")
+        path=(pathlib.Path(entry["share_path"])/entry["file_name"]).resolve()
+        records=entry["locks"]
+        if not isinstance(records,list):raise ValueError("invalid lock records")
+        if path!=wanted:continue
+        for record in records:
+            if not isinstance(record,dict):raise ValueError("invalid lock record")
+            count+=1
+            if record["type"]=="W" and int(record["start"])==0 and int(record["size"])==1:matching+=1
+    return count,matching
 def server():
     guard=threading.Lock();seen={};completed=set();end=threading.Event()
     members={s:("a",) if s=="single-1" else ("a","b") for s in scenarios}
-    allowed={"attached","retired","lock-held","lock-conflict","lock-released","lock-acquired"}|{f"{p}-{s}" for p in ("ready","started","done") for s in scenarios}
+    allowed={"attached","retired"}|set(lock_stages)|{f"{p}-{s}" for p in ("ready","started","done") for s in scenarios}
     def record(who,key):
         if key not in allowed or (who,key) in seen:raise ValueError("invalid mark")
         seen[(who,key)]=time.monotonic_ns()
-        if mode=="smb" and key in ("lock-held","lock-conflict","lock-released","lock-acquired"):
+        if mode=="smb" and key in lock_stages:
             # Independent server census. No filenames, principals or raw status are emitted.
             try:
-                p=subprocess.run(["smbstatus","--json","--configfile="+str(w/"smb.conf")],capture_output=True,timeout=4)
-                data=json.loads(p.stdout)
-                locks=data.get("byte_range_locks")
-                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"status_rc":p.returncode,"count":len(locks) if isinstance(locks,(dict,list)) else None})
-            except (OSError,ValueError,subprocess.TimeoutExpired):
-                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"count":None})
+                p=subprocess.run(["smbstatus","--json","--byterange","--configfile="+str(w/"smb.conf")],capture_output=True,timeout=4,check=True)
+                count,matching=lock_census(json.loads(p.stdout))
+                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"status_rc":p.returncode,"count":count,"matching_range":matching})
+            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                emit("EVENT",{"kind":"server-lock-census","stage":key,"role":who,"count":None,"matching_range":None})
         for s in scenarios:
             people=members[s]
             if key=="ready-"+s and all((p,key) in seen for p in people):snap("server",mode,nic,dev.split(","),work,s,"before")
@@ -71,7 +90,7 @@ def server():
         assert end.wait(650)
         s.shutdown();th.join()
     assert completed==set(scenarios)
-    if mode!="iscsi":assert all((p,k) in seen for p,k in (("a","lock-held"),("b","lock-conflict"),("a","lock-released"),("b","lock-acquired")))
+    if mode!="iscsi":assert all((p,k) in seen for p,k in (("a","lock-held"),("b","lock-conflict"),("a","lock-released"),("b","lock-acquired"),("b","lock-final-released")))
 def lock():
     p=root/"shared/lock.bin"
     stage="preflight"
@@ -114,8 +133,9 @@ def lock():
                 stage="reacquire"
                 fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
                 note(stage)
-                stage="unlock";fcntl.lockf(f,fcntl.LOCK_UN,1)
                 stage="mark-acquired";mark("lock-acquired")
+                stage="unlock";fcntl.lockf(f,fcntl.LOCK_UN,1)
+                stage="mark-final-released";mark("lock-final-released")
         note("completed")
         say("lock-tested")
     except Exception as e:

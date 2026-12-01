@@ -69,6 +69,8 @@ finish(){
 trap finish EXIT
 mount -o ro /dev/disk/by-label/cidata "$w/seed" || mount -o ro /dev/disk/by-label/CIDATA "$w/seed"
 role="$(cat "$w/seed/role")"; mode="$(cat "$w/seed/mode")"; cp "$w/seed"/{coord,telemetry}.py "$w/code/"
+export FDY_LOCK_ONLY="$(cat "$w/seed/lock-only")"
+case "$FDY_LOCK_ONLY:$mode" in 0:*|1:smb) ;; *) exit 2;; esac
 umount "$w/seed"
 chmod 711 "$w"; chmod 755 "$w/code"; chmod 644 "$w/code"/{coord,telemetry}.py
 say "KERNEL $(uname -r)"

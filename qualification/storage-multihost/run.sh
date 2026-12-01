@@ -3,7 +3,8 @@ set -Eeuo pipefail
 umask 077
 test "$GITHUB_ACTIONS" = true
 test -c /dev/kvm
-mode="$1"; out="$2"
+mode="$1"; out="$2"; lock_only="${3:-0}"
+case "$lock_only:$mode" in 0:*|1:smb) ;; *) exit 2;; esac
 case "$mode" in iscsi|smb|nfs) ;; *) exit 2;; esac
 mkdir -p "$out"; out="$(realpath "$out")"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -61,6 +62,7 @@ for role in server a b; do
   cp "$here"/{coord,telemetry}.py "$w/$role.seed/"
   printf '%s\n' "$role" > "$w/$role.seed/role"
   printf '%s\n' "$mode" > "$w/$role.seed/mode"
+  printf '%s\n' "$lock_only" > "$w/$role.seed/lock-only"
   printf 'instance-id: fdy-multi-%s-%s\nlocal-hostname: fdy-multi-%s\n' "$GITHUB_RUN_ID" "$role" "$role" > "$w/$role.seed/meta-data"
   xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/$role.iso" "$w/$role.seed"
   touch "$w/$role.receipt"
@@ -88,10 +90,11 @@ set -e
 children=()
 for role in server a b; do tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_MULTI (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|EVENT) ' > "$out/$role.txt" || true; done
 stage adjudicate-receipts
-python3 - "$out" "$mode" "${r[@]}" <<'PY'
+python3 - "$out" "$mode" "$lock_only" "${r[@]}" <<'PY'
 import json,pathlib,sys
-d=pathlib.Path(sys.argv[1]);mode=sys.argv[2];roles={}
+d=pathlib.Path(sys.argv[1]);mode=sys.argv[2];lock_only=sys.argv[3]=="1";roles={}
 expected_server={"client-overlap-1","client-overlap-2","client-overlap-4","server-integrity-a","server-integrity-b","mapping-closed"}
+if lock_only:expected_server-={"client-overlap-1","client-overlap-2","client-overlap-4"}
 expected_client={"identity-positive","cross-private-denied","client-integrity","client-detached"}
 if mode=="smb":expected_client|={"wrong-password-denied","lock-tested","same-identity-other-machine"}
 elif mode=="nfs":expected_client|={"root-squash-denied","lock-tested","authsys-uid-trust-demonstrated"}
@@ -104,10 +107,17 @@ for role in ("server","a","b"):
     expected=expected_server if role=="server" else expected_client
     scenarios={m["scenario"] for m in metrics if m.get("point")=="after"}
     required={"parallel-1","parallel-2","parallel-4"}|({"single-1"} if role in ("server","a") else set())
+    if lock_only:required=set()
     ok="FDY_MULTI RESULT PASS" in lines and expected<=checks and required<=scenarios
     roles[role]={"passed":ok,"checks":sorted(checks),"missing":sorted(expected-checks),"missing_samples":sorted(required-scenarios),"metrics":metrics,"events":events,"last_phase":next((x for x in reversed(lines) if x.startswith("FDY_MULTI PHASE ")),None)}
-ok=all(int(x)==0 for x in sys.argv[3:]) and all(x["passed"] for x in roles.values())
-receipt={"protocol":mode,"classification":"EXECUTED_PASSED" if ok else "EXECUTED_FAILED","scope":"three independent Debian VMs, synthetic encrypted media; NFS AUTH_SYS trust explicitly not strong auth; distinct iSCSI LUNs; buffered fio load, not product or HIL","roles":roles}
+ok=all(int(x)==0 for x in sys.argv[4:]) and all(x["passed"] for x in roles.values())
+if lock_only:
+    census=[x for x in roles["server"]["events"] if x.get("kind")=="server-lock-census"]
+    wanted=[("a","lock-held",1),("b","lock-conflict",1),("a","lock-released",0),("b","lock-acquired",1),("b","lock-final-released",0)]
+    census_ok=len(census)==len(wanted) and all(x.get("role")==role and x.get("stage")==stage and x.get("status_rc")==0 and x.get("count")==n and x.get("matching_range")==n for x,(role,stage,n) in zip(census,wanted))
+    roles["server"]["census_passed"]=census_ok
+    ok=ok and census_ok
+receipt={"protocol":mode,"classification":"EXECUTED_PASSED" if ok else "EXECUTED_FAILED","scope":"three independent Debian VMs, synthetic SMB byte-range server census only; no fio load; not product or HIL" if lock_only else "three independent Debian VMs, synthetic encrypted media; NFS AUTH_SYS trust explicitly not strong auth; distinct iSCSI LUNs; buffered fio load, not product or HIL","roles":roles}
 (d/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
 print(json.dumps({k:{a:b for a,b in v.items() if a!="metrics"} for k,v in roles.items()},indent=2))
 sys.exit(0 if ok else 1)
