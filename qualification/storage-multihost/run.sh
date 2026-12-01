@@ -9,7 +9,9 @@ mkdir -p "$out"; out="$(realpath "$out")"
 here="$(cd "$(dirname "$0")" && pwd)"
 w="$(mktemp -d "$RUNNER_TEMP/storage-multihost.XXXXXX")"
 suffix="$(printf '%s' "$GITHUB_RUN_ID" | tail -c 6)"
-bridge="fdyb$suffix"
+bridge="fdybr$suffix"
+phase=preflight
+stage(){ phase="$1"; printf "%s\n" "$phase" >> "$out/runner-phases.txt"; }
 declare -a children=() created=()
 finish(){
   rc=$?
@@ -27,6 +29,7 @@ finish(){
   for ((i=${#created[@]}-1;i>=0;i--)); do link="${created[i]}"; sudo -n ip link delete "$link" || cleanup_ok=0; done
   if [[ -d "/sys/class/net/$bridge" ]]; then cleanup_ok=0; fi
   printf 'runner_cleanup=%s\n' "$cleanup_ok" > "$out/runner-cleanup.txt"
+  printf 'runner_exit=%s phase=%s\n' "$rc" "$phase" > "$out/runner-status.txt"
   rm -rf "$w"
   [[ "$rc" = 0 && "$cleanup_ok" = 1 ]] || exit 1
 }
@@ -36,17 +39,21 @@ curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
 test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
 sha256sum "$w/base.qcow2" | cut -d' ' -f1 > "$out/base.sha256"
 # Run-owned isolated Ethernet switch; no uplink, address, NAT or production network.
+stage bridge-create
 test ! -e "/sys/class/net/$bridge"
 sudo -n ip link add "$bridge" type bridge
 created+=("$bridge")
 sudo -n ip link set "$bridge" up
 for role in server a b; do
   tap="fdy$role$suffix"
+  stage "tap-create-$role"
+  test "$tap" != "$bridge" && test "${#tap}" -le 15
   test ! -e "/sys/class/net/$tap"
   sudo -n ip tuntap add dev "$tap" mode tap
   created+=("$tap")
   sudo -n ip link set "$tap" master "$bridge"
   sudo -n ip link set "$tap" up
+  stage "image-create-$role"
   qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/$role.qcow2"
   qemu-img resize "$w/$role.qcow2" 6G
   mkdir "$w/$role.seed"
@@ -58,7 +65,10 @@ for role in server a b; do
   xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/$role.iso" "$w/$role.seed"
   touch "$w/$role.receipt"
 done
+stage bridge-admission
 test "$(ls "/sys/class/net/$bridge/brif" | wc -l)" = 3
+for role in server a b; do test -e "/sys/class/net/$bridge/brif/fdy$role$suffix"; done
+stage launch-three-guests
 launch(){
   role="$1"; mac="$2"; cpu="$3"; mem="$4"
   timeout -k 15s 1200s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp "$cpu" -m "$mem" \
@@ -77,6 +87,7 @@ for pid in "${children[@]}"; do wait "$pid"; r+=("$?"); done
 set -e
 children=()
 for role in server a b; do tr -d '\r' < "$w/$role.receipt" | grep -E '^FDY_MULTI (RESULT|PHASE|PACKAGE|KERNEL|METRIC|READY|PASS|EVENT) ' > "$out/$role.txt" || true; done
+stage adjudicate-receipts
 python3 - "$out" "$mode" "${r[@]}" <<'PY'
 import json,pathlib,sys
 d=pathlib.Path(sys.argv[1]);mode=sys.argv[2];roles={}
