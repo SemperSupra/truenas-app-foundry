@@ -30,7 +30,16 @@ for m in ("prepare","recover"):
     s=p.read_bytes()[-2**20:].decode(errors="replace") if p.exists() else ""
     r=w/(m+".receipt")
     u=r.read_bytes()[-2**20:].decode(errors="replace") if r.exists() else ""
+    q=w/(m+".qemu")
+    qtext=q.read_bytes()[-65536:].decode(errors="replace") if q.exists() else ""
+    fw=w/(m+".firmware")
+    fwtext=fw.read_bytes()[-65536:].decode(errors="replace") if fw.exists() else ""
     report[m]={
+      "qemu_log_bytes":q.stat().st_size if q.exists() else 0,
+      "qemu_error_seen":bool(re.search(r"error|failed|cannot|invalid",qtext,re.I)),
+      "firmware_bytes":fw.stat().st_size if fw.exists() else 0,
+      "firmware_boot_disk_seen":bool(re.search(r"Booting from Hard Disk|Booting from 0000",fwtext,re.I)),
+      "firmware_boot_failure_seen":bool(re.search(r"No bootable device|Boot failed",fwtext,re.I)),
       "console_bytes":p.stat().st_size if p.exists() else 0,
       "uart_bytes":r.stat().st_size if r.exists() else 0,
       "early_start": "FDY_POWER_EARLY START" in s,
@@ -64,20 +73,45 @@ for mode in prepare recover; do
   printf '%s\n' "$mode" > "$w/$mode.seed/mode"
   printf 'instance-id: fdy-power-%s-%s\nlocal-hostname: fdy-power\n' "$GITHUB_RUN_ID" "$mode" > "$w/$mode.seed/meta-data"
   xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/$mode.iso" "$w/$mode.seed"
-  touch "$w/$mode.receipt" "$w/$mode.serial"
+  touch "$w/$mode.receipt" "$w/$mode.serial" "$w/$mode.qemu" "$w/$mode.firmware"
 done
 launch(){
   mode="$1"
   rm -f "$w/qmp.sock"
   timeout -k 10s 700s sudo -n qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 \
-    -drive "file=$w/os.qcow2,format=qcow2,if=virtio" \
+    -drive "file=$w/os.qcow2,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
+    -boot strict=on -debugcon "file:$w/$mode.firmware" -global isa-debugcon.iobase=0x402 \
     -drive "file=$w/data.raw,format=raw,if=none,id=data,cache=none" -device virtio-blk-pci,drive=data,serial=fdy-fault-data \
     -drive "file=$w/$mode.iso,format=raw,media=cdrom,readonly=on" \
     -nic user,model=virtio-net-pci -display none -monitor none -qmp "unix:$w/qmp.sock,server=on,wait=off" \
-    -serial "file:$w/$mode.serial" -serial "file:$w/$mode.receipt" -no-reboot
+    -serial "file:$w/$mode.serial" -serial "file:$w/$mode.receipt" -no-reboot > "$w/$mode.qemu" 2>&1
 }
 phase=first-boot
 launch prepare & child=$!
+# Observe the owned QMP endpoint without changing guest state. Capture only
+# status and device-count/boot-order facts, not paths or raw monitor output.
+for attempt in {1..20}; do [[ -S "$w/qmp.sock" ]] && break; sleep 1; done
+if [[ -S "$w/qmp.sock" ]]; then
+  sudo -n python3 - "$w/qmp.sock" > "$out/initial-monitor.json" <<'PY'
+import json,socket,sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(5);s.connect(sys.argv[1]);f=s.makefile("rwb")
+    greeting=json.loads(f.readline())
+    def call(name):
+        f.write((json.dumps({"execute":name,"id":name})+"\n").encode());f.flush()
+        for _ in range(50):
+            v=json.loads(f.readline())
+            if v.get("id")==name:
+                if "return" not in v: raise RuntimeError("monitor command refused")
+                return v["return"]
+        raise RuntimeError("monitor response missing")
+    call("qmp_capabilities")
+    status=call("query-status");blocks=call("query-block")
+    print(json.dumps({"running":status.get("running"),"status":status.get("status"),"block_count":len(blocks),"formats":sorted(str(b.get("inserted",{}).get("drv","none")) for b in blocks),"qmp_greeting": "QMP" in greeting}))
+PY
+else
+  phase=monitor-unavailable; exit 1
+fi
 for n in {1..600}; do
   if tr -d '\r' < "$w/prepare.receipt" | grep -qx 'FDY_POWER READY pending-unflushed-write'; then break; fi
   if tr -d '\r' < "$w/prepare.receipt" | grep -q "^FDY_POWER RESULT FAIL "; then phase=first-guest-reported-failure; exit 1; fi
