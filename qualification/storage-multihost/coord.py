@@ -1,0 +1,125 @@
+import errno,fcntl,hashlib,json,os,pathlib,socket,socketserver,subprocess,sys,threading,time
+from telemetry import snap,emit
+action,role,mode,nic,dev,work=sys.argv[1:7]
+w=pathlib.Path(work);root=w/"data"
+def say(x):print("FDY_MULTI PASS "+x,flush=True)
+def request(msg,timeout=5):
+    with socket.create_connection(("192.0.2.1",8081),timeout=timeout) as c:
+        c.sendall((msg+"\n").encode());c.shutdown(socket.SHUT_WR)
+        return c.recv(32).decode().strip()
+def mark(key):assert request("MARK "+key)=="OK"
+def wait(key,limit=120):
+    for _ in range(limit):
+        try:
+            if request("HAS "+key)=="YES":return
+        except OSError:pass
+        time.sleep(1)
+    raise RuntimeError("barrier expired")
+def ping():
+    for _ in range(240):
+        try:
+            if request("PING")=="OK":return
+        except OSError:pass
+        time.sleep(1)
+    raise RuntimeError("server unavailable")
+scenarios=("single-1","parallel-1","parallel-2","parallel-4")
+def server():
+    guard=threading.Lock();seen={};completed=set();end=threading.Event()
+    members={s:("a",) if s=="single-1" else ("a","b") for s in scenarios}
+    allowed={"attached","retired","lock-held","lock-conflict","lock-released","lock-acquired"}|{f"{p}-{s}" for p in ("ready","started","done") for s in scenarios}
+    def record(who,key):
+        if key not in allowed or (who,key) in seen:raise ValueError("invalid mark")
+        seen[(who,key)]=time.monotonic_ns()
+        for s in scenarios:
+            people=members[s]
+            if key=="ready-"+s and all((p,key) in seen for p in people):snap("server",mode,nic,dev.split(","),work,s,"before")
+            if key=="done-"+s and all((p,key) in seen for p in people):
+                start=[seen[(p,"started-"+s)] for p in people];stop=[seen[(p,"done-"+s)] for p in people]
+                assert max(start)<min(stop)
+                snap("server",mode,nic,dev.split(","),work,s,"after");completed.add(s)
+                if len(people)==2:say("client-overlap-"+s.rsplit("-",1)[1])
+                emit("EVENT",{"scenario":s,"overlap_ns":min(stop)-max(start),"clients":len(people)})
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(8)
+            who={"192.0.2.2":"a","192.0.2.3":"b"}.get(self.client_address[0])
+            if not who:return
+            msg=self.rfile.readline(100).decode().strip()
+            with guard:
+                if msg=="PING":reply="OK"
+                elif msg.startswith("MARK "):record(who,msg[5:]);reply="OK"
+                elif msg.startswith("HAS "):
+                    k=msg[4:];p,k=k.split(":",1)
+                    if p not in ("a","b"):raise ValueError("invalid peer")
+                    reply="YES" if (p,k) in seen else "NO"
+                else:raise ValueError("invalid request")
+                self.wfile.write((reply+"\n").encode());self.wfile.flush()
+                if all((p,"retired") in seen for p in ("a","b")):end.set()
+    class S(socketserver.ThreadingTCPServer):allow_reuse_address=True;daemon_threads=True
+    with S(("192.0.2.1",8081),Handler) as s:
+        th=threading.Thread(target=s.serve_forever,daemon=True);th.start()
+        print("FDY_MULTI READY server-control",flush=True)
+        assert end.wait(650)
+        s.shutdown();th.join()
+    assert completed==set(scenarios)
+    if mode!="iscsi":assert all((p,k) in seen for p,k in (("a","lock-held"),("b","lock-conflict"),("a","lock-released"),("b","lock-acquired")))
+def lock():
+    p=root/"shared/lock.bin"
+    if role=="a":
+        with p.open("r+b") as f:
+            fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1);mark("lock-held")
+            wait("b:lock-conflict")
+            fcntl.lockf(f,fcntl.LOCK_UN,1);mark("lock-released")
+            wait("b:lock-acquired")
+    else:
+        wait("a:lock-held")
+        with p.open("r+b") as f:
+            try:fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1)
+            except OSError as e:assert e.errno in (errno.EACCES,errno.EAGAIN)
+            else:raise RuntimeError("conflicting byte lock incorrectly granted")
+            mark("lock-conflict");wait("a:lock-released")
+            fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1);fcntl.lockf(f,fcntl.LOCK_UN,1);mark("lock-acquired")
+    say("lock-tested")
+def data_for(r):return hashlib.shake_256(("synthetic multi-host "+r).encode()).digest(16*1024*1024)
+def payload(path,r,write):
+    expected=hashlib.sha256(data_for(r)).digest()
+    if write:
+        with path.open("wb") as f:f.write(data_for(r));f.flush();os.fsync(f.fileno())
+    assert hashlib.sha256(path.read_bytes()).digest()==expected
+def runner():
+    uid="20001" if role=="a" else "20002"
+    group=["setpriv","--reuid="+uid,"--regid=20000","--clear-groups"] if mode=="nfs" else []
+    if mode!="iscsi":subprocess.run(group+[sys.executable,__file__,"lock",role,mode,nic,dev,work],check=True,timeout=300)
+    mark("attached");wait("a:attached");wait("b:attached")
+    dest=root if mode=="iscsi" else root/("private-"+role)
+    for s in scenarios:
+        if s=="single-1" and role=="b":wait("a:done-"+s);continue
+        n=int(s.rsplit("-",1)[1])
+        mark("ready-"+s);wait("a:ready-"+s)
+        if s!="single-1":wait("b:ready-"+s)
+        snap(role,mode,nic,[dev],work,s,"before")
+        mark("started-"+s)
+        cmd=["fio","--name=fixture","--directory="+str(dest),"--filename_format=stress.$jobnum","--size=24m","--numjobs="+str(n),"--ioengine=psync","--iodepth=1","--direct=0","--time_based=1","--runtime=8","--ramp_time=1","--group_reporting=1","--output-format=json","--end_fsync=1","--rw=randrw","--rwmixread=70","--bs=4k","--fsync=32"]
+        stop=threading.Event()
+        def sample():
+            while not stop.wait(2):snap(role,mode,nic,[dev],work,s,"during")
+        th=threading.Thread(target=sample,daemon=True);th.start()
+        try:p=subprocess.run(group+cmd,capture_output=True,timeout=60,check=True)
+        finally:stop.set();th.join()
+        result=json.loads(p.stdout)["jobs"][0];assert result["error"]==0
+        stats={}
+        for op in ("read","write"):
+            x=result[op];stats[op]={"io_bytes":x["io_bytes"],"bw_bytes":x["bw_bytes"],"iops":x["iops"],"clat_ns":{k:x.get("clat_ns",{}).get("percentile",{}).get(k) for k in ("50.000000","95.000000","99.000000")}}
+        emit("EVENT",{"scenario":s,"fio":stats})
+        snap(role,mode,nic,[dev],work,s,"after");mark("done-"+s);wait("a:done-"+s)
+        if s!="single-1":wait("b:done-"+s)
+    subprocess.run(group+[sys.executable,__file__,"payload",role,mode,nic,dev,work],check=True,timeout=60)
+    say("client-integrity")
+if action=="server":server()
+elif action=="ping":ping()
+elif action=="client":runner()
+elif action=="lock":lock()
+elif action=="payload":payload((root if mode=="iscsi" else root/("private-"+role))/"integrity.bin",role,True)
+elif action=="verify":payload((root if mode=="iscsi" else root/("private-"+role))/"integrity.bin",role,False)
+elif action=="retired":mark("retired")
+else:raise SystemExit(2)
