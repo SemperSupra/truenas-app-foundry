@@ -148,7 +148,11 @@ read only = no
 guest ok = no
 EOF
       printf '%s\n' fixture-public-pass fixture-public-pass | smbpasswd -c "$w/smb.conf" -s -a nobody >/dev/null
-      smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+      setsid smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+      for attempt in {1..20}; do [[ "$(ps -o pgid= -p "$pid" | tr -d ' ')" != "$pid" ]] || break; sleep .1; done
+      test "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid"
+      test "$(ps -o pgid= -p "$" | tr -d ' ')" != "$pid"
+      say "PASS smbd-process-group-isolated"
       ;;
     nfs)
       systemctl stop nfs-kernel-server || true
