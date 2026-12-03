@@ -33,7 +33,7 @@ jobs:
       - name: Install QEMU on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install qemu -y --no-progress
+        run: choco install qemu --version=2026.8.11 -y --no-progress
       - name: Install QEMU on macOS
         if: runner.os == 'macOS'
         shell: bash

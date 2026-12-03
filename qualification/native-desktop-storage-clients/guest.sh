@@ -12,27 +12,22 @@ phase=preflight
 stage(){ phase="$1"; say "PHASE $phase"; }
 w="$(mktemp -d /var/tmp/fdy-desktop.XXXXXX)"
 mkdir "$w/data"
-mapper=fdy-desktop; dev="/dev/mapper/$mapper"; loop=""; pid=""; group_owned=0
-# Only the separately established, fixture-owned process group may be
-# signalled. Never signal the cloud-init shell's process group or kill by name.
+mapper=fdy-desktop; dev="/dev/mapper/$mapper"; loop=""; unit=""; cgroup=""; unit_owned=0
+# Let systemd own the exact fixture's process lifetime, not a possibly
+# zombie-only process group. Never force kill or stop a foreign service.
 retire_smb(){
-  [[ -n "$pid" ]] || return 0
-  [[ "$group_owned" = 1 && "$pid" =~ ^[0-9]+$ && "$pid" != 0 ]] || return 1
-  local pg listeners
-  pg="$(ps -o pgid= -p "$" | tr -d ' ')" || return 1
-  [[ -n "$pg" && "$pg" != "$pid" ]] || return 1
-  if kill -0 -- "-$pid" 2>/dev/null; then
-    kill -TERM -- "-$pid" 2>/dev/null || return 1
+  [[ -n "$unit" ]] || return 0
+  [[ "$unit_owned" = 1 && "$cgroup" = "/system.slice/$unit" ]] || { say "DIAG unit-identity-unproven"; return 1; }
+  local state main listeners
+  if ! timeout -k 5s 45s systemctl stop "$unit"; then say "DIAG unit-stop-failed"; return 1; fi
+  state="$(systemctl show -p ActiveState --value "$unit")" || return 1
+  main="$(systemctl show -p MainPID --value "$unit")" || return 1
+  [[ "$state" = inactive && "$main" = 0 ]] || { say "DIAG unit-state-not-retired"; return 1; }
+  if [[ -d "/sys/fs/cgroup$cgroup" ]]; then
+    grep -Fxq 'populated 0' "/sys/fs/cgroup$cgroup/cgroup.events" || { say "DIAG unit-cgroup-populated"; return 1; }
   fi
-  for attempt in {1..60}; do
-    if ! kill -0 -- "-$pid" 2>/dev/null; then break; fi
-    sleep .5
-  done
-  if kill -0 -- "-$pid" 2>/dev/null; then return 1; fi
-  wait "$pid" 2>/dev/null || true
-  pid=""
-  listeners="$(ss -H -ltn 'sport = :1445')" || return 1
-  [[ -z "$listeners" ]] || return 1
+  listeners="$(ss -H -ltn 'sport = :1445')" || { say "DIAG listener-observation-failed"; return 1; }
+  [[ -z "$listeners" ]] || { say "DIAG listener-remains"; return 1; }
   say "PASS smbd-retired-listener-absent"
 }
 finish(){
@@ -123,17 +118,24 @@ read only = yes
 guest ok = no
 EOF
 printf '%s\n' fixture-public-pass fixture-public-pass | smbpasswd -c "$w/smb.conf" -s -a nobody >/dev/null
-setsid smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
-stage smbd-group-admission
-for attempt in {1..30}; do
-  pg="$(ps -o pgid= -p "$pid" | tr -d ' ')" || exit 1
-  [[ "$pg" != "$pid" ]] || break
-  kill -0 "$pid"; sleep .1
-done
-test "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid"
-test "$(ps -o pgid= -p "$" | tr -d ' ')" != "$pid"
-group_owned=1
-say "PASS smbd-process-group-isolated"
+stage smbd-unit-admission
+test -f /sys/fs/cgroup/cgroup.controllers
+unit="fdy-smb-$(basename "$w").service"
+[[ "$unit" =~ ^fdy-smb-fdy-desktop\.[A-Za-z0-9]+\.service$ ]]
+test "$(systemctl show -p LoadState --value "$unit")" = not-found
+systemd-run --quiet --unit="$unit" --service-type=exec --property=KillMode=control-group \
+  --property=TimeoutStopSec=30s --property=SendSIGKILL=no --property=Restart=no \
+  /usr/sbin/smbd -F --no-process-group -s "$w/smb.conf"
+cgroup="$(systemctl show -p ControlGroup --value "$unit")"
+test "$cgroup" = "/system.slice/$unit"
+test "$(systemctl show -p ActiveState --value "$unit")" = active
+test "$(systemctl show -p KillMode --value "$unit")" = control-group
+test "$(systemctl show -p SendSIGKILL --value "$unit")" = no
+main="$(systemctl show -p MainPID --value "$unit")"
+[[ "$main" =~ ^[1-9][0-9]*$ ]]
+grep -Fxq "$main" "/sys/fs/cgroup$cgroup/cgroup.procs"
+unit_owned=1
+say "PASS smbd-owned-unit-active"
 stage serve
 python3 - "$w/data" <<'PY' >&3
 import hashlib,pathlib,socket,sys,time

@@ -101,7 +101,7 @@ try:
                 receipt["qemu_exit_before_cleanup"]=proc.wait(timeout=180)
                 assert receipt["qemu_exit_before_cleanup"]==0
                 lines=uart.read_text(errors="replace").splitlines()
-                required=["PASS smbd-process-group-isolated","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
+                required=["PASS smbd-owned-unit-active","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
                 positions=[]
                 for marker in required:
                     full="FDY_DESKTOP "+marker
