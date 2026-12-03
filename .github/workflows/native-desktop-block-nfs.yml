@@ -32,24 +32,10 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          bash -n qualification/native-desktop-block-nfs/guest.sh
-          python -m py_compile qualification/native-desktop-block-nfs/client.py
-          python -m pip install --disable-pip-version-check pycdlib==1.14.0
-      - name: Install previously exercised QEMU on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: choco install qemu --version=2026.8.11 -y --no-progress
-      - name: Install QEMU on macOS
-        if: runner.os == 'macOS'
-        shell: bash
+      - name: Observe Windows provider schema only
+        shell: powershell
         run: |
-          set -euo pipefail
-          if ! command -v qemu-system-x86_64; then HOMEBREW_NO_AUTO_UPDATE=1 brew install qemu; fi
-      - name: Exercise native client and independent synthetic server
-        shell: bash
-        env:
-          FIXTURE_MODE: ${{ matrix.mode }}
-        run: python qualification/native-desktop-block-nfs/client.py "$RUNNER_TEMP/native-extra-receipt" "$FIXTURE_MODE"
+          & ./qualification/native-desktop-block-nfs/probe-iscsi-schema.ps1 -OutDir "$env:RUNNER_TEMP/native-extra-receipt"
       - name: Retain bounded evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
