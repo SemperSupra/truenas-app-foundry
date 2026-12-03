@@ -42,6 +42,22 @@ jobs:
           & ./qualification/native-desktop-block-nfs/probe-iscsi-schema.ps1 -OutDir "$env:RUNNER_TEMP/native-extra-receipt"
           $schema=Get-Content -Raw "$env:RUNNER_TEMP/native-extra-receipt/schema.json" | ConvertFrom-Json
           if($schema.classification -ne 'OBSERVED' -or $schema.legacy_oracle -ne 'PASS' -or $schema.return_type -ne 'UInt32' -or $schema.namespace -ne 'ROOT/Microsoft/Windows/Storage'){throw 'schema-not-admitted'}
+      - name: Build native SDK portal retirement probe
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if(-not $vs){throw 'msvc-not-found'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if(-not (Test-Path -LiteralPath $vc)){throw 'vcvars-not-found'}
+          $src=Join-Path $PWD 'qualification/native-desktop-block-nfs/portal-sdk.cpp'
+          $exe=Join-Path $env:RUNNER_TEMP 'fdy-portal-sdk.exe'
+          $bat=Join-Path $env:RUNNER_TEMP 'fdy-build-portal.cmd'
+          @('@echo off',('call "{0}" || exit /b 1' -f $vc),('cl.exe /nologo /std:c++17 /EHsc /W4 /WX "{0}" /Fe:"{1}" /Fo:"{2}" || exit /b 1' -f $src,$exe,(Join-Path $env:RUNNER_TEMP 'fdy-portal-sdk.obj'))) | Set-Content -LiteralPath $bat -Encoding Ascii
+          & cmd.exe /d /c $bat
+          if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)){throw 'sdk-build-failed'}
+          "FDY_PORTAL_HELPER=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install previously exercised QEMU on Windows
         if: runner.os == 'Windows'
         shell: pwsh

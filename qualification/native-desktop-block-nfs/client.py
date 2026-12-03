@@ -139,49 +139,32 @@ def windows_detach():
         current=windows_portal_identity("pre-remove-portal-identity")
         assert current==portal_identity
         r["portal_identity_observed"]={"exact_address_port":True,"initiator_instance_present":bool(current["InitiatorInstanceName"]),"initiator_address_present":bool(current["InitiatorPortalAddress"])}
-        def literal(v):
-            assert isinstance(v,str) and len(v)<=512 and not any(ord(c)<32 for c in v)
-            return "'"+v.replace("'","''")+"'"
-        identity_guard=""
-        for prop in ("InitiatorInstanceName","InitiatorPortalAddress"):
-            val=current[prop]
-            if val:
-                identity_guard+="if([string]$p[0]."+prop+" -cne "+literal(val)+"){throw 'initiator-identity-changed'}; "
-            else:
-                identity_guard+="if(-not [string]::IsNullOrEmpty([string]$p[0]."+prop+")){throw 'initiator-identity-changed'}; "
-        # Re-read provider class metadata; no assumption about static vs instance.
-        # This is the documented native provider method, not a second fallback
-        # on a possibly already-completed mutation.
-        provider = (
-            "$ns='ROOT/Microsoft/Windows/Storage'; "
-            "$c=Get-CimClass -Namespace $ns -ClassName MSFT_iSCSITargetPortal; "
-            "$m=$c.CimClassMethods['Remove']; if($null -eq $m){throw 'remove-method-absent'}; "
-            "$expected=@{InitiatorInstanceName='String';InitiatorPortalAddress='String';TargetPortalPortNumber='UInt16';TargetPortalAddress='String'}; "
-            "if($m.Parameters.Count -ne 4){throw 'remove-method-arity'}; "
-            "foreach($k in $expected.Keys){if($null -eq $m.Parameters[$k] -or $m.Parameters[$k].CimType.ToString() -ne $expected[$k]){throw 'remove-method-type'}}; "
-            "$static=$false; if($null -ne $m.Qualifiers['Static']){$static=[bool]$m.Qualifiers['Static'].Value}; "
-        )
-        preflight=ps(provider+"@{typed_method=$true;static=$static;port_type=$m.Parameters['TargetPortalPortNumber'].CimType.ToString()} | ConvertTo-Json -Compress",label="native-portal-provider-schema")
-        schema=json.loads(preflight.stdout)
-        assert schema["typed_method"] is True and schema["port_type"]=="UInt16" and isinstance(schema["static"],bool)
-        r["native_portal_provider_schema"]=schema
-        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; "+identity_guard+provider
-        action+="if($static -ne "+("$true" if schema["static"] else "$false")+"){throw 'remove-method-static-changed'}; "
-        action+="$a=@{TargetPortalAddress=[string]$p[0].TargetPortalAddress;TargetPortalPortNumber=[uint16]$p[0].TargetPortalPortNumber;InitiatorInstanceName=[string]$p[0].InitiatorInstanceName;InitiatorPortalAddress=[string]$p[0].InitiatorPortalAddress}; "
-        action+="if($static){$v=Invoke-CimMethod -CimClass $c -MethodName Remove -Arguments $a -Confirm:$false}else{$v=Invoke-CimMethod -InputObject $p[0] -MethodName Remove -Arguments $a -Confirm:$false}; "
-        action+="if($null -eq $v -or $null -eq $v.ReturnValue){throw 'remove-result-unknown'}; @{provider_return=[uint32]$v.ReturnValue} | ConvertTo-Json -Compress"
-        result=ps(action,timeout=60,ok=False,label="native-portal-remove")
+        # The CIM method now passes schema admission but fails the actual removal
+        # with generic RuntimeException and no provider return. Use the supported
+        # Windows SDK discovery API on a fresh isolated fixture, not a retry.
+        assert not current["InitiatorInstanceName"] and not current["InitiatorPortalAddress"]
+        helper=pathlib.Path(os.environ["FDY_PORTAL_HELPER"])
+        assert helper.is_file()
+        # Independently re-observe the sole session/portal immediately before
+        # the native helper; helper itself checks native discovery census.
+        check=observe("pre-native-sdk-removal")
+        assert check["sessions"]==0 and check["portals"]==1
+        assert windows_portal_identity("pre-native-sdk-identity")==portal_identity
+        result=cmd([str(helper)],timeout=60,ok=False,label="native-portal-remove-sdk")
         r["native_portal_remove_exit"]=result.returncode
-        if not result.returncode:
-            value=json.loads(result.stdout)["provider_return"]
-            assert isinstance(value,int) and 0<=value<=4294967295
-            r["native_portal_provider_return"]=value
+        # Only bounded numeric/boolean evidence produced by owned helper.
+        try:
+            native=json.loads(result.stdout)
+            assert all(k in ("before_status","before_count","exact_portal","any_initiator","remove_status","after_status","after_count") and (type(v) in (int,bool)) for k,v in native.items())
+            r["native_sdk_retirement"]=native
+            if type(native.get("remove_status")) is int:r["native_portal_provider_return"]=native["remove_status"]
+        except (ValueError,AssertionError):raise RuntimeError("native-sdk-receipt-invalid")
         for _ in range(20):
             x=observe("post-portal-remove-census")
             if x["portals"]==0:break
             time.sleep(.5)
         r["retirement_observations"].append({"stage":"post-portal-remove",**x})
-        if result.returncode or r.get("native_portal_provider_return")!=0 or x["sessions"] or x["portals"]:raise RuntimeError("native-portal-remove-not-qualified")
+        if result.returncode or r.get("native_portal_provider_return")!=0 or r["native_sdk_retirement"].get("after_status")!=0 or r["native_sdk_retirement"].get("after_count")!=0 or x["sessions"] or x["portals"]:raise RuntimeError("native-portal-remove-not-qualified")
     final=observe("retire-final-census")
     r["retirement_observations"].append({"stage":"final",**final})
     if final["sessions"] or final["portals"]:raise RuntimeError("native-retirement-not-observed")
