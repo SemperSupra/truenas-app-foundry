@@ -1,6 +1,8 @@
 // Generic public Windows SDK probe, only the sole owned loopback fixture.
 #include <windows.h>
+#include <iscsierr.h>
 #include <iscsidsc.h>
+#include <cstring>
 #include <cstdio>
 #include <cwchar>
 #pragma comment(lib, "iscsidsc.lib")
