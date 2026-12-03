@@ -1,0 +1,60 @@
+name: Public native ARM64 Linux readonly storage crypto
+on:
+  pull_request:
+    paths:
+      - 'qualification/native-arm64-storage-crypto/**'
+      - '.github/workflows/native-arm64-storage-crypto.yml'
+permissions:
+  contents: read
+jobs:
+  arm64-crypto:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-arm64-storage-crypto-20261203'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and native ARM64 standard runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = aarch64
+          bash -n qualification/native-arm64-storage-crypto/run.sh
+          mkdir -m 700 "$RUNNER_TEMP/arm64-crypto-receipt"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/mbroz/cryptsetup/3c3a8210e4927b5ce06481f91468c6ad9779b3aa/tests/tcrypt-images.tar.xz -o "$RUNNER_TEMP/arm64-tcrypt-vectors.tar.xz"
+          printf '%s  %s\n' 1ed3b775a6d93ed018299cd30877dc09144ec48791bf9e1c9c70a73ac0528a7f "$RUNNER_TEMP/arm64-tcrypt-vectors.tar.xz" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cryptsetup-bin dmsetup ntfs-3g exfatprogs fuse3 xz-utils
+      - name: Actual native ARM64 kernel readonly mappings and filesystem compatibility
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/arm64-crypto-receipt"
+          sudo -n env GITHUB_ACTIONS=true GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" ORIGINAL_MOUNT_NAMESPACE="$(readlink /proc/self/ns/mnt)" unshare --mount --propagation private bash qualification/native-arm64-storage-crypto/run.sh "$out" "$RUNNER_TEMP/arm64-tcrypt-vectors.tar.xz" | tee "$out/checks.txt"
+          rc=${PIPESTATUS[0]}
+          python3 - "$out" "$rc" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]);rc=int(sys.argv[2]);lines=(p/"checks.txt").read_text().splitlines()
+          expected={"no-veracrypt-installed","native-device-preflight","vc-truecrypt-only-rejection","owned-cleanup"}
+          for k in ("tc","vc"):
+              expected|={f"{k}-header",f"{k}-wrong-password",f"{k}-full-byte-preservation"}
+              expected|={f"{k}-{v}-mapping-uuid-readonly-close" for v in ("outer","hidden")}
+          expected|={f"luks-{fs}-readonly-mount-close-full-byte-preservation" for fs in ("ntfs","exfat")}
+          observed=[x.removeprefix("FDY_ARM64 PASS ") for x in lines if x.startswith("FDY_ARM64 PASS ")]
+          ok=rc==0 and set(observed)==expected and len(observed)==len(expected) and [x for x in lines if x.startswith("FDY_ARM64 RESULT ") ]==["FDY_ARM64 RESULT PASS"] and lines.count("FDY_ARM64 ARCH aarch64")==1
+          r={"classification":"EXECUTED_PASSED" if ok else "EXECUTED_FAILED","scope":"native Ubuntu 24.04 ARM64 hosted kernel, synthetic upstream TC/VC legacy readonly and separate LUKS2 NTFS/exFAT; not Debian VM, network client, product or physical-media proof","exit":rc,"checks":observed,"missing":sorted(expected-set(observed)),"last_phase":next((x for x in reversed(lines) if x.startswith("FDY_ARM64 PHASE ")),None)}
+          (p/"receipt.json").write_text(json.dumps(r,sort_keys=True,indent=2)+"\n")
+          print(json.dumps(r,sort_keys=True));sys.exit(0 if ok else 1)
+          PY
+      - name: Retain bounded compatibility receipts only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-arm64-storage-crypto
+          path: ${{ runner.temp }}/arm64-crypto-receipt/
+          if-no-files-found: warn
+          retention-days: 7
