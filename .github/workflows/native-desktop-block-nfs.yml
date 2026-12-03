@@ -1,0 +1,83 @@
+name: Public native desktop NFS and iSCSI client qualification
+on:
+  pull_request:
+    paths:
+      - 'qualification/native-desktop-block-nfs/**'
+      - '.github/workflows/native-desktop-block-nfs.yml'
+permissions:
+  contents: read
+jobs:
+  native-client:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-desktop-block-nfs-20261203'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - os: windows-2025
+            mode: iscsi
+          # Accepted macOS arms stay pinned to the prior exact source and run.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and public standard runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          bash -n qualification/native-desktop-block-nfs/guest.sh
+          python -m py_compile qualification/native-desktop-block-nfs/client.py
+          python -m pip install --disable-pip-version-check pycdlib==1.14.0
+      - name: Observe Windows provider schema before guest acquisition
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & ./qualification/native-desktop-block-nfs/probe-iscsi-schema.ps1 -OutDir "$env:RUNNER_TEMP/native-extra-receipt"
+          $schema=Get-Content -Raw "$env:RUNNER_TEMP/native-extra-receipt/schema.json" | ConvertFrom-Json
+          if($schema.classification -ne 'OBSERVED' -or $schema.legacy_oracle -ne 'PASS' -or $schema.return_type -ne 'UInt32' -or $schema.namespace -ne 'ROOT/Microsoft/Windows/Storage'){throw 'schema-not-admitted'}
+      - name: Build native SDK portal retirement probe
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if(-not $vs){throw 'msvc-not-found'}
+          $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if(-not (Test-Path -LiteralPath $vc)){throw 'vcvars-not-found'}
+          $src=Join-Path $PWD 'qualification/native-desktop-block-nfs/portal-sdk.cpp'
+          $exe=Join-Path $env:RUNNER_TEMP 'fdy-portal-sdk.exe'
+          $bat=Join-Path $env:RUNNER_TEMP 'fdy-build-portal.cmd'
+          @('@echo off',('call "{0}" || exit /b 1' -f $vc),('cl.exe /nologo /std:c++17 /EHsc /W4 /WX "{0}" /Fe:"{1}" /Fo:"{2}" || exit /b 1' -f $src,$exe,(Join-Path $env:RUNNER_TEMP 'fdy-portal-sdk.obj'))) | Set-Content -LiteralPath $bat -Encoding Ascii
+          & cmd.exe /d /c $bat
+          if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)){throw 'sdk-build-failed'}
+          "FDY_PORTAL_HELPER=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install previously exercised QEMU on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install qemu --version=2026.8.11 -y --no-progress
+      - name: Install QEMU on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v qemu-system-x86_64; then HOMEBREW_NO_AUTO_UPDATE=1 brew install qemu; fi
+      - name: Exercise native client and independent synthetic server
+        shell: bash
+        env:
+          FIXTURE_MODE: ${{ matrix.mode }}
+        run: python qualification/native-desktop-block-nfs/client.py "$RUNNER_TEMP/native-extra-receipt" "$FIXTURE_MODE"
+      - name: Retain bounded evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-extra-${{ matrix.os }}
+          path: ${{ runner.temp }}/native-extra-receipt/
+          if-no-files-found: warn
+          retention-days: 7
