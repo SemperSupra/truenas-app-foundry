@@ -15,8 +15,10 @@ finish(){
   rc=$?
   trap - EXIT
   set +e
-  adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
-  if [[ -n "$emulator_pid" ]]; then kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
+  if [[ -n "$emulator_pid" ]]; then
+    adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+    kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true
+  fi
   if [[ -n "$guest_pid" ]]; then kill "$guest_pid" 2>/dev/null || true; wait "$guest_pid" 2>/dev/null || true; fi
   if [[ -f "$w/guest.receipt" ]]; then tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt" || true; fi
   printf "exit=%s phase=%s\n" "$rc" "$phase" > "$out/execution-status.txt"
@@ -69,6 +71,8 @@ mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
 printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
 stage launch-guests
+# Fixed serial belongs only to this disposable standard runner.
+test -z "$(adb devices | awk '$1=="emulator-5554"{print $1}')"
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -drive "file=$w/guest.qcow2,format=qcow2,if=virtio" \
   -drive "file=$w/seed.iso,format=raw,media=cdrom,readonly=on" -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:1445-:1445,hostfwd=tcp:127.0.0.1:18081-:18081 \
   -display none -monitor none -serial "file:$w/guest.serial" -serial "file:$w/guest.receipt" -no-reboot & guest_pid=$!
@@ -98,8 +102,25 @@ test "$rc" = 0
 grep -qx 'FDY_MOBILE_CLIENT RESULT PASS' "$out/client.txt"
 grep -qx 'FDY_MOBILE_CLIENT PASS encrypted-library-rw' "$out/client.txt"
 grep -qx 'FDY_MOBILE_CLIENT PASS share-readonly-denial' "$out/client.txt"
+stage server-retirement
+for attempt in {1..180}; do
+  if ! kill -0 "$guest_pid" 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 "$guest_pid" 2>/dev/null; then
+  printf '%s\n' 'guest-exit-timeout' > "$out/retirement-status.txt"
+  exit 1
+fi
 wait "$guest_pid"; guest_pid=""
+printf '%s\n' 'guest-natural-exit-zero' > "$out/retirement-status.txt"
 tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt"
-grep -qx 'FDY_MOBILE PASS independent-server-payload-and-no-denied-file' "$out/server.txt"
-grep -qx 'FDY_MOBILE RESULT PASS' "$out/server.txt"
+python3 - "$out/server.txt" <<'PY'
+import pathlib,sys
+lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+required=["PASS smbd-process-group-isolated","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
+markers=["FDY_MOBILE "+x for x in required]
+assert all(lines.count(x)==1 for x in markers)
+positions=[lines.index(x) for x in markers]
+assert positions==sorted(positions) and not any(x.startswith("FDY_MOBILE RESULT FAIL") for x in lines)
+PY
 printf '%s\n' 'EXECUTED_PASSED: Android runtime library interoperability; not native Files UI, SAF, hardware energy or product qualification' > "$out/result.txt"

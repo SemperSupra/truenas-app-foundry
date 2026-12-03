@@ -17,6 +17,12 @@ import com.hierynomus.mserref.NtStatus;
 import com.hierynomus.mssmb2.*;
 public class MobileProbe {
     static final String HOST="10.0.2.2";
+    // MS-ERREF wire NTSTATUS. SMBJ 0.13.0's NtStatus enum omits this
+    // value; SMBApiException.getStatusCode() exposes the wire long.
+    static final long STATUS_MEDIA_WRITE_PROTECTED=0xC00000A2L;
+    static boolean readonlyDenied(long status) {
+        return status==NtStatus.STATUS_ACCESS_DENIED.getValue() || status==STATUS_MEDIA_WRITE_PROTECTED;
+    }
     static final byte[] CHUNK=new byte[65536];
     static { for(int i=0;i<CHUNK.length;i++) CHUNK[i]=(byte)i; }
     static void require(boolean b){if(!b)throw new IllegalStateException("fixture oracle");}
@@ -35,6 +41,7 @@ public class MobileProbe {
         require(total==16*1024*1024&&Arrays.equals(d.digest(),expected));
     }
     public static void main(String[] args) throws Exception {
+        require(readonlyDenied(0xC0000022L)&&readonlyDenied(0xC00000A2L)&&!readonlyDenied(0)&&!readonlyDenied(0xC000000DL));
         require("Dalvik".equals(System.getProperty("java.vm.name")));
         say("ANDROID_RUNTIME "+android.os.Build.VERSION.SDK_INT);
         MessageDigest d=MessageDigest.getInstance("SHA-256");
@@ -57,7 +64,7 @@ public class MobileProbe {
                 verify(share,expected);
                 boolean denied=false;
                 try(File f=open(share,"denied.txt",true)){f.write(new byte[]{1},0);f.flush();}
-                catch(SMBApiException e){long status=e.getStatusCode();denied=status==NtStatus.STATUS_ACCESS_DENIED.getValue()||status==NtStatus.STATUS_MEDIA_WRITE_PROTECTED.getValue();if(!denied)throw e;}
+                catch(SMBApiException e){long status=e.getStatusCode();denied=readonlyDenied(status);if(!denied)throw e;say("DENIAL_STATUS "+Long.toHexString(status));}
                 require(denied&&!share.fileExists("denied.txt"));say("PASS share-readonly-denial");
             }
         }
