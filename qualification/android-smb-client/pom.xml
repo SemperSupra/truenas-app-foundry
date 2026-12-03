@@ -1,0 +1,1 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>fixture</groupId><artifactId>mobile-probe</artifactId><version>1</version><dependencies><dependency><groupId>com.hierynomus</groupId><artifactId>smbj</artifactId><version>0.13.0</version></dependency></dependencies></project>

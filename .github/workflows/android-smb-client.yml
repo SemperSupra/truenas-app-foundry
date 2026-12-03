@@ -1,0 +1,43 @@
+name: Public Android encrypted SMB library probe
+on:
+  pull_request:
+    paths:
+      - 'qualification/android-smb-client/**'
+      - '.github/workflows/android-smb-client.yml'
+permissions:
+  contents: read
+jobs:
+  mobile:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/android-smb-encrypted-client-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit source and emulator prerequisites
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test -c /dev/kvm
+          # Runner-scoped KVM group access; no privileged device access inside Android.
+          sudo chown root:"$(id -gn)" /dev/kvm
+          sudo chmod 660 /dev/kvm
+          test -w /dev/kvm
+          bash -n qualification/android-smb-client/guest.sh
+          bash -n qualification/android-smb-client/run.sh
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso libpulse0
+      - name: Run Android runtime against encrypted Linux share
+        run: bash qualification/android-smb-client/run.sh "$RUNNER_TEMP/mobile-receipt"
+      - name: Retain bounded evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-smb-receipt
+          path: ${{ runner.temp }}/mobile-receipt/
+          if-no-files-found: warn
+          retention-days: 7
