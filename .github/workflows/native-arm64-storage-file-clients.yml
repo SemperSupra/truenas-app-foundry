@@ -1,0 +1,55 @@
+name: Public native ARM64 Linux SMB and NFS client qualification
+on:
+  pull_request:
+    paths:
+      - 'qualification/native-arm64-storage-file-clients/**'
+      - '.github/workflows/native-arm64-storage-file-clients.yml'
+permissions:
+  contents: read
+jobs:
+  native-client:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-arm64-storage-file-clients-20261203'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mode: [smb, nfs]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source, donor blobs and ARM64 runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = aarch64
+          test "$(git hash-object qualification/native-arm64-storage-file-clients/smb-guest.sh)" = 0486ea58e8e1ecaeb16f337a9ed72a258c047181
+          test "$(git hash-object qualification/native-arm64-storage-file-clients/nfs-guest.sh)" = e682ab30ade8f28443307c71d8d85fc3b69430d0
+          bash -n qualification/native-arm64-storage-file-clients/smb-guest.sh
+          bash -n qualification/native-arm64-storage-file-clients/nfs-guest.sh
+          python3 -m py_compile qualification/native-arm64-storage-file-clients/client.py
+          mkdir -m 700 "$RUNNER_TEMP/arm64-file-client-receipt"
+          curl -fsSL --retry 3 https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2 -o "$RUNNER_TEMP/arm64-file-base.qcow2"
+          test "$(openssl dgst -sha512 -binary "$RUNNER_TEMP/arm64-file-base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso cifs-utils nfs-common
+      - name: Native file client and independent synthetic server
+        env:
+          FIXTURE_MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS=true GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" ORIGINAL_MOUNT_NAMESPACE="$(readlink /proc/self/ns/mnt)" unshare --mount --propagation private python3 qualification/native-arm64-storage-file-clients/client.py "$FIXTURE_MODE" "$RUNNER_TEMP/arm64-file-client-receipt" "$RUNNER_TEMP/arm64-file-base.qcow2"
+      - name: Retain bounded evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-arm64-file-client-${{ matrix.mode }}
+          path: ${{ runner.temp }}/arm64-file-client-receipt/
+          if-no-files-found: warn
+          retention-days: 7
