@@ -9,7 +9,7 @@ assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("GITHUB_REPOS
 assert os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
 assert (win and platform.system()=="Windows") or (mode=="nfs" and platform.system()=="Darwin")
 checks=[];diagnostics=[];r={"command_diagnostics":diagnostics,"mode":mode,"platform":platform.platform(),"architecture":platform.machine(),"checks":checks,"classification":"EXECUTED_FAILED","scope":"synthetic native client, isolated loopback. NFS AUTH_SYS diagnostic only; iSCSI CHAP not transport encryption, read-only test only; no physical media or product."}
-phase="preflight";proc=None;uart=None;mount=None;portal=False;service_started=False;target=None;disk_id=None;logout_dispatched=False;portal_remove_dispatched=False;session_id=None
+phase="preflight";proc=None;uart=None;mount=None;portal=False;service_started=False;target=None;disk_id=None;logout_dispatched=False;portal_remove_dispatched=False;session_id=None;portal_identity=None
 def cmd(args,timeout=60,ok=True,label=None):
     label=label or pathlib.Path(args[0]).name
     try:p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
@@ -93,6 +93,12 @@ def detach_nfs():
         if os.path.ismount(mount):cmd(["sudo","-n","/sbin/umount",str(mount)],timeout=60)
         assert not os.path.ismount(mount)
         mount=None
+def windows_portal_identity(label):
+    code="$p=@(Get-IscsiTargetPortal); if($p.Count -ne 1 -or $p[0].TargetPortalAddress -ne '127.0.0.1' -or $p[0].TargetPortalPortNumber -ne 13260){throw 'portal-scope'}; $p[0] | Select-Object TargetPortalAddress,TargetPortalPortNumber,InitiatorInstanceName,InitiatorPortalAddress | ConvertTo-Json -Compress"
+    x=json.loads(ps(code,label=label).stdout)
+    assert x["TargetPortalAddress"]=="127.0.0.1" and x["TargetPortalPortNumber"]==13260
+    assert all(x[k] is None or isinstance(x[k],str) for k in ("InitiatorInstanceName","InitiatorPortalAddress"))
+    return x
 def windows_detach():
     global portal,logout_dispatched,portal_remove_dispatched
     if not portal:return
@@ -126,7 +132,26 @@ def windows_detach():
     if x["portals"]:
         if portal_remove_dispatched:raise RuntimeError("unresolved-portal-remove-no-replay")
         portal_remove_dispatched=True
-        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; Remove-IscsiTargetPortal -InputObject $p[0] -Confirm:$false"
+        # InputObject without the optional port failed on this nondefault
+        # portal in the preceding run. Bind the complete observed identity
+        # and pass the documented explicit address/port parameter set.
+        assert portal_identity is not None
+        current=windows_portal_identity("pre-remove-portal-identity")
+        assert current==portal_identity
+        r["portal_identity_observed"]={"exact_address_port":True,"initiator_instance_present":bool(current["InitiatorInstanceName"]),"initiator_address_present":bool(current["InitiatorPortalAddress"])}
+        def literal(v):
+            assert isinstance(v,str) and len(v)<=512 and not any(ord(c)<32 for c in v)
+            return "'"+v.replace("'","''")+"'"
+        identity_guard=""
+        args=""
+        for prop in ("InitiatorInstanceName","InitiatorPortalAddress"):
+            val=current[prop]
+            if val:
+                identity_guard+="if([string]$p[0]."+prop+" -cne "+literal(val)+"){throw 'initiator-identity-changed'}; "
+                args+=" -"+prop+" "+literal(val)
+            else:
+                identity_guard+="if(-not [string]::IsNullOrEmpty([string]$p[0]."+prop+")){throw 'initiator-identity-changed'}; "
+        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; "+identity_guard+"Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 13260"+args+" -Confirm:$false"
         result=ps(action,timeout=60,ok=False,label="native-portal-remove")
         r["native_portal_remove_exit"]=result.returncode
         for _ in range(20):
@@ -208,7 +233,8 @@ try:
                 if win:
                     phase="native-chap-session"
                     portal=True
-                    ps("New-IscsiTargetPortal -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 | Out-Null")
+                    ps("New-IscsiTargetPortal -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 | Out-Null",label="native-portal-create")
+                    portal_identity=windows_portal_identity("created-portal-identity")
                     ps("Connect-IscsiTarget -NodeAddress '"+target+"' -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 -AuthenticationType ONEWAYCHAP -ChapUsername fixture -ChapSecret fixture-public16 -IsPersistent $false -ReportToPnP $true | Out-Null",90)
                     qscript="$s=@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"'); if($s.Count -ne 1 -or -not $s[0].IsConnected -or $s[0].IsPersistent -or $s[0].AuthenticationType -ne 'ONEWAYCHAP'){throw 'session scope'}; $d=@($s[0] | Get-Disk); if($d.Count -ne 1){throw 'disk association'}; $d[0] | Select-Object Number,UniqueId,BusType,Size,IsBoot,IsSystem,IsReadOnly,IsOffline | ConvertTo-Json -Compress"
                     phase="native-disk-identity"
