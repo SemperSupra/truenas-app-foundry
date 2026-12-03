@@ -132,9 +132,9 @@ def windows_detach():
     if x["portals"]:
         if portal_remove_dispatched:raise RuntimeError("unresolved-portal-remove-no-replay")
         portal_remove_dispatched=True
-        # InputObject without the optional port failed on this nondefault
-        # portal in the preceding run. Bind the complete observed identity
-        # and pass the documented explicit address/port parameter set.
+        # Both CDXML parameter sets failed; the latest returned InvalidType.
+        # The public cmdlet advertises Int32 while the provider declares UInt16.
+        # Probe the exact native CIM contract before one explicitly typed call.
         assert portal_identity is not None
         current=windows_portal_identity("pre-remove-portal-identity")
         assert current==portal_identity
@@ -143,23 +143,45 @@ def windows_detach():
             assert isinstance(v,str) and len(v)<=512 and not any(ord(c)<32 for c in v)
             return "'"+v.replace("'","''")+"'"
         identity_guard=""
-        args=""
         for prop in ("InitiatorInstanceName","InitiatorPortalAddress"):
             val=current[prop]
             if val:
                 identity_guard+="if([string]$p[0]."+prop+" -cne "+literal(val)+"){throw 'initiator-identity-changed'}; "
-                args+=" -"+prop+" "+literal(val)
             else:
                 identity_guard+="if(-not [string]::IsNullOrEmpty([string]$p[0]."+prop+")){throw 'initiator-identity-changed'}; "
-        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; "+identity_guard+"Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 13260"+args+" -Confirm:$false"
+        # Re-read provider class metadata; no assumption about static vs instance.
+        # This is the documented native provider method, not a second fallback
+        # on a possibly already-completed mutation.
+        provider = (
+            "$ns='Root\\\\Microsoft\\\\Windows\\\\Storage'; "
+            "$c=Get-CimClass -Namespace $ns -ClassName MSFT_iSCSITargetPortal; "
+            "$m=$c.CimClassMethods['Remove']; if($null -eq $m){throw 'remove-method-absent'}; "
+            "$expected=@{InitiatorInstanceName='String';InitiatorPortalAddress='String';TargetPortalPortNumber='UInt16';TargetPortalAddress='String'}; "
+            "if($m.Parameters.Count -ne 4){throw 'remove-method-arity'}; "
+            "foreach($k in $expected.Keys){if($null -eq $m.Parameters[$k] -or $m.Parameters[$k].CimType.ToString() -ne $expected[$k]){throw 'remove-method-type'}}; "
+            "$static=$false; if($null -ne $m.Qualifiers['Static']){$static=[bool]$m.Qualifiers['Static'].Value}; "
+        )
+        preflight=ps(provider+"@{typed_method=$true;static=$static;port_type=$m.Parameters['TargetPortalPortNumber'].CimType.ToString()} | ConvertTo-Json -Compress",label="native-portal-provider-schema")
+        schema=json.loads(preflight.stdout)
+        assert schema["typed_method"] is True and schema["port_type"]=="UInt16" and isinstance(schema["static"],bool)
+        r["native_portal_provider_schema"]=schema
+        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; "+identity_guard+provider
+        action+="if($static -ne "+("$true" if schema["static"] else "$false")+"){throw 'remove-method-static-changed'}; "
+        action+="$a=@{TargetPortalAddress=[string]$p[0].TargetPortalAddress;TargetPortalPortNumber=[uint16]$p[0].TargetPortalPortNumber;InitiatorInstanceName=[string]$p[0].InitiatorInstanceName;InitiatorPortalAddress=[string]$p[0].InitiatorPortalAddress}; "
+        action+="if($static){$v=Invoke-CimMethod -CimClass $c -MethodName Remove -Arguments $a -Confirm:$false}else{$v=Invoke-CimMethod -InputObject $p[0] -MethodName Remove -Arguments $a -Confirm:$false}; "
+        action+="if($null -eq $v -or $null -eq $v.ReturnValue){throw 'remove-result-unknown'}; @{provider_return=[uint32]$v.ReturnValue} | ConvertTo-Json -Compress"
         result=ps(action,timeout=60,ok=False,label="native-portal-remove")
         r["native_portal_remove_exit"]=result.returncode
+        if not result.returncode:
+            value=json.loads(result.stdout)["provider_return"]
+            assert isinstance(value,int) and 0<=value<=4294967295
+            r["native_portal_provider_return"]=value
         for _ in range(20):
             x=observe("post-portal-remove-census")
             if x["portals"]==0:break
             time.sleep(.5)
         r["retirement_observations"].append({"stage":"post-portal-remove",**x})
-        if result.returncode or x["sessions"] or x["portals"]:raise RuntimeError("native-portal-remove-not-qualified")
+        if result.returncode or r.get("native_portal_provider_return")!=0 or x["sessions"] or x["portals"]:raise RuntimeError("native-portal-remove-not-qualified")
     final=observe("retire-final-census")
     r["retirement_observations"].append({"stage":"final",**final})
     if final["sessions"] or final["portals"]:raise RuntimeError("native-retirement-not-observed")
