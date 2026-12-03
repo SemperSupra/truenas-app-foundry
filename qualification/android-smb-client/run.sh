@@ -21,6 +21,15 @@ finish(){
   fi
   if [[ -n "$guest_pid" ]]; then kill "$guest_pid" 2>/dev/null || true; wait "$guest_pid" 2>/dev/null || true; fi
   if [[ -f "$w/guest.receipt" ]]; then tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt" || true; fi
+  # Retain only fixed diagnostic categories from synthetic emulator output.
+  if [[ -f "$w/emulator.log" ]]; then
+    python3 - "$w/emulator.log" "$out/emulator-diagnostics.json" <<'PY'
+import json,pathlib,re,sys
+s=pathlib.Path(sys.argv[1]).read_text(errors="replace").lower()
+patterns={"kvm_permission":r"(kvm|acceleration).*(permission denied|not accessible|not supported)","graphics_backend":r"(invalid|unknown|unsupported).*(gpu|swiftshader)|(gpu|swiftshader).*(invalid|unknown|unsupported)","avd_image":r"(avd|system image).*(not found|missing|invalid)","port_conflict":r"address already in use|port.*already.*use","disk_space":r"no space left|not enough disk space","fatal":r"fatal:|panic:|segmentation fault"}
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"log_nonempty":bool(s),"categories":[k for k,p in patterns.items() if re.search(p,s)]},sort_keys=True)+"\n")
+PY
+  fi
   printf "exit=%s phase=%s\n" "$rc" "$phase" > "$out/execution-status.txt"
   rm -rf "$w"
   exit "$rc"
@@ -70,16 +79,41 @@ qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img re
 mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
 printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
+stage emulator-preflight
+timeout 30s "$ANDROID_HOME/emulator/emulator" -version | head -n 1 > "$out/emulator-version.txt"
+timeout 30s "$ANDROID_HOME/emulator/emulator" -accel-check > "$w/accel-check.log" 2>&1
+grep -Eqi 'KVM.*(installed|usable)' "$w/accel-check.log"
+printf '%s\n' 'kvm-acceleration-admitted' > "$out/acceleration.txt"
+timeout 30s "$ANDROID_HOME/platform-tools/adb" start-server >/dev/null
 stage launch-guests
 # Fixed serial belongs only to this disposable standard runner.
 test -z "$(adb devices | awk '$1=="emulator-5554"{print $1}')"
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -drive "file=$w/guest.qcow2,format=qcow2,if=virtio" \
   -drive "file=$w/seed.iso,format=raw,media=cdrom,readonly=on" -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:1445-:1445,hostfwd=tcp:127.0.0.1:18081-:18081 \
   -display none -monitor none -serial "file:$w/guest.serial" -serial "file:$w/guest.receipt" -no-reboot & guest_pid=$!
-emulator -avd fdy-mobile -port 5554 -no-window -no-audio -no-snapshot -wipe-data -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 2048 >"$w/emulator.log" 2>&1 & emulator_pid=$!
-timeout 180s adb -s emulator-5554 wait-for-device
-for n in {1..120}; do if [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; then break; fi; sleep 2; done
-test "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
+stage launch-emulator
+# Current vendor documentation deprecates swiftshader_indirect; select
+# documented software renderer explicitly. No disabled SELinux or TCG fallback.
+"$ANDROID_HOME/emulator/emulator" -avd fdy-mobile -port 5554 -no-window -no-audio -no-snapshot -wipe-data -no-boot-anim -accel on -gpu swiftshader -cores 2 -memory 2048 >"$w/emulator.log" 2>&1 & emulator_pid=$!
+stage adb-device-registration
+registered=0
+for n in {1..90}; do
+  if ! kill -0 "$emulator_pid" 2>/dev/null; then stage emulator-exited-before-registration; exit 1; fi
+  if timeout 4s adb -s emulator-5554 get-state 2>/dev/null | grep -Fxq device; then registered=1; break; fi
+  sleep 2
+done
+test "$registered" = 1
+stage android-boot-completion
+booted=0
+for n in {1..120}; do
+  if ! kill -0 "$emulator_pid" 2>/dev/null; then stage emulator-exited-before-boot; exit 1; fi
+  if [[ "$(timeout 5s adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = 1 ]]; then booted=1; break; fi
+  sleep 2
+done
+test "$booted" = 1
+test "$(adb -s emulator-5554 shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+test "$(adb -s emulator-5554 shell getenforce | tr -d '\r')" = Enforcing
+stage encrypted-server-readiness
 python3 - <<'PY'
 import socket,time
 for _ in range(240):
@@ -117,7 +151,7 @@ tr -d '\r' < "$w/guest.receipt" | grep '^FDY_MOBILE ' > "$out/server.txt"
 python3 - "$out/server.txt" <<'PY'
 import pathlib,sys
 lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
-required=["PASS smbd-process-group-isolated","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
+required=["PASS smbd-owned-unit-active","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
 markers=["FDY_MOBILE "+x for x in required]
 assert all(lines.count(x)==1 for x in markers)
 positions=[lines.index(x) for x in markers]
