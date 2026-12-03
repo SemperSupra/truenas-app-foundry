@@ -153,7 +153,7 @@ def windows_detach():
         # This is the documented native provider method, not a second fallback
         # on a possibly already-completed mutation.
         provider = (
-            "$ns='Root\\\\Microsoft\\\\Windows\\\\Storage'; "
+            "$ns='ROOT/Microsoft/Windows/Storage'; "
             "$c=Get-CimClass -Namespace $ns -ClassName MSFT_iSCSITargetPortal; "
             "$m=$c.CimClassMethods['Remove']; if($null -eq $m){throw 'remove-method-absent'}; "
             "$expected=@{InitiatorInstanceName='String';InitiatorPortalAddress='String';TargetPortalPortNumber='UInt16';TargetPortalAddress='String'}; "
