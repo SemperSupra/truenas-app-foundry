@@ -9,7 +9,7 @@ assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("GITHUB_REPOS
 assert os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
 assert (win and platform.system()=="Windows") or (mode=="nfs" and platform.system()=="Darwin")
 checks=[];diagnostics=[];r={"command_diagnostics":diagnostics,"mode":mode,"platform":platform.platform(),"architecture":platform.machine(),"checks":checks,"classification":"EXECUTED_FAILED","scope":"synthetic native client, isolated loopback. NFS AUTH_SYS diagnostic only; iSCSI CHAP not transport encryption, read-only test only; no physical media or product."}
-phase="preflight";proc=None;uart=None;mount=None;portal=False;service_started=False;target=None;disk_id=None
+phase="preflight";proc=None;uart=None;mount=None;portal=False;service_started=False;target=None;disk_id=None;logout_dispatched=False;portal_remove_dispatched=False;session_id=None
 def cmd(args,timeout=60,ok=True,label=None):
     label=label or pathlib.Path(args[0]).name
     try:p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
@@ -94,10 +94,54 @@ def detach_nfs():
         assert not os.path.ismount(mount)
         mount=None
 def windows_detach():
-    global portal,service_started
-    if portal:
-        ps("$s=@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"'); if($s.Count -gt 1){throw 'ambiguous session'}; if($s.Count -eq 1){Disconnect-IscsiTarget -NodeAddress $s[0].TargetNodeAddress -SessionIdentifier $s[0].SessionIdentifier -Confirm:$false}; if(@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"').Count){throw 'retained session'}; $p=@(Get-IscsiTargetPortal | Where-Object { $_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260 }); if($p.Count -gt 1){throw 'ambiguous portal'}; if($p.Count -eq 1){Remove-IscsiTargetPortal -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 -Confirm:$false}; if(@(Get-IscsiTargetPortal | Where-Object {$_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260}).Count){throw 'retained portal'}")
-        portal=False
+    global portal,logout_dispatched,portal_remove_dispatched
+    if not portal:return
+    # All observations are successful, complete native censuses. Failure is
+    # not an empty set. Admit only the original session/portal; dispatch once.
+    binding="$s=@(Get-IscsiSession); $p=@(Get-IscsiTargetPortal); if(@($s | Where-Object TargetNodeAddress -ne '"+target+"').Count -or $s.Count -gt 1){throw 'foreign-or-ambiguous-session'}; if(@($p | Where-Object { $_.TargetPortalAddress -ne '127.0.0.1' -or $_.TargetPortalPortNumber -ne 13260 }).Count -or $p.Count -gt 1){throw 'foreign-or-ambiguous-portal'}; "
+    census=binding+"@{sessions=$s.Count;portals=$p.Count;session_matches=($s.Count -eq 1 -and $s[0].SessionIdentifier -eq '"+(session_id or "")+"')} | ConvertTo-Json -Compress"
+    def observe(label):
+        x=json.loads(ps(census,label=label).stdout)
+        assert x["sessions"] in (0,1) and x["portals"] in (0,1)
+        return x
+    x=observe("retire-initial-census")
+    r.setdefault("retirement_observations",[]).append({"stage":"initial",**x})
+    if x["sessions"]:
+        assert session_id and x["session_matches"] and x["portals"]==1
+        if logout_dispatched:raise RuntimeError("unresolved-logout-no-replay")
+        logout_dispatched=True
+        # The documented NodeAddress form is sufficient with an exact sole
+        # admitted session; do not broaden to any unrelated target or disk.
+        action=binding+"if($s.Count -ne 1 -or $p.Count -ne 1 -or $s[0].SessionIdentifier -ne '"+session_id+"'){throw 'session-identity-changed'}; Disconnect-IscsiTarget -NodeAddress '"+target+"' -Confirm:$false"
+        result=ps(action,timeout=60,ok=False,label="native-logout")
+        r["native_logout_exit"]=result.returncode
+        # Observe even after an explicit error. Never replay a mutation on
+        # an unknown outcome, and do not accept command error as success.
+        for _ in range(20):
+            x=observe("post-logout-census")
+            if x["sessions"]==0:break
+            time.sleep(.5)
+        r["retirement_observations"].append({"stage":"post-logout",**x})
+        if result.returncode or x["sessions"]:raise RuntimeError("native-logout-not-qualified")
+    if x["portals"]:
+        if portal_remove_dispatched:raise RuntimeError("unresolved-portal-remove-no-replay")
+        portal_remove_dispatched=True
+        action=binding+"if($s.Count -ne 0 -or $p.Count -ne 1){throw 'portal-identity-changed'}; Remove-IscsiTargetPortal -InputObject $p[0] -Confirm:$false"
+        result=ps(action,timeout=60,ok=False,label="native-portal-remove")
+        r["native_portal_remove_exit"]=result.returncode
+        for _ in range(20):
+            x=observe("post-portal-remove-census")
+            if x["portals"]==0:break
+            time.sleep(.5)
+        r["retirement_observations"].append({"stage":"post-portal-remove",**x})
+        if result.returncode or x["sessions"] or x["portals"]:raise RuntimeError("native-portal-remove-not-qualified")
+    final=observe("retire-final-census")
+    r["retirement_observations"].append({"stage":"final",**final})
+    if final["sessions"] or final["portals"]:raise RuntimeError("native-retirement-not-observed")
+    # Refuse a successful final classification if a mutation failed earlier.
+    if r.get("native_logout_exit",0)!=0 or r.get("native_portal_remove_exit",0)!=0:
+        raise RuntimeError("historical-native-retirement-error")
+    portal=False
 def windows_restore_service():
     global service_started
     if service_started:
@@ -119,7 +163,8 @@ def windows_read(number):
             n=W.DWORD()
             if not k.ReadFile(h,buf,len(buf),ctypes.byref(n),None):raise OSError(ctypes.get_last_error(),"readonly disk read")
             assert n.value==len(buf);d.update(buf.raw)
-    finally:k.CloseHandle(h)
+    finally:
+        if not k.CloseHandle(h):raise OSError(ctypes.get_last_error(),"readonly disk close")
     return d.hexdigest()
 try:
     with tempfile.TemporaryDirectory(prefix="fdy-native-extra-") as tmp:
@@ -170,6 +215,9 @@ try:
                     d=json.loads(ps(qscript).stdout)
                     assert d["Number"] not in old and d["Size"]==33554432 and str(d["BusType"]) in ("iSCSI","9") and not d["IsBoot"] and not d["IsSystem"] and d["UniqueId"]
                     disk_id=(d["Number"],d["UniqueId"])
+                    session_id=ps("$s=@(Get-IscsiSession); if($s.Count -ne 1 -or $s[0].TargetNodeAddress -ne '"+target+"'){throw 'session-identity'}; [string]$s[0].SessionIdentifier",label="native-session-identity").stdout.strip()
+                    assert re.fullmatch(r"[A-Za-z0-9:-]{1,128}",session_id)
+                    assert d["IsReadOnly"] is True and d["IsOffline"] is False
                     checks.append("native-chap-and-exact-new-disk")
                     r["native_reported_readonly"]=d["IsReadOnly"];r["native_reported_offline"]=d["IsOffline"]
                     phase="native-readonly-raw-read"
@@ -178,6 +226,7 @@ try:
                     expected=b"\0"*4096+hashlib.shake_256(b"public native readonly LUN").digest(33554432-8192)+b"\0"*4096
                     assert windows_read(d["Number"])==hashlib.sha256(expected).hexdigest()
                     checks.append("native-readonly-full-payload")
+                    phase="native-client-retirement"
                     windows_detach();checks.append("native-session-portal-retired")
                 else:
                     phase="native-nfs-rw"
@@ -210,7 +259,13 @@ try:
             try:
                 primary=sys.exc_info()[0] is not None
                 try:
-                    if win:windows_detach();windows_restore_service()
+                    if win:
+                        # If retirement was already attempted unsuccessfully,
+                        # the finally path must not issue another mutation.
+                        if portal and (logout_dispatched or portal_remove_dispatched):
+                            r["client_cleanup_hold"]="unresolved-native-retirement"
+                        else:
+                            windows_detach();windows_restore_service()
                     else:detach_nfs()
                 except Exception as cleanup_error:
                     r["client_cleanup_failure"]={"class":type(cleanup_error).__name__}

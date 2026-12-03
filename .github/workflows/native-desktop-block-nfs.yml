@@ -18,10 +18,7 @@ jobs:
         include:
           - os: windows-2025
             mode: iscsi
-          - os: macos-15-intel
-            mode: nfs
-          - os: macos-15
-            mode: nfs
+          # Accepted macOS arms stay pinned to the prior exact source and run.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
