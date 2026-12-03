@@ -34,6 +34,17 @@ patterns.update({
  "vulkan_egl":r"(?:vulkan|egl|opengl|gles).*(?:failed|error|cannot|could not|not found|unavailable)|(?:failed|cannot|could not).*(?:vulkan|egl|opengl|gles)",
  "missing_library":r"error while loading shared libraries|cannot open shared object file|dlopen.*(?:failed|error)",
  "avd_lock":r"another emulator instance|multiple emulators with the same avd|failed to acquire.*lock|already running",
+ "avd_unknown_name":r"unknown avd name",
+ "avd_missing_ini":r"there is no file.*\.ini|no .*\.ini file|cannot find.*\.ini",
+ "avd_search_path":r"directories are searched|android_avd_home|android_user_home|android_sdk_home",
+ "avd_path_resolution":r"cannot find.*avd|cannot locate.*avd|unable to find.*avd|no avd found",
+ "invalid_gpu_mode":r"invalid gpu mode|gpu mode.*not supported|unsupported gpu mode",
+ "sdk_path":r"(?:sdk path|sdk root|android_home|android_sdk_root).*(?:not set|not found|invalid|does not exist|not defined)",
+ "permission":r"permission denied|access denied|operation not permitted",
+ "file_absence":r"no such file or directory|does not exist",
+ "hardware_profile":r"hardware profile|hardware configuration|invalid.*device",
+ "unsupported_arch":r"unsupported (?:architecture|cpu|abi)|requires.*(?:x86|arm64)",
+
  "memory_limit":r"cannot allocate memory|not enough (?:ram|memory)|out of memory|insufficient memory|memory size.*(?:invalid|minimum)",
  "kvm_init":r"failed to (?:initialize|open).*kvm|kvm.*(?:failed|error)|kvm_create_vm|acceleration.*(?:failed|error)",
  "image_path":r"broken avd system path|cannot find avd system path|missing kernel|cannot find.*(?:kernel|ramdisk|system\.img)",
@@ -46,8 +57,13 @@ lines=s.splitlines()
 missing=sorted(set(re.findall(r"error while loading shared libraries: ([a-z0-9._+-]{1,120}):",s)))[:32]
 options=[x for x in ("-avd","-port","-no-window","-no-audio","-no-snapshot","-wipe-data","-no-boot-anim","-accel","-gpu","-cores","-memory","-verbose") if any(x in l and re.search(patterns["unknown_option"],l) for l in lines)]
 categories=[k for k,p in patterns.items() if re.search(p,s)]
+# Only retain ordered occurrences of fixed public diagnostic vocabulary.
+# No original line, path, arbitrary value, hostname, env value, or token is emitted.
+phrases=("unknown avd name","there is no file","directories are searched","android_avd_home","android_user_home","android_sdk_home","android_emulator_home","android_sdk_root","android_home","list-avds","fdy-mobile.ini","invalid gpu mode","unsupported gpu mode","permission denied","no such file or directory","failed to initialize","failed to open","cannot find","not found","not supported","does not exist","unable to","requires","system image","system path","hardware profile","kernel","ramdisk","vulkan","egl","swiftshader","kvm","qt","qemu","sdk","avd","memory","disk space","error","fatal","panic")
+phrase_re=re.compile(r"(?<![a-z0-9_])(?:"+"|".join(re.escape(x) for x in sorted(phrases,key=len,reverse=True))+r")(?![a-z0-9_])")
+error_signatures=[phrase_re.findall(l)[:24] for l in lines if re.search(r"^\s*(error|fatal)\s*[|:]|^panic:",l)][:16]
 severity={k:sum(bool(re.search(r"^\s*"+k+r"\s*[|:]",l)) for l in lines) for k in ("error","fatal","warning")}
-pathlib.Path(sys.argv[2]).write_text(json.dumps({"log_nonempty":bool(s),"line_count":len(lines),"categories":categories,"severity_counts":severity,"missing_sonames":missing,"rejected_launch_options":options},sort_keys=True)+"\n")
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"log_nonempty":bool(s),"line_count":len(lines),"categories":categories,"severity_counts":severity,"error_signatures":error_signatures,"missing_sonames":missing,"rejected_launch_options":options},sort_keys=True)+"\n")
 PY
   fi
   printf "exit=%s phase=%s\n" "$rc" "$phase" > "$out/execution-status.txt"
@@ -80,25 +96,6 @@ test "$license_rc" = 0
 test -x "$ANDROID_HOME/build-tools/35.0.0/d8"
 stage avd-create
 echo no | "$toolbin/avdmanager" create avd --force --name fdy-mobile --package 'system-images;android-35;google_apis;x86_64' >/dev/null
-stage dependencies
-mvn -B -f "$here/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$w/libs" >/dev/null
-mkdir "$w/classes" "$w/dex"
-stage java-compile
-javac -source 8 -target 8 -cp "$w/libs/*:$ANDROID_HOME/platforms/android-35/android.jar" -d "$w/classes" "$here/MobileProbe.java"
-jar cf "$w/probe.jar" -C "$w/classes" .
-stage dex-compile
-"$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 26 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output "$w/dex" "$w/probe.jar" "$w/libs/"*.jar
-# Bundle all dex files in one jar for Android runtime class path.
-(cd "$w/dex" && zip -q "$w/probe-dex.jar" classes*.dex)
-sha256sum "$w/libs/"*.jar | sed "s|$w/libs/||" > "$out/dependencies.sha256"
-stage guest-acquire
-base=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
-curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
-test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
-qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img resize "$w/guest.qcow2" 5G
-mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
-printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
-xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
 stage emulator-loader-preflight
 # The previous exact run failed loading libpulse.so.0 before execution.
 # Probe the actual emulator launcher and retain bounded, non-secret loader
@@ -124,6 +121,35 @@ fi
 timeout 30s "$ANDROID_HOME/emulator/emulator" -accel-check > "$w/accel-check.log" 2>&1
 grep -Eqi 'KVM.*(installed|usable)' "$w/accel-check.log"
 printf '%s\n' 'kvm-acceleration-admitted' > "$out/acceleration.txt"
+stage avd-discovery-admission
+# Distinguish the prior seven-line early exit from a boot/runtime failure.
+# Vendor documents -list-avds and the AVD directory search order.
+avd_census(){
+  local label="$1" crc=0 present=0
+  timeout 30s "$ANDROID_HOME/emulator/emulator" -list-avds > "$w/avd-list.txt" 2>"$w/avd-list.err" || crc=$?
+  if [[ "$crc" = 0 ]] && grep -Fxq fdy-mobile "$w/avd-list.txt"; then present=1; fi
+  printf '%s exit=%s expected_name_present=%s\n' "$label" "$crc" "$present" >> "$out/avd-admission.txt"
+  if [[ "$crc" != 0 ]]; then return 2; fi
+  [[ "$present" = 1 ]]
+}
+if avd_census inherited; then
+  :
+else
+  census_rc=$?
+  # A failed census is not proof of absence. Only a successful missing-name census can authorize repair.
+  test "$census_rc" = 1
+  stage avd-owned-directory-repair
+  # Only repair the observed lookup mismatch. Do not fall back on a different image.
+  export ANDROID_USER_HOME="$w/android-user"
+  export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+  export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+  unset ANDROID_SDK_HOME
+  mkdir -p "$ANDROID_AVD_HOME"
+  echo no | "$toolbin/avdmanager" create avd --name fdy-mobile --path "$ANDROID_AVD_HOME/fdy-mobile.avd" --package 'system-images;android-35;google_apis;x86_64' >/dev/null
+  test -f "$ANDROID_AVD_HOME/fdy-mobile.ini"
+  test -f "$ANDROID_AVD_HOME/fdy-mobile.avd/config.ini"
+  avd_census owned
+fi
 timeout 30s "$ANDROID_HOME/platform-tools/adb" start-server >/dev/null
 stage isolated-emulator-preflight
 # Fixed serial belongs only to this disposable standard runner.
@@ -174,6 +200,25 @@ done
 test "$booted" = 1
 test "$(adb -s emulator-5554 shell getprop ro.build.version.sdk | tr -d '\r')" = 35
 test "$(adb -s emulator-5554 shell getenforce | tr -d '\r')" = Enforcing
+stage dependencies
+mvn -B -f "$here/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$w/libs" >/dev/null
+mkdir "$w/classes" "$w/dex"
+stage java-compile
+javac -source 8 -target 8 -cp "$w/libs/*:$ANDROID_HOME/platforms/android-35/android.jar" -d "$w/classes" "$here/MobileProbe.java"
+jar cf "$w/probe.jar" -C "$w/classes" .
+stage dex-compile
+"$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 26 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output "$w/dex" "$w/probe.jar" "$w/libs/"*.jar
+# Bundle all dex files in one jar for Android runtime class path.
+(cd "$w/dex" && zip -q "$w/probe-dex.jar" classes*.dex)
+sha256sum "$w/libs/"*.jar | sed "s|$w/libs/||" > "$out/dependencies.sha256"
+stage guest-acquire
+base=https://cloud.debian.org/cdimage/cloud/trixie/20261001-2618/debian-13-genericcloud-amd64-20261001-2618.qcow2
+curl -fsSL --retry 3 "$base" -o "$w/base.qcow2"
+test "$(openssl dgst -sha512 -binary "$w/base.qcow2" | base64 -w0 | tr -d '=')" = '9G8GcablvexSkauJcrri8Q5UCML2SnQHjxHvwvBqQ2qdAxPtUOBHJULuq/eA6ffHkqwKMUxsIFB/zZ/YG0aMPQ'
+qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img resize "$w/guest.qcow2" 5G
+mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
+printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
+xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
 stage launch-storage-guest-after-android-admission
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -drive "file=$w/guest.qcow2,format=qcow2,if=virtio" \
   -drive "file=$w/seed.iso,format=raw,media=cdrom,readonly=on" -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:1445-:1445,hostfwd=tcp:127.0.0.1:18081-:18081 \
