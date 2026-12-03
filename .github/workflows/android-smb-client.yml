@@ -27,9 +27,10 @@ jobs:
           sudo chown root:"$(id -gn)" /dev/kvm
           sudo chmod 660 /dev/kvm
           test -w /dev/kvm
-          bash -n qualification/android-smb-client/{guest,run}.sh
+          bash -n qualification/android-smb-client/guest.sh
+          bash -n qualification/android-smb-client/run.sh
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso libpulse0
       - name: Run Android runtime against encrypted Linux share
         run: bash qualification/android-smb-client/run.sh "$RUNNER_TEMP/mobile-receipt"
       - name: Retain bounded evidence

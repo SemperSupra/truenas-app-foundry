@@ -52,13 +52,38 @@ finish(){
   fi
   if [[ "$cr" = 0 && -n "$loop" ]]; then
     say "PHASE retire-loop"
-    losetup -d "$loop" || cr=1
-    for attempt in {1..20}; do
-      remaining="$(losetup -j "$w/encrypted.img")" || { cr=1; break; }
-      [[ -n "$remaining" ]] || break
-      sleep .2
-    done
-    [[ -z "${remaining:-unknown}" ]] || cr=1
+    # A successful query returning an empty string is affirmative absence.
+    # Do not use ${remaining:-unknown}: that substitutes for the empty string.
+    if ! losetup -d "$loop"; then
+      say "DIAG loop-detach-failed"; cr=1
+    else
+      if ! timeout -k 2s 15s udevadm settle --timeout=12; then
+        say "DIAG loop-udev-settle-failed"; cr=1
+      fi
+      remaining=unknown
+      observed=0
+      for attempt in {1..40}; do
+        if ! remaining="$(losetup -j "$w/encrypted.img")"; then
+          say "DIAG loop-association-query-failed"; cr=1; break
+        fi
+        if [[ -z "$remaining" ]]; then
+          observed=1; break
+        fi
+        sleep .25
+      done
+      if [[ "$observed" != 1 ]]; then
+        say "DIAG loop-association-remains"; cr=1
+      fi
+      # Re-observe with the backing file still present. An unsuccessful
+      # command is never accepted as an empty successful result.
+      if [[ "$cr" = 0 ]]; then
+        if ! remaining="$(losetup -j "$w/encrypted.img")"; then
+          say "DIAG loop-recheck-failed"; cr=1
+        elif [[ -n "$remaining" ]]; then
+          say "DIAG loop-reassociated"; cr=1
+        fi
+      fi
+    fi
     if [[ "$cr" = 0 ]]; then say "PASS loop-retired"; fi
   fi
   if [[ "$cr" = 0 ]]; then rm -rf -- "$w" || cr=1; fi

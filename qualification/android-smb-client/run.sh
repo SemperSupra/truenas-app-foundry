@@ -79,8 +79,28 @@ qemu-img convert -f qcow2 -O qcow2 "$w/base.qcow2" "$w/guest.qcow2"; qemu-img re
 mkdir "$w/seed"; cp "$here/guest.sh" "$w/seed/user-data"
 printf 'instance-id: fdy-mobile-server\nlocal-hostname: fdy-mobile-server\n' > "$w/seed/meta-data"
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$w/seed.iso" "$w/seed"
+stage emulator-loader-preflight
+# The previous exact run failed loading libpulse.so.0 before execution.
+# Probe the actual emulator launcher and retain bounded, non-secret loader
+# evidence; no fallback to another binary or weaker runtime profile.
+dpkg-query -W -f='${Package} ${Version}\n' libpulse0 > "$out/emulator-runtime-package.txt"
+ldconfig -p | grep 'libpulse.so.0 ' > "$out/pulse-library.txt"
+test -x "$ANDROID_HOME/emulator/emulator"
+test -x "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64"
 stage emulator-preflight
-timeout 30s "$ANDROID_HOME/emulator/emulator" -version | head -n 1 > "$out/emulator-version.txt"
+if timeout 30s "$ANDROID_HOME/emulator/emulator" -version > "$w/emulator-version.log" 2>&1; then
+  head -n 1 "$w/emulator-version.log" > "$out/emulator-version.txt"
+else
+  rc=$?
+  printf 'version-exit=%s\n' "$rc" > "$out/emulator-loader-status.txt"
+  python3 - "$w/emulator-version.log" "$out/emulator-loader-missing.json" <<'PY'
+import json,pathlib,re,sys
+s=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+names=sorted(set(re.findall(r"error while loading shared libraries: ([A-Za-z0-9._+-]+):",s)))
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"missing_sonames":names[:32]},sort_keys=True)+"\n")
+PY
+  exit "$rc"
+fi
 timeout 30s "$ANDROID_HOME/emulator/emulator" -accel-check > "$w/accel-check.log" 2>&1
 grep -Eqi 'KVM.*(installed|usable)' "$w/accel-check.log"
 printf '%s\n' 'kvm-acceleration-admitted' > "$out/acceleration.txt"
