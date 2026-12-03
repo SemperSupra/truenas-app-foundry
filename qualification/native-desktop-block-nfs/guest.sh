@@ -164,7 +164,7 @@ t=Target(FabricModule("iscsi"),iqn,mode="create")
 g=TPG(t,1,mode="create")
 g.set_attribute("generate_node_acls",0);g.set_attribute("authentication",1)
 l=LUN(g,0,b);a=NodeACL(g,initiator,mode="create")
-a.chap_userid="fixture";a.chap_password="fixture-public-pass"
+a.chap_userid="fixture";a.chap_password="fixture-public16"
 m=MappedLUN(a,0,l,write_protect=1)
 assert m.write_protect
 NetworkPortal(g,addr,3260,mode="create");g.enable=True

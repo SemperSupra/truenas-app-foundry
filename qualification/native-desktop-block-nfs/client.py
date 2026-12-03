@@ -8,14 +8,54 @@ mode=sys.argv[2];win=mode=="iscsi"
 assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("GITHUB_REPOSITORY")=="SemperSupra/truenas-app-foundry"
 assert os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
 assert (win and platform.system()=="Windows") or (mode=="nfs" and platform.system()=="Darwin")
-checks=[];r={"mode":mode,"platform":platform.platform(),"architecture":platform.machine(),"checks":checks,"classification":"EXECUTED_FAILED","scope":"synthetic native client, isolated loopback. NFS AUTH_SYS diagnostic only; iSCSI CHAP not transport encryption, read-only test only; no physical media or product."}
+checks=[];diagnostics=[];r={"command_diagnostics":diagnostics,"mode":mode,"platform":platform.platform(),"architecture":platform.machine(),"checks":checks,"classification":"EXECUTED_FAILED","scope":"synthetic native client, isolated loopback. NFS AUTH_SYS diagnostic only; iSCSI CHAP not transport encryption, read-only test only; no physical media or product."}
 phase="preflight";proc=None;uart=None;mount=None;portal=False;service_started=False;target=None;disk_id=None
-def cmd(args,timeout=60,ok=True):
-    p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
-    if ok and p.returncode:raise RuntimeError("command-"+pathlib.Path(args[0]).name+"-exit-"+str(p.returncode))
+def cmd(args,timeout=60,ok=True,label=None):
+    label=label or pathlib.Path(args[0]).name
+    try:p=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
+    except subprocess.TimeoutExpired:
+        diagnostics.append({"phase":phase,"operation":label,"timeout":True})
+        raise
+    if p.returncode:
+        # Fixed classifications and numeric codes only; never retain raw output.
+        s=(p.stdout+"\n"+p.stderr).lower()
+        patterns={"connection_refused":"connection refused","timed_out":"timed out|timeout","access_denied":"access is denied|access denied|permission denied","unsupported":"not supported|unsupported","auth_failure":"authentication failure|authentication failed|chap.*(?:invalid|failed)","invalid_parameter":"invalid parameter|parameter binding|parameter cannot|cannot bind","not_found":"not found|no such|does not exist","no_matching_objects":"no matching.*objects","rpc_failure":"rpc.*(?:error|failed|unavailable)"}
+        diagnostics.append({"phase":phase,"operation":label,"exit":p.returncode,"categories":[k for k,v in patterns.items() if re.search(v,s)],"hex_codes":sorted(set(re.findall(r"\b0x[0-9a-f]{8}\b",s)))[:8],"ps_errors":[{"category":int(x),"hresult":int(y)} for x,y in re.findall(r"fdy_ps category=(\d+) hresult=(-?\d+)",s)][:4]})
+        if ok:raise RuntimeError("command-"+label+"-exit-"+str(p.returncode))
     return p
-def ps(code,timeout=60,ok=True):
-    return cmd(["powershell.exe","-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; "+code],timeout,ok)
+def ps(code,timeout=60,ok=True,label=None):
+    wrapper="$ErrorActionPreference='Stop'; try { "+code+" } catch { [Console]::Error.WriteLine(('FDY_PS category={0} hresult={1}' -f [int]$_.CategoryInfo.Category,[int]$_.Exception.HResult)); [Console]::Error.WriteLine($_.ToString()); exit 1 }"
+    return cmd(["powershell.exe","-NoProfile","-NonInteractive","-Command",wrapper],timeout,ok,label)
+def transport_preflight():
+    # Separate TCP forwarding from NFS RPC response and native OS mount behavior.
+    with socket.create_connection(("127.0.0.1",13260 if win else 12049),timeout=10) as s:
+        checks.append("loopback-transport-connected")
+        if not win:
+            import struct
+            xid=0x46545931
+            msg=struct.pack("!10I",xid,0,2,100003,4,0,0,0,0,0)
+            s.sendall(struct.pack("!I",0x80000000|len(msg))+msg)
+            def read(n):
+                b=b""
+                while len(b)<n:
+                    part=s.recv(n-len(b))
+                    if not part:raise RuntimeError("nfs-rpc-early-close")
+                    b+=part
+                return b
+            response=b""
+            for _ in range(8):
+                marker=struct.unpack("!I",read(4))[0]
+                length=marker&0x7fffffff
+                assert length<=4096 and len(response)+length<=4096
+                response+=read(length)
+                if marker&0x80000000:break
+            else:raise RuntimeError("nfs-rpc-fragment-limit")
+            assert len(response)>=24
+            reply_xid,kind,state,flavor,size=struct.unpack_from("!5I",response)
+            assert (reply_xid,kind,state)==(xid,1,0) and size<=400
+            pos=20+((size+3)//4)*4
+            assert len(response)==pos+4 and struct.unpack_from("!I",response,pos)[0]==0
+            checks.append("nfs-v4-null-rpc-reply")
 def qemu(name):
     exe=shutil.which(name)
     if not exe and win:
@@ -37,13 +77,15 @@ def mount_nfs(w):
     p=w/"nfs";p.mkdir(exist_ok=True)
     assert not os.path.ismount(p)
     mount=p
-    cmd(["sudo","-n","/sbin/mount","-t","nfs","-o","vers=4.1,tcp,port=12049,sec=sys,nocallback,soft,intr,timeo=20,retrans=2,retrycnt=0","127.0.0.1:/",str(p)],timeout=60)
+    assert platform.mac_ver()[0].split(".")[0]=="15", "this lane is explicitly macOS 15 NFSv4.0"
+    r["requested_nfs_version"]="4.0"
+    cmd(["sudo","-n","/sbin/mount","-t","nfs","-o","vers=4,tcp,port=12049,sec=sys,nocallback,soft,intr,timeo=20,retrans=2,retrycnt=0","127.0.0.1:/",str(p)],timeout=60,label="native-nfs-mount")
     assert os.path.ismount(p)
     listing=cmd(["/usr/bin/nfsstat","-m"]).stdout
     # Require explicit negotiated version, not just requested mount option.
     blocks=re.split(r"\n(?=\S)",listing)
     selected=[b for b in blocks if str(p) in b and "127.0.0.1:/" in b]
-    assert len(selected)==1 and re.search(r"\b(?:vers|nfsvers)\s*=\s*4\.1\b",selected[0],re.I),"native NFS version not observed"
+    assert len(selected)==1 and re.search(r"\b(?:vers|nfsvers)\s*=\s*4(?:\.0)?\b(?!\.)",selected[0],re.I),"native NFS version not observed"
     return p
 def detach_nfs():
     global mount
@@ -54,7 +96,7 @@ def detach_nfs():
 def windows_detach():
     global portal,service_started
     if portal:
-        ps("$s=@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"'); if($s.Count -gt 1){throw 'ambiguous session'}; if($s.Count -eq 1){$s | Disconnect-IscsiTarget -Confirm:$false}; if(@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"').Count){throw 'retained session'}; $p=@(Get-IscsiTargetPortal | Where-Object { $_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260 }); if($p.Count -gt 1){throw 'ambiguous portal'}; if($p.Count -eq 1){$p | Remove-IscsiTargetPortal -Confirm:$false}; if(@(Get-IscsiTargetPortal | Where-Object {$_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260}).Count){throw 'retained portal'}")
+        ps("$s=@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"'); if($s.Count -gt 1){throw 'ambiguous session'}; if($s.Count -eq 1){Disconnect-IscsiTarget -NodeAddress $s[0].TargetNodeAddress -SessionIdentifier $s[0].SessionIdentifier -Confirm:$false}; if(@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"').Count){throw 'retained session'}; $p=@(Get-IscsiTargetPortal | Where-Object { $_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260 }); if($p.Count -gt 1){throw 'ambiguous portal'}; if($p.Count -eq 1){Remove-IscsiTargetPortal -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 -Confirm:$false}; if(@(Get-IscsiTargetPortal | Where-Object {$_.TargetPortalAddress -eq '127.0.0.1' -and $_.TargetPortalPortNumber -eq 13260}).Count){throw 'retained portal'}")
         portal=False
 def windows_restore_service():
     global service_started
@@ -116,11 +158,13 @@ try:
                     except (OSError,AssertionError):time.sleep(3)
                 else:raise RuntimeError("server-readiness-timeout")
                 checks.append("encrypted-server-ready")
+                phase="protocol-transport-preflight"
+                transport_preflight()
                 if win:
                     phase="native-chap-session"
                     portal=True
                     ps("New-IscsiTargetPortal -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 | Out-Null")
-                    ps("Connect-IscsiTarget -NodeAddress '"+target+"' -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 -AuthenticationType ONEWAYCHAP -ChapUsername fixture -ChapSecret fixture-public-pass -IsPersistent $false -ReportToPnP $true | Out-Null",90)
+                    ps("Connect-IscsiTarget -NodeAddress '"+target+"' -TargetPortalAddress 127.0.0.1 -TargetPortalPortNumber 13260 -AuthenticationType ONEWAYCHAP -ChapUsername fixture -ChapSecret fixture-public16 -IsPersistent $false -ReportToPnP $true | Out-Null",90)
                     qscript="$s=@(Get-IscsiSession | Where-Object TargetNodeAddress -eq '"+target+"'); if($s.Count -ne 1 -or -not $s[0].IsConnected -or $s[0].IsPersistent -or $s[0].AuthenticationType -ne 'ONEWAYCHAP'){throw 'session scope'}; $d=@($s[0] | Get-Disk); if($d.Count -ne 1){throw 'disk association'}; $d[0] | Select-Object Number,UniqueId,BusType,Size,IsBoot,IsSystem,IsReadOnly,IsOffline | ConvertTo-Json -Compress"
                     phase="native-disk-identity"
                     d=json.loads(ps(qscript).stdout)
@@ -142,7 +186,7 @@ try:
                     data=hashlib.shake_256(b"public native NFS payload").digest(8*1024*1024)
                     with (m/"payload.bin").open("wb") as f:f.write(data);f.flush();os.fsync(f.fileno())
                     assert (m/"payload.bin").read_bytes()==data
-                    checks.append("native-nfsv41-rw-payload");detach_nfs()
+                    checks.append("native-nfsv40-rw-payload");detach_nfs()
                     phase="server-ro-transition"
                     control(b"RO");m=mount_nfs(w)
                     assert (m/"payload.bin").read_bytes()==data
@@ -164,8 +208,13 @@ try:
                 checks.append("independent-server-integrity-and-retirement")
         finally:
             try:
-                if win:windows_detach();windows_restore_service()
-                else:detach_nfs()
+                primary=sys.exc_info()[0] is not None
+                try:
+                    if win:windows_detach();windows_restore_service()
+                    else:detach_nfs()
+                except Exception as cleanup_error:
+                    r["client_cleanup_failure"]={"class":type(cleanup_error).__name__}
+                    if not primary:raise
             finally:
                 if proc is not None and proc.poll() is None:proc.terminate();proc.wait(timeout=30)
                 if uart is not None and uart.exists():(out/"server.txt").write_text("\n".join(x for x in uart.read_text(errors="replace").splitlines() if x.startswith("FDY_NATIVE "))+"\n")
