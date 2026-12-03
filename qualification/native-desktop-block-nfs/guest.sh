@@ -28,12 +28,14 @@ retire_nfs(){
   if [[ -d "/sys/fs/cgroup/system.slice/$unit" ]]; then
     grep -Fxq 'populated 0' "/sys/fs/cgroup/system.slice/$unit/cgroup.events" || return 1
   fi
-  test -z "$(ss -H -ltn 'sport = :2049')" || return 1
+  local listeners
+  listeners="$(ss -H -ltn 'sport = :2049')" || return 1
+  test -z "$listeners" || return 1
   say "PASS nfs-export-and-workers-retired"
 }
 retire_target(){
   [[ "$target_owned" = 1 ]] || return 1
-  /usr/bin/python3 - "$iqn" <<'PY'
+  /usr/bin/python3 - "$iqn" <<'PY' || return 1
 import sys
 from rtslib_fb import RTSRoot
 r=RTSRoot()
@@ -178,8 +180,14 @@ mode,work,dev=sys.argv[1:];w=pathlib.Path(work);root=w/"data"
 def marker(x): print("FDY_NATIVE "+x,flush=True)
 def nfs_policy(ro):
     text=subprocess.check_output(["exportfs","-v"],text=True)
-    assert str(root) in text and "10.0.2.2" in text
-    assert (",ro," in ","+text.replace("(","").replace(")","")+",") if ro else (",rw," in ","+text.replace("(","").replace(")","")+",")
+    import re
+    # exportfs -v may place the client/options on a continuation line.
+    # Require exactly this owned export, peer and mutually exclusive mode.
+    rows=re.findall(r"(?m)^"+re.escape(str(root))+r"\s+10\.0\.2\.2\(([^\r\n()]*)\)",text)
+    assert len(rows)==1
+    options=set(rows[0].split(","))
+    assert ("ro" if ro else "rw") in options and ("rw" if ro else "ro") not in options
+    assert {"sync","all_squash","sec=sys"} <= options
 def fullhash(path):
     with open(path,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 ro=False
