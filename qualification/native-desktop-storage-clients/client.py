@@ -5,7 +5,7 @@ here=pathlib.Path(__file__).parent
 win=platform.system()=="Windows"
 assert win or platform.system()=="Darwin"
 checks=[]; receipt={"platform":platform.platform(),"architecture":platform.machine(),"checks":checks,"scope":"native desktop SMB3 against synthetic Debian encrypted filesystem over host-loopback QEMU forward; not product, iSCSI, NFS or speed qualification"}
-proc=None; mount=None; drive=None
+proc=None; mount=None; drive=None; uart=None
 def command(args,timeout=60,ok=True):
     r=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
     if ok and r.returncode: raise RuntimeError(f"{pathlib.Path(args[0]).name} exit={r.returncode}")
@@ -21,7 +21,12 @@ def qemu(name):
 def control(msg,timeout=3):
     with socket.create_connection(("127.0.0.1",18081),timeout=timeout) as c:
         c.sendall(msg+b"\n");c.shutdown(socket.SHUT_WR)
-        assert c.recv(128)==b"OK\n"
+        reply=b""
+        while len(reply)<3:
+            part=c.recv(3-len(reply))
+            if not part:break
+            reply+=part
+        assert reply==b"OK\n"
 def make_seed(p):
     iso=pycdlib.PyCdlib();iso.new(interchange_level=3,joliet=3,rock_ridge="1.09",vol_ident="cidata")
     import io
@@ -92,15 +97,24 @@ try:
                 assert not (m/"denied.txt").exists()
                 checks.append("native-ro-read-deny");detach()
                 control(b"DONE",timeout=30)
-                assert proc.wait(timeout=120)==0
+                checks.append("server-done-ack")
+                receipt["qemu_exit_before_cleanup"]=proc.wait(timeout=180)
+                assert receipt["qemu_exit_before_cleanup"]==0
                 lines=uart.read_text(errors="replace").splitlines()
-                assert "FDY_DESKTOP PASS independent-server-payload-and-no-denied-file" in lines and "FDY_DESKTOP RESULT PASS" in lines
+                required=["PASS smbd-process-group-isolated","PASS independent-server-payload-and-no-denied-file","PASS smbd-retired-listener-absent","PASS filesystem-unmounted","PASS mapper-closed","PASS loop-retired","PASS owned-cleanup","RESULT PASS","PHASE guest-poweroff"]
+                positions=[]
+                for marker in required:
+                    full="FDY_DESKTOP "+marker
+                    assert lines.count(full)==1, marker
+                    positions.append(lines.index(full))
+                assert positions==sorted(positions) and not any(l.startswith("FDY_DESKTOP RESULT FAIL") for l in lines)
                 checks.append("server-independent-verify-and-lock")
+                checks.append("guest-natural-exit-zero")
         finally:
             try: detach()
             finally:
                 if proc is not None and proc.poll() is None: proc.terminate();proc.wait(timeout=30)
-                if uart.exists(): (out/"server.txt").write_text("\n".join(l for l in uart.read_text(errors="replace").splitlines() if l.startswith("FDY_DESKTOP "))+"\n")
+                if uart is not None and uart.exists(): (out/"server.txt").write_text("\n".join(l for l in uart.read_text(errors="replace").splitlines() if l.startswith("FDY_DESKTOP "))+"\n")
     receipt["classification"]="EXECUTED_PASSED"
 except Exception as e:
     receipt["classification"]="EXECUTED_FAILED";receipt["error_class"]=type(e).__name__

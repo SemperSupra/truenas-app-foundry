@@ -12,20 +12,69 @@ phase=preflight
 stage(){ phase="$1"; say "PHASE $phase"; }
 w="$(mktemp -d /var/tmp/fdy-desktop.XXXXXX)"
 mkdir "$w/data"
-mapper=fdy-desktop; dev="/dev/mapper/$mapper"; loop=""; pid=""
+mapper=fdy-desktop; dev="/dev/mapper/$mapper"; loop=""; pid=""; group_owned=0
+# Only the separately established, fixture-owned process group may be
+# signalled. Never signal the cloud-init shell's process group or kill by name.
+retire_smb(){
+  [[ -n "$pid" ]] || return 0
+  [[ "$group_owned" = 1 && "$pid" =~ ^[0-9]+$ && "$pid" != 0 ]] || return 1
+  local pg listeners
+  pg="$(ps -o pgid= -p "$" | tr -d ' ')" || return 1
+  [[ -n "$pg" && "$pg" != "$pid" ]] || return 1
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || return 1
+  fi
+  for attempt in {1..60}; do
+    if ! kill -0 -- "-$pid" 2>/dev/null; then break; fi
+    sleep .5
+  done
+  if kill -0 -- "-$pid" 2>/dev/null; then return 1; fi
+  wait "$pid" 2>/dev/null || true
+  pid=""
+  listeners="$(ss -H -ltn 'sport = :1445')" || return 1
+  [[ -z "$listeners" ]] || return 1
+  say "PASS smbd-retired-listener-absent"
+}
 finish(){
   rc=$?
   trap - EXIT
   set +e
   cr=0
-  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
-  if mountpoint -q "$w/data"; then umount "$w/data" || cr=1; fi
-  if [[ -b "$dev" ]]; then cryptsetup close "$mapper" || cr=1; fi
-  if [[ -e "$dev" ]]; then cr=1; fi
-  if [[ -n "$loop" ]]; then losetup -d "$loop" || cr=1; fi
-  if [[ "$cr" = 0 ]]; then rm -rf "$w"; fi
-  if [[ "$rc" = 0 && "$cr" = 0 ]]; then say "RESULT PASS"; else say "RESULT FAIL phase=$phase rc=$rc cleanup_rc=$cr"; fi
-  sync; systemctl poweroff --no-wall
+  say "PHASE retire-smb"
+  retire_smb || { say "DIAG smbd-retirement-not-proven"; cr=1; }
+  # Never close a still-in-use mapping on an unproven retirement.
+  if [[ "$cr" = 0 ]]; then
+    say "PHASE unmount"
+    if mountpoint -q "$w/data"; then timeout -k 5s 30s umount "$w/data" || cr=1; fi
+    if mountpoint -q "$w/data"; then cr=1; fi
+    if [[ "$cr" = 0 ]]; then say "PASS filesystem-unmounted"; fi
+  fi
+  if [[ "$cr" = 0 ]]; then
+    say "PHASE close-mapper"
+    if [[ -b "$dev" ]]; then timeout -k 5s 30s cryptsetup close "$mapper" || cr=1; fi
+    if [[ -e "$dev" ]]; then cr=1; fi
+    if [[ "$cr" = 0 ]]; then say "PASS mapper-closed"; fi
+  fi
+  if [[ "$cr" = 0 && -n "$loop" ]]; then
+    say "PHASE retire-loop"
+    losetup -d "$loop" || cr=1
+    for attempt in {1..20}; do
+      remaining="$(losetup -j "$w/encrypted.img")" || { cr=1; break; }
+      [[ -n "$remaining" ]] || break
+      sleep .2
+    done
+    [[ -z "${remaining:-unknown}" ]] || cr=1
+    if [[ "$cr" = 0 ]]; then say "PASS loop-retired"; fi
+  fi
+  if [[ "$cr" = 0 ]]; then rm -rf -- "$w" || cr=1; fi
+  say "PHASE sync"
+  timeout -k 5s 30s sync || cr=1
+  if [[ "$rc" = 0 && "$cr" = 0 ]]; then
+    say "PASS owned-cleanup"
+    say "RESULT PASS"
+  else say "RESULT FAIL phase=$phase rc=$rc cleanup_rc=$cr"; fi
+  say "PHASE guest-poweroff"
+  systemctl poweroff --no-wall
 }
 trap finish EXIT
 stage packages
@@ -74,7 +123,18 @@ read only = yes
 guest ok = no
 EOF
 printf '%s\n' fixture-public-pass fixture-public-pass | smbpasswd -c "$w/smb.conf" -s -a nobody >/dev/null
-smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+setsid smbd -F --no-process-group -s "$w/smb.conf" & pid=$!
+stage smbd-group-admission
+for attempt in {1..30}; do
+  pg="$(ps -o pgid= -p "$pid" | tr -d ' ')" || exit 1
+  [[ "$pg" != "$pid" ]] || break
+  kill -0 "$pid"; sleep .1
+done
+test "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid"
+test "$(ps -o pgid= -p "$" | tr -d ' ')" != "$pid"
+group_owned=1
+say "PASS smbd-process-group-isolated"
+stage serve
 python3 - "$w/data" <<'PY' >&3
 import hashlib,pathlib,socket,sys,time
 root=pathlib.Path(sys.argv[1])
