@@ -22,6 +22,7 @@ from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 from smbprotocol.open import Open, ImpersonationLevel, FilePipePrinterAccessMask, FileAttributes, ShareAccess, CreateDisposition, CreateOptions
 from smbprotocol.exceptions import SMBResponseException
+from smbprotocol.open import SMB2LockElement, SMB2LockRequest, SMB2LockResponse
 
 os.umask(0o077)
 os.environ["LC_ALL"] = "C.UTF-8"
@@ -32,9 +33,9 @@ assert os.geteuid() == 0
 PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
-assert FILE_PROFILE in ("same-file","distinct-file")
+assert FILE_PROFILE=="same-file"
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 4, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "bounded synthetic one raw client handle per distinct server process; kernel FD presence plus actual protocol outcome; not general handle count"}
+receipt = {"schema": 4, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic same-file SMB3 non-durable byte-range lock conflict and selective release; kernel FD presence only for bounded profile"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -134,6 +135,8 @@ path = {w}/data
 valid users = {a} {b}
 read only = yes
 durable handles = no
+locking = yes
+strict locking = yes
 """)
         run("testparm", "-s", str(cfg))
         for role, name in zip(("a", "b"), names):
@@ -339,6 +342,32 @@ durable handles = no
                 assert self.handle.file_id==self.file_id
                 data=self.handle.read(0,len(marker))
                 assert data==marker
+            def lock(self,offset,unlock=False):
+                # Exact SMB2 LOCK on original FileId; use fail-immediately for
+                # acquisition. Range beyond the fixture payload avoids conflating
+                # lock conflict with the already-qualified payload read oracle.
+                assert self.handle.file_id==self.file_id
+                assert offset in (4096,8192)
+                element=SMB2LockElement()
+                element["offset"]=offset
+                element["length"]=1
+                element["flags"]=0x00000004 if unlock else 0x00000012
+                msg=SMB2LockRequest()
+                msg["file_id"]=self.file_id
+                msg["locks"]=[element]
+                request=self.conn.send(msg,sid=self.session.session_id,tid=self.tree.tree_connect_id)
+                response=self.conn.receive(request,timeout=8)
+                parsed=SMB2LockResponse()
+                parsed.unpack(response["data"].get_value())
+                assert parsed["structure_size"].get_value()==4
+            def conflict(self,offset):
+                try:
+                    self.lock(offset)
+                except SMBResponseException as exc:
+                    code=int(exc.status)
+                    assert code in (0xc0000054,0xc0000055),"unexpected lock denial"
+                    return f"0x{code:08x}"
+                raise AssertionError("conflicting exclusive lock unexpectedly granted")
             def retire(self):
                 if not self.closed:
                     self.conn.disconnect(False)
@@ -393,6 +422,15 @@ durable handles = no
         phase="baseline_independent_census"
         before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
         rec["checks"]["baseline"] = count(before)
+        phase="baseline_lock_positive_and_contention"
+        # Both identities first prove they can acquire/release the exact range.
+        pa.lock(4096);pa.lock(4096,unlock=True)
+        pb.lock(4096);pb.lock(4096,unlock=True)
+        rec["checks"]["both_lock_positive_controls"]=True
+        pa.lock(4096)
+        rec["checks"]["baseline_conflict"]=pb.conflict(4096)
+        pb.lock(8192);pb.lock(8192,unlock=True)
+        rec["checks"]["nonoverlapping_lock_available"]=True
         phase = "disable_account"
         run("smbpasswd", "-c", str(cfg), "-d", a)
         flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", a).stdout
@@ -407,6 +445,8 @@ durable handles = no
         assert all(after_disable[r]["identity"] == before[r]["identity"] and after_disable[r]["handle_identity"] == before[r]["handle_identity"] for r in ("a","b"))
         rec["checks"]["old_handle_still_reads_after_disable"] = True
         rec["checks"]["after_disable"] = count(after_disable)
+        phase="lock_conflict_after_disable"
+        rec["checks"]["conflict_survives_account_disable"]=pb.conflict(4096)
 
         if ARM == "disable-and-fence":
             phase = "withdraw_share_acl_and_close_denied"
@@ -433,6 +473,9 @@ durable handles = no
                 raise AssertionError("revoked file id still reads")
             assert pa.handle.file_id==pa.file_id
             pb.read()
+            phase="lock_reacquire_after_selective_fence"
+            pb.lock(4096);pb.lock(4096,unlock=True)
+            rec["checks"]["same_sibling_handle_reacquired_exact_range"]=True
             assert fresh("b", f"get marker {w/'b-fresh'}").returncode == 0
             assert valid_file(w/"b-fresh")
             final = await_true(lambda: (lambda c: c if c["b"]["identity"] == before["b"]["identity"] and c["b"]["handle_identity"] == before["b"]["handle_identity"] and c["a"]["trees"] == 0 and c["a"]["handles"]==0 else None)(census()))
@@ -444,6 +487,13 @@ durable handles = no
             control = census()
             assert all(control[r]["identity"] == before[r]["identity"] and control[r]["handle_identity"] == before[r]["handle_identity"] for r in ("a","b"))
             rec["checks"]["no_fence_old_handle_survives"] = True
+            phase="lock_conflict_without_fence"
+            rec["checks"]["conflict_survives_without_fence"]=pb.conflict(4096)
+            # Positive release control: same still-authorized-by-old-tree A
+            # explicitly unlocks; B must now acquire that exact range.
+            pa.lock(4096,unlock=True)
+            pb.lock(4096);pb.lock(4096,unlock=True)
+            rec["checks"]["explicit_unlock_positive_control"]=True
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:

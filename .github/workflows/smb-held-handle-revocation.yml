@@ -1,4 +1,4 @@
-name: Public Debian SMB executable-bound kernel observer DOE
+name: Public Debian SMB byte-range lock revocation DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-held-handle-kernel-process-binding-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-byte-range-revocation-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -21,12 +21,6 @@ jobs:
           - arm: disable-and-fence
             profile: corrected
             file: same-file
-          - arm: disable-only
-            profile: corrected
-            file: distinct-file
-          - arm: disable-and-fence
-            profile: corrected
-            file: distinct-file
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -38,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 742d493556bd65fdd80e4e52a191f051e86f3338
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 4cb68c9357e88c6f12c82c271f0a10b52aa9a7fd
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -60,7 +54,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-held-kernel-${{ matrix.arm }}-${{ matrix.file }}
+          name: smb-byte-range-${{ matrix.arm }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
