@@ -62,6 +62,19 @@ def startup_diagnostics(w):
         "STARTUP_COMPLETED":r"waiting for connections|daemon_ready",
     }
     categories={k:len(re.findall(p,text,re.I)) for k,p in patterns.items()}
+    # A category alone is too lossy for root-cause attribution. Retain the
+    # compiler-origin source basename, line, function and NT_STATUS tokens only.
+    # Do not export arbitrary messages, arguments, PIDs, file paths or logs.
+    site=None; sites=[]
+    for line in text.splitlines():
+        m=re.search(r"(?:\.\./)*(?:source3|source4|lib|libcli|librpc|auth)/[A-Za-z0-9_./-]*?([A-Za-z0-9_-]+\.c):([0-9]{1,6})\(([A-Za-z_][A-Za-z0-9_]{0,80})\)",line)
+        if m:
+            site={"file":m.group(1),"line":int(m.group(2)),"function":m.group(3)}
+        kinds=[k for k,p in patterns.items() if k!="STARTUP_COMPLETED" and re.search(p,line,re.I)]
+        status=sorted(set(re.findall(r"\bNT_STATUS_[A-Z0-9_]{1,70}\b",line)))
+        if kinds or status:
+            row={"site":site,"categories":kinds,"nt_status":status}
+            if row not in sites and len(sites)<64:sites.append(row)
     errors={}
     trace=w/"trace"
     if trace.is_file():
@@ -69,7 +82,7 @@ def startup_diagnostics(w):
             f.seek(max(0,trace.stat().st_size-524288))
             lines=f.read(524288).decode("utf-8","replace").splitlines()
         for line in lines:
-            m=re.search(r"\b(openat|openat2|mkdir|mkdirat|bind|listen|socket|connect|access|faccessat|faccessat2|stat|newfstatat)\(.*=\s*-1\s+(EACCES|EPERM|EADDRINUSE|EADDRNOTAVAIL|ENOTDIR|ENOSPC|EROFS|ENOENT)\b",line)
+            m=re.search(r"\b(openat|openat2|mkdir|mkdirat|bind|listen|socket|connect|access|faccessat|faccessat2|stat|newfstatat)\(.*=\s*-1\s+(EACCES|EPERM|EADDRINUSE|EADDRNOTAVAIL|ENOTDIR|ENOSPC|EROFS|ENOENT|ENAMETOOLONG|EINVAL|ECONNREFUSED|EAGAIN|ENOTSOCK|ENOBUFS)\b",line)
             if not m:continue
             call,err=m.groups()
             # ENOENT on optional system files is routine; count only fixture and Samba runtime paths.
@@ -77,7 +90,7 @@ def startup_diagnostics(w):
             if err=="ENOENT" and area=="other":continue
             key=f"{call}:{err}:{area}"
             errors[key]=errors.get(key,0)+1
-    return {"log_categories":{k:v for k,v in categories.items() if v},"syscall_error_classes":errors}
+    return {"log_categories":{k:v for k,v in categories.items() if v},"source_error_sites":sites,"syscall_error_classes":errors}
 def trial(i):
     w=pathlib.Path(tempfile.mkdtemp(prefix="fdy-smb-start-",dir="/run"))
     r={"repeat":i,"listener":False,"encrypted_exact_read":False,"cleanup":False,"phase":"prepare"}
@@ -129,7 +142,21 @@ durable handles = no
         q=run("runuser","-u",n,"--","sha256sum",str(w/"data"/"marker"))
         assert q.stdout.split()[0]==hashlib.sha256(marker).hexdigest()
         r["phase"]="startup"
-        cmd=["smbd","-F","--no-process-group","-d","3","--debug-stdout","-s",str(cfg)]
+        # Capture package-compiled paths and effective fixture configuration as
+        # named roles, not guessed package initialization requirements.
+        compiled=run("smbd","-b").stdout
+        defaults={}
+        for line in compiled.splitlines():
+            m=re.match(r"^\s*(LOCKDIR|STATEDIR|CACHEDIR|PIDDIR|PRIVATE_DIR|LOGFILEBASE|NCALRPCDIR|CONFIGFILE):\s+(/\S+)\s*$",line)
+            if m:
+                name,value=m.groups()
+                defaults[name]={"runtime":value.startswith(("/run/","/var/run/")),"exists":pathlib.Path(value).exists()}
+        r["compiled_path_roles"]=defaults
+        for role,parameter in (("lock","lock directory"),("state","state directory"),("cache","cache directory"),("pid","pid directory"),("rpc","ncalrpc dir"),("private","private dir")):
+            effective=run("testparm","-s","--parameter-name="+parameter,str(cfg)).stdout.strip()
+            assert effective==str(w/role),"effective path does not match fixture"
+        r["effective_fixture_paths_verified"]=True
+        cmd=["smbd","-F","--no-process-group","-d","5","--debug-stdout","-s",str(cfg)]
         if trace_mode=="signal-trace":
             cmd=["strace","-f","-e","trace=kill,tgkill,tkill,openat,openat2,mkdir,mkdirat,bind,listen,socket,connect,access,faccessat,faccessat2,newfstatat","-e","signal=SIGTERM","-o",str(w/"trace"),*cmd]
         with (w/"server.log").open("w") as log:
