@@ -39,8 +39,11 @@ assert re.fullmatch(r"s[01]f[01]o[01]",LOCK_PROFILE)
 SHARE_RW=LOCK_PROFILE[1]=="1"
 FILE_RW=LOCK_PROFILE[3]=="1"
 OPEN_RW=LOCK_PROFILE[5]=="1"
+RANGE_PROFILE=os.environ["FIXTURE_RANGE_PROFILE"]
+SEQUENCE=os.environ["FIXTURE_SEQUENCE"]
+assert LOCK_PROFILE in ("s1f1o0","s1f1o1") and RANGE_PROFILE in ("within-eof","beyond-eof") and SEQUENCE in ("conflict-only","read-nonoverlap")
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 6, "lock_profile":LOCK_PROFILE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 lock admission and conflict factorial DOE; observations are not product acceptance"}
+receipt = {"schema": 7, "lock_profile":LOCK_PROFILE,"range_profile":RANGE_PROFILE,"sequence":SEQUENCE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 lock release diagnostic, independently varied granted open access, file range and competing operations; OBSERVED is not enforcement acceptance"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -467,45 +470,72 @@ strict locking = yes
         phase="baseline_independent_census"
         before=await_true(lambda:(lambda c:c if all(c[r]["trees"]==1 and c[r]["sessions"]==1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
         rec["checks"]["baseline"]=count(before)
-        rec["ranges"]=[]
-        for label,offset,other in (("within-eof",4096,8192),("beyond-eof",20480,24576)):
-            phase="lock_controls_"+label
-            pa.lock(offset);pa.lock(offset,unlock=True)
-            pb.lock(offset);pb.lock(offset,unlock=True)
-            pa.lock(offset)
-            obs={"range":label,"individual_positive":True,"first_exclusive_ack":True}
-            rec["ranges"].append(obs)
-            # Direct SMB read of the held byte is separate from LOCK ACK.
-            if label=="within-eof":
-                try:
-                    data=pb.handle.read(offset,1)
-                    assert data==payload[offset:offset+1]
-                    obs["sibling_read_during_lock"]="READABLE"
-                except SMBResponseException as exc:
-                    code=int(exc.status)
-                    assert code in (0xc0000054,0xc0000055)
-                    obs["sibling_read_during_lock"]=f"0x{code:08x}"
-            phase="lock_conflict_"+label
+        label=RANGE_PROFILE
+        offset,other=(4096,8192) if label=="within-eof" else (20480,24576)
+        phase="lock_controls_"+label
+        pa.lock(offset);pa.lock(offset,unlock=True)
+        pb.lock(offset);pb.lock(offset,unlock=True)
+        phase="a_exclusive_acquisition"
+        pa.lock(offset)
+        obs={"range":label,"individual_positive":True,"first_exclusive_ack":True}
+        rec["ranges"]=[obs]
+        def release(client,at):
             try:
-                pb.lock(offset)
+                client.lock(at,unlock=True)
             except SMBResponseException as exc:
                 code=int(exc.status)
-                assert code in (0xc0000054,0xc0000055),"unexpected lock denial"
-                obs["overlapping_lock"]=f"0x{code:08x}"
-                obs["exclusion_enforced"]=True
-            else:
-                obs["overlapping_lock"]="GRANTED"
-                obs["exclusion_enforced"]=False
-                pb.lock(offset,unlock=True)
-            pb.lock(other);pb.lock(other,unlock=True)
+                assert code==0xc000007e,"unexpected unlock failure"
+                return f"0x{code:08x}"
+            return "ACK"
+        if SEQUENCE=="read-nonoverlap" and label=="within-eof":
+            phase="read_during_a_lock"
+            try:
+                data=pb.handle.read(offset,1)
+                assert data==payload[offset:offset+1]
+                obs["sibling_read_during_lock"]="READABLE"
+            except SMBResponseException as exc:
+                code=int(exc.status)
+                assert code in (0xc0000054,0xc0000055)
+                obs["sibling_read_during_lock"]=f"0x{code:08x}"
+        phase="lock_conflict_"+label
+        try:
+            pb.lock(offset)
+        except SMBResponseException as exc:
+            code=int(exc.status)
+            assert code in (0xc0000054,0xc0000055),"unexpected lock denial"
+            obs["overlapping_lock"]=f"0x{code:08x}"
+            obs["exclusion_enforced"]=True
+        else:
+            obs["overlapping_lock"]="GRANTED"
+            obs["exclusion_enforced"]=False
+            phase="b_release_overlapping_grant"
+            obs["b_overlapping_release"]=release(pb,offset)
+        if SEQUENCE=="read-nonoverlap":
+            phase="b_nonoverlap_acquire"
+            pb.lock(other)
             obs["nonoverlap_positive"]=True
-            pa.lock(offset,unlock=True)
-            pb.lock(offset);pb.lock(offset,unlock=True)
-            obs["post_release_reacquisition"]=True
-            pa.read();pb.read()
-            current=census()
-            assert all(current[r]["identity"]==before[r]["identity"] and current[r]["handle_identity"]==before[r]["handle_identity"] for r in ("a","b"))
-            obs["same_handles_preserved"]=True
+            phase="b_nonoverlap_release"
+            obs["nonoverlap_release"]=release(pb,other)
+        phase="a_original_range_release"
+        obs["a_original_release"]=release(pa,offset)
+        # Preserve unexpected RANGE_NOT_LOCKED; never retry the uncertain unlock.
+        # Probe fresh B reacquisition on the original B handle, with explicit result.
+        phase="b_post_release_reacquisition"
+        try:
+            pb.lock(offset)
+        except SMBResponseException as exc:
+            code=int(exc.status)
+            assert code in (0xc0000054,0xc0000055)
+            obs["post_release_reacquisition"]=f"0x{code:08x}"
+        else:
+            obs["post_release_reacquisition"]="ACK"
+            phase="b_post_release_unlock"
+            obs["post_release_unlock"]=release(pb,offset)
+        phase="same_original_handle_and_bytes"
+        pa.read();pb.read()
+        current=census()
+        assert all(current[r]["identity"]==before[r]["identity"] and current[r]["handle_identity"]==before[r]["handle_identity"] for r in ("a","b"))
+        obs["same_handles_preserved"]=True
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
@@ -518,7 +548,7 @@ strict locking = yes
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
         if isinstance(e,SMBResponseException): rec["failure"]["nt_status"]=f"0x{int(e.status):08x}"
-        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified","foreign server session","server executable observation absent","unexpected executable identity","unexpected lock denial","conflicting exclusive lock unexpectedly granted","invalid lock response structure"}: rec["failure"]["reason"]=str(e)
+        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified","foreign server session","server executable observation absent","unexpected executable identity","unexpected lock denial","conflicting exclusive lock unexpectedly granted","invalid lock response structure","unexpected unlock failure"}: rec["failure"]["reason"]=str(e)
         if server is not None:
             diag = rec.setdefault("startup", {})
             diag["server_exit_before_cleanup"] = server.poll()
