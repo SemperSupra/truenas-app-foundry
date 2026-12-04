@@ -1,0 +1,52 @@
+name: Public Debian SMB durable lease reconnect and revocation DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/smb-durable-lease/**'
+      - '.github/workflows/smb-durable-lease.yml'
+permissions:
+  contents: read
+jobs:
+  durable:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-durable-lease-reconnect-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [durable-off, reconnect-control, live-fence, disconnected-fence]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact synthetic probe and pinned public Debian base
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$(git hash-object qualification/smb-durable-lease/probe.py)" = b7729f463ee46c1b2db59b6d02ff710ec3712f7c
+          python3 -m py_compile qualification/smb-durable-lease/probe.py
+          docker build --pull --tag smb-durable-fixture:"$GITHUB_RUN_ID" qualification/smb-durable-lease
+      - name: Observe actual lease/durable grant and reconnect in isolated SMB-only profile
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          ARM: ${{ matrix.arm }}
+        run: |
+          set -euo pipefail
+          mkdir -m 755 "$RUNNER_TEMP/smb-receipts"
+          name="smb-durable-$GITHUB_RUN_ID-$ARM"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --cap-add SYS_PTRACE --security-opt no-new-privileges \
+            -e FIXTURE_SOURCE_SHA --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
+            smb-durable-fixture:"$GITHUB_RUN_ID" "$ARM" /receipt/smb-durable.json
+          test -z "$(docker ps -aq --filter "name=^/$name$")"
+      - name: Retain bounded nonsecret experiment receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: smb-durable-${{ matrix.arm }}
+          path: ${{ runner.temp }}/smb-receipts/smb-durable.json
+          if-no-files-found: warn
+          retention-days: 7
