@@ -1,4 +1,4 @@
-name: Public Debian SMB lock factor isolation DOE
+name: Public Debian SMB lock range and release isolation DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-factor-isolation-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-range-release-isolation-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -18,35 +18,51 @@ jobs:
           - arm: disable-only
             profile: corrected
             file: same-file
-            lock_profile: s0f0o0
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s0f0o1
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s0f1o0
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s0f1o1
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f0o0
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f0o1
+            lock_profile: s1f1o0
+            range: within-eof
+            sequence: conflict-only
           - arm: disable-only
             profile: corrected
             file: same-file
             lock_profile: s1f1o0
+            range: within-eof
+            sequence: read-nonoverlap
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o0
+            range: beyond-eof
+            sequence: conflict-only
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o0
+            range: beyond-eof
+            sequence: read-nonoverlap
           - arm: disable-only
             profile: corrected
             file: same-file
             lock_profile: s1f1o1
+            range: within-eof
+            sequence: conflict-only
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o1
+            range: within-eof
+            sequence: read-nonoverlap
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o1
+            range: beyond-eof
+            sequence: conflict-only
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o1
+            range: beyond-eof
+            sequence: read-nonoverlap
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -58,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = ec05c11516fb175853a290086d76a4b79d3a89cf
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 1b23200fe9a0e02748c58c48e2f1681f52de4486
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -68,20 +84,22 @@ jobs:
           FIXTURE_SHARE_MODE: ${{ matrix.profile }}
           FIXTURE_FILE_PROFILE: ${{ matrix.file }}
           FIXTURE_LOCK_PROFILE: ${{ matrix.lock_profile }}
+          FIXTURE_RANGE_PROFILE: ${{ matrix.range }}
+          FIXTURE_SEQUENCE: ${{ matrix.sequence }}
         run: |
           set -euo pipefail
           mkdir -m 755 "$RUNNER_TEMP/smb-receipts"
           name="smb-revoke-$GITHUB_RUN_ID-$ARM-$FIXTURE_SHARE_MODE"
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
           docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --cap-add SYS_PTRACE --security-opt no-new-privileges \
-            -e FIXTURE_SOURCE_SHA -e FIXTURE_SHARE_MODE -e FIXTURE_FILE_PROFILE -e FIXTURE_LOCK_PROFILE --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
+            -e FIXTURE_SOURCE_SHA -e FIXTURE_SHARE_MODE -e FIXTURE_FILE_PROFILE -e FIXTURE_LOCK_PROFILE -e FIXTURE_RANGE_PROFILE -e FIXTURE_SEQUENCE --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
             smb-revocation-fixture:"$GITHUB_RUN_ID" "$ARM" /receipt/smb-revocation-receipt.json
           test -z "$(docker ps -aq --filter "name=^/$name$")"
       - name: Retain bounded nonsecret experiment receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-lock-factors-${{ matrix.lock_profile }}
+          name: smb-lock-release-${{ matrix.lock_profile }}-${{ matrix.range }}-${{ matrix.sequence }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
