@@ -153,16 +153,39 @@ def run():
         lab.wait(lambda:rpc("docker.status").get("status")=="RUNNING",180)
         phase="fresh_app_inventory"
         assert not rpc("app.query"),"disposable app inventory not empty"
-        phase="containment"
-        # Guest-only fail-closed synthetic perimeter. Host registry/catalog
-        # access is independent; forwarded container traffic is denied in both families.
-        guard="table inet rdte_synthetic_guard { chain forward { type filter hook forward priority -300; policy drop; } }\n"
-        for args in (["nft","-c","-f","-"],["nft","-f","-"]):
-            subprocess.run(args,input=guard,text=True,check=True,capture_output=True)
-        table=json.loads(lab.command("nft","-j","list","table","inet","rdte_synthetic_guard").stdout)
+        # Guest-only synthetic perimeter. Never relax the forwarding policy
+        # if validation/application/readback fails. Use valid line-delimited
+        # nft grammar and record each independent command result.
+        guard="""table inet rdte_synthetic_guard {
+    chain forward {
+        type filter hook forward priority -300; policy drop;
+    }
+}
+"""
+        report["guard_rule_sha256"]=hashlib.sha256(guard.encode()).hexdigest()
+        report["guard_steps"]=[]
+        def guard_call(label,args,stdin=None):
+            p=subprocess.run(args,input=stdin,text=True,capture_output=True,timeout=30)
+            step={"stage":label,"exit":p.returncode}
+            if p.returncode:
+                message=p.stderr.lower()
+                categories=[("syntax error","SYNTAX"),("operation not permitted","PERMISSION"),("permission denied","PERMISSION"),("file exists","EXISTS"),("not supported","UNSUPPORTED"),("no such file","NOT_FOUND")]
+                step["diagnostic_class"]=next((v for k,v in categories if k in message),"OTHER")
+                step["diagnostic_sha256"]=hashlib.sha256(p.stderr.encode()).hexdigest()
+            report["guard_steps"].append(step)
+            if p.returncode:raise RuntimeError("guest containment "+label+" failed: "+step["diagnostic_class"])
+            return p.stdout
+        phase="containment_validate"
+        guard_call("nft_validate",["nft","-c","-f","-"],guard)
+        phase="containment_apply"
+        guard_call("nft_apply",["nft","-f","-"],guard)
+        phase="containment_readback"
+        table=json.loads(guard_call("nft_readback",["nft","-j","list","table","inet","rdte_synthetic_guard"]))
         assert any(x.get("chain",{}).get("policy")=="drop" and x["chain"].get("hook")=="forward" for x in table["nftables"])
-        lab.command("docker","network","create","--internal","--subnet","172.30.251.0/24","--gateway",lab.GW,lab.LAB)
-        n=json.loads(lab.command("docker","network","inspect",lab.LAB).stdout)[0]
+        phase="containment_network_create"
+        guard_call("internal_network",["docker","network","create","--internal","--subnet","172.30.251.0/24","--gateway",lab.GW,lab.LAB])
+        phase="containment_network_readback"
+        n=json.loads(guard_call("internal_network_readback",["docker","network","inspect",lab.LAB]))[0]
         assert n["Internal"] and not n["EnableIPv6"]
         report["guest_guard_verified"]=True
         phase="catalog_sync"
