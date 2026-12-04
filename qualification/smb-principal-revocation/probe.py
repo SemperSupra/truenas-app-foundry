@@ -34,8 +34,10 @@ PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
 assert FILE_PROFILE=="same-file"
+LOCK_PROFILE=os.environ["FIXTURE_LOCK_PROFILE"]
+assert LOCK_PROFILE in ("readonly","scratch-rw")
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 4, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic same-file SMB3 non-durable byte-range lock conflict and selective release; kernel FD presence only for bounded profile"}
+receipt = {"schema": 5, "lock_profile":LOCK_PROFILE, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic same-file SMB3 non-durable byte-range lock conflict and selective release; kernel FD presence only for bounded profile"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -79,6 +81,7 @@ def trial(i):
     receipt["repetitions"].append(rec)
     w = Path(tempfile.mkdtemp(prefix="smb-revoke-", dir="/run"))
     users = []
+    shared_group = None
     clients = []
     held_clients = []
     server = None
@@ -104,6 +107,13 @@ def trial(i):
         marker = secrets.token_hex(32).encode() + b"\n"
         (w/"data"/"marker").write_bytes(marker)
         (w/"data"/"marker").chmod(0o644)
+        if LOCK_PROFILE=="scratch-rw":
+            import grp
+            group="fg"+secrets.token_hex(5)
+            assert run("getent","group",group,check=False).returncode==2
+            run("groupadd",group);shared_group=group
+            os.chown(w/"data"/"marker",0,grp.getgrnam(group).gr_gid)
+            (w/"data"/"marker").chmod(0o660)
         digest = hashlib.sha256(marker).hexdigest()
         targets={"a":"marker","b":"marker" if FILE_PROFILE=="same-file" else "sibling"}
         if FILE_PROFILE=="distinct-file":
@@ -133,16 +143,26 @@ usershare max shares = 0
 [fixture]
 path = {w}/data
 valid users = {a} {b}
-read only = yes
+read only = {"yes" if LOCK_PROFILE=="readonly" else "no"}
 durable handles = no
 locking = yes
 strict locking = yes
 """)
         run("testparm", "-s", str(cfg))
+        effective={}
+        for parameter in ("read only","locking","strict locking","posix locking","durable handles"):
+            v=run("testparm","-s","--section-name=fixture","--parameter-name="+parameter,str(cfg)).stdout.strip().lower()
+            assert v in {"yes","no","auto"}
+            effective[parameter]=v
+        assert effective["locking"]=="yes" and effective["strict locking"]=="yes" and effective["durable handles"]=="no"
+        assert effective["read only"]==("yes" if LOCK_PROFILE=="readonly" else "no")
+        rec["effective_lock_profile"]=effective
         for role, name in zip(("a", "b"), names):
             assert run("getent", "passwd", name, check=False).returncode == 2
             assert run("getent", "group", name, check=False).returncode == 2
-            run("useradd", "-U", "-M", "-s", "/usr/sbin/nologin", name)
+            args_user=["useradd","-U","-M","-s","/usr/sbin/nologin"]
+            if shared_group:args_user+=["-G",shared_group]
+            run(*args_user,name)
             users.append(name)
             password = secrets.token_hex(24)
             run("smbpasswd", "-s", "-c", str(cfg), "-a", name, data=password+"\n"+password+"\n")
@@ -329,8 +349,13 @@ strict locking = yes
                 obs["tree_connected"]=True
                 phase="held_"+role+"_open"
                 self.handle=Open(self.tree,targets[role])
-                self.handle.create(ImpersonationLevel.Impersonation,FilePipePrinterAccessMask.GENERIC_READ,
-                    FileAttributes.FILE_ATTRIBUTE_NORMAL,ShareAccess.FILE_SHARE_READ,
+                access=FilePipePrinterAccessMask.GENERIC_READ
+                share=ShareAccess.FILE_SHARE_READ
+                if LOCK_PROFILE=="scratch-rw":
+                    access|=FilePipePrinterAccessMask.GENERIC_WRITE
+                    share|=ShareAccess.FILE_SHARE_WRITE
+                self.handle.create(ImpersonationLevel.Impersonation,access,
+                    FileAttributes.FILE_ATTRIBUTE_NORMAL,share,
                     CreateDisposition.FILE_OPEN,CreateOptions.FILE_NON_DIRECTORY_FILE)
                 self.file_id=self.handle.file_id
                 assert len(self.file_id)==16
@@ -359,14 +384,17 @@ strict locking = yes
                 response=self.conn.receive(request,timeout=8)
                 parsed=SMB2LockResponse()
                 parsed.unpack(response["data"].get_value())
-                assert parsed["structure_size"].get_value()==4
+                assert parsed["structure_size"].get_value()==4, "invalid lock response structure"
             def conflict(self,offset):
                 try:
                     self.lock(offset)
                 except SMBResponseException as exc:
                     code=int(exc.status)
+                    rec.setdefault("lock_conflict_observations",[]).append({"phase":phase,"status":f"0x{code:08x}"})
                     assert code in (0xc0000054,0xc0000055),"unexpected lock denial"
                     return f"0x{code:08x}"
+                rec.setdefault("lock_conflict_observations",[]).append({"phase":phase,"status":"UNEXPECTED_SUCCESS"})
+                self.lock(offset,unlock=True)
                 raise AssertionError("conflicting exclusive lock unexpectedly granted")
             def retire(self):
                 if not self.closed:
@@ -427,8 +455,12 @@ strict locking = yes
         pa.lock(4096);pa.lock(4096,unlock=True)
         pb.lock(4096);pb.lock(4096,unlock=True)
         rec["checks"]["both_lock_positive_controls"]=True
+        phase="a_exclusive_lock_acquisition"
         pa.lock(4096)
+        rec["checks"]["a_conflicting_range_acquired"]=True
+        phase="b_conflicting_lock_probe"
         rec["checks"]["baseline_conflict"]=pb.conflict(4096)
+        phase="b_nonoverlap_control"
         pb.lock(8192);pb.lock(8192,unlock=True)
         rec["checks"]["nonoverlapping_lock_available"]=True
         phase = "disable_account"
@@ -506,7 +538,7 @@ strict locking = yes
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
         if isinstance(e,SMBResponseException): rec["failure"]["nt_status"]=f"0x{int(e.status):08x}"
-        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified","foreign server session","server executable observation absent","unexpected executable identity"}: rec["failure"]["reason"]=str(e)
+        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified","foreign server session","server executable observation absent","unexpected executable identity","unexpected lock denial","conflicting exclusive lock unexpectedly granted","invalid lock response structure"}: rec["failure"]["reason"]=str(e)
         if server is not None:
             diag = rec.setdefault("startup", {})
             diag["server_exit_before_cleanup"] = server.poll()
@@ -559,6 +591,9 @@ strict locking = yes
                 clean = run("groupdel",u,check=False).returncode == 0 and clean
             clean = (run("getent","passwd",u,check=False).returncode == 2 and
                      run("getent","group",u,check=False).returncode == 2 and clean)
+        if shared_group:
+            clean=run("groupdel",shared_group,check=False).returncode==0 and clean
+            clean=run("getent","group",shared_group,check=False).returncode==2 and clean
         shutil.rmtree(w)
         rec["cleanup"] = clean and not w.exists()
         if not rec["cleanup"]:
