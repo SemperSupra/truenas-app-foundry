@@ -26,7 +26,7 @@ replace('        releases=[(artifact,None,None,{"envelope":envelope,"retained_la
             packages=d/("package-versions.txt" if i==1 else "package-versions2.txt")
             check((v["tag"],v["source_manifest"],v["base_sha256"])==(tag,manifest,base),"immutable base identity")
             check(sha(art)=="sha256:"+v["derived_system_sha256"] and sha(packages)=="sha256:"+v["package_inventory_sha256"],"derived image and packages")
-            e={**envelope,"build_sha256":canonical_digest({"derived_pair":pair,"version":tag,"source_sha":os.environ["GITHUB_SHA"]}),"artifact":{"format":"qcow2","sha256":sha(art)}}
+            e={**envelope,"build_sha256":canonical_digest({"derived_pair":pair,"version":tag,"source_sha":os.environ["FIXTURE_SOURCE_SHA"]}),"artifact":{"format":"qcow2","sha256":sha(art)}}
             inspect_layout(e,layout)
             releases.append((art,tag,sha(art),{"envelope":e,"retained_layout":layout}))
         check(releases[0][2]!=releases[1][2],"distinct SYSTEMs")
