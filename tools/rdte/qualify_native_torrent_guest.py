@@ -183,10 +183,15 @@ def run():
         table=json.loads(guard_call("nft_readback",["nft","-j","list","table","inet","rdte_synthetic_guard"]))
         assert any(x.get("chain",{}).get("policy")=="drop" and x["chain"].get("hook")=="forward" for x in table["nftables"])
         phase="containment_network_create"
-        guard_call("internal_network",["docker","network","create","--internal","--subnet","172.30.251.0/24","--gateway",lab.GW,lab.LAB])
+        # Explicit IPv4-only creation: daemon default network options can
+        # otherwise enable IPv6. Read back the actual flags, never assume.
+        guard_call("internal_network",["docker","network","create","--driver","bridge","--internal","--ipv6=false","--subnet","172.30.251.0/24","--gateway",lab.GW,lab.LAB])
         phase="containment_network_readback"
         n=json.loads(guard_call("internal_network_readback",["docker","network","inspect",lab.LAB]))[0]
-        assert n["Internal"] and not n["EnableIPv6"]
+        report["network_readback"]={"driver":n.get("Driver"),"internal":n.get("Internal"),"enable_ipv4":n.get("EnableIPv4"),"enable_ipv6":n.get("EnableIPv6"),"ipam": [{"subnet":x.get("Subnet"),"gateway":x.get("Gateway")} for x in n.get("IPAM",{}).get("Config",[])]}
+        if n.get("Internal") is not True:raise RuntimeError("native internal network flag false or absent")
+        if n.get("EnableIPv6") is not False:raise RuntimeError("native IPv6 disabled flag false or absent")
+        if n.get("Driver")!="bridge" or not any(x.get("Subnet")=="172.30.251.0/24" and x.get("Gateway")==lab.GW for x in n.get("IPAM",{}).get("Config",[])):raise RuntimeError("native bridge or IPv4 IPAM drift")
         report["guest_guard_verified"]=True
         phase="catalog_sync"
         try:
