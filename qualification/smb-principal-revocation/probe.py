@@ -34,7 +34,7 @@ assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
 assert FILE_PROFILE in ("same-file","distinct-file")
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 3, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "native Samba, loopback-only synthetic held non-durable file IDs; no locks or multichannel"}
+receipt = {"schema": 4, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "bounded synthetic one raw client handle per distinct server process; kernel FD presence plus actual protocol outcome; not general handle count"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -202,6 +202,31 @@ durable handles = no
                 assert re.search(re.escape(str(w/"data"))+r"\s+"+re.escape(targets[role])+r"(?:\s|$)",line),"text lock path mismatch"
                 out[role].append(pid.split(":")[-1])
             return {r:sorted(v) for r,v in out.items()}
+        process_pins={}
+        def proc_identity(pid):
+            p=Path('/proc')/pid
+            try:
+                raw=(p/'stat').read_text(); comm=(p/'comm').read_text().strip()
+            except FileNotFoundError:return None
+            assert comm=='smbd', 'unexpected server process'
+            fields=raw[raw.rfind(')')+2:].split()
+            return (fields[19],fields[0])
+        def kernel_presence(role,pid):
+            target=(w/'data'/targets[role]).stat()
+            identity=proc_identity(pid)
+            if identity is None:return None,0
+            assert identity[0]==process_pins[role][1], 'server PID reuse'
+            if identity[1]=='Z':return identity,0
+            fds=Path('/proc')/pid/'fd'
+            observed=0
+            # Denied or racy observations fail closed, never become empty census.
+            for fd in fds.iterdir():
+                try: st=fd.stat()
+                except FileNotFoundError:raise AssertionError('FD observation changed')
+                if (st.st_dev,st.st_ino)==(target.st_dev,target.st_ino):observed+=1
+            after=proc_identity(pid)
+            assert after==identity, 'server identity changed during FD census'
+            return identity,observed
         def census():
             data=json_load(run("smbstatus","-s",str(cfg),"--json").stdout)
             sessions,trees,files=(data[k] for k in ("sessions","tcons","open_files"))
@@ -215,31 +240,54 @@ durable handles = no
                 assert not filtered["b" if role=="a" else "a"],"user filter escaped scope"
                 per_user[role]=filtered[role]
             diag=rec["last_census"]={"aggregate_open_counts":{r:len(aggregate[r]) for r in aggregate},"text_open_counts":{r:len(text[r]) for r in text},"per_user_open_counts":{r:len(per_user[r]) for r in per_user},"roles":{}}
-            # Scoped JSON and textual status must agree, even when aggregate
-            # projection is incomplete. Missing/failed observers are UNKNOWN.
-            for role in ("a","b"):
-                assert sorted(x[0] for x in per_user[role])==text[role],"text and scoped open observations disagree"
-                assert set(aggregate[role]).issubset(set(per_user[role])),"aggregate observation inconsistent"
-            diag["aggregate_incomplete"]=aggregate!=per_user
-            if diag["aggregate_incomplete"]:
-                rec["aggregate_incomplete_observed"]=True
+            # The prior controlled DOE disproved completeness of both aggregate
+            # views on one inode and the per-user view in both layouts. Retain all
+            # three; none can alone certify closure. Never hide a positive open.
             out={}
             for role,name in zip(("a","b"),names):
                 uid=fixture_uids[role]
                 ss=[row for row in sessions.values() if row.get("username")==name]
                 ids={str(row["session_id"]) for row in ss}
                 tt=[t for t in trees.values() if t.get("service")=="fixture" and str(t["session_id"]) in ids]
-                rd={"sessions":len(ss),"trees":len(tt),"handles":len(per_user[role]),"session_encryption":[],"tree_encryption":[]}
+                rd={"sessions":len(ss),"trees":len(tt),"session_encryption":[],"tree_encryption":[]}
                 diag["roles"][role]=rd
+                assert len(ss)<=1 and len(tt)<=1,"ambiguous fixture session census"
                 for t in tt:
                     row=next(row for row in ss if str(row["session_id"])==str(t["session_id"]))
                     assert t["server_id"]==row["server_id"] and int(row["uid"])==uid,"session/tree identity mismatch"
                     sd=row["encryption"]["degree"];td=t["encryption"]["degree"]
                     rd["session_encryption"].append(sd);rd["tree_encryption"].append(td)
                     assert sd=="full" or td=="full","no independently full encryption"
-                for pid,uniq,_ in per_user[role]:
-                    assert any(str(t["server_id"]["pid"])==pid and str(t["server_id"]["unique_id"])==uniq for t in tt),"orphan or mismatched held open"
-                out[role]={"sessions":len(ss),"trees":len(tt),"identity":[(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt],"handles":len(per_user[role]),"handle_identity":per_user[role]}
+                if role not in process_pins:
+                    assert len(ss)==len(tt)==1,"initial server process binding absent"
+                    pid=str(ss[0]["server_id"]["pid"])
+                    ident=proc_identity(pid)
+                    assert ident is not None and ident[1]!='Z',"initial server process absent"
+                    process_pins[role]=(pid,ident[0],str(ss[0]["server_id"]["unique_id"]))
+                pid,birth,unique=process_pins[role]
+                if ss:
+                    assert str(ss[0]["server_id"]["pid"])==pid and str(ss[0]["server_id"]["unique_id"])==unique,"server process binding changed"
+                ident,fd_count=kernel_presence(role,pid)
+                if ident is None or ident[1]=='Z':
+                    assert not ss and not tt,"live session on absent process"
+                rd["kernel_matching_fd_count"]=fd_count
+                rd["kernel_file_present"]=fd_count>0
+                rd["server_process_observed"]=ident is not None and ident[1]!='Z'
+                # Every positive native census record must map to this exact
+                # process. A negative native count is not considered absence.
+                for row in aggregate[role]+per_user[role]:
+                    assert row[0]==pid and row[1]==unique and fd_count>0,"native positive contradicts kernel census"
+                for p in text[role]:
+                    assert p==pid and fd_count>0,"text positive contradicts kernel census"
+                if fd_count>0 and not aggregate[role]:rec["aggregate_incomplete_observed"]=True
+                if fd_count>0 and not per_user[role]:rec["scoped_incomplete_observed"]=True
+                # handles is binary presence for THIS controlled single open,
+                # not an inferred global SMB handle count. Exact file ID is
+                # separately verified by client.read; PID generation and inode
+                # anchor the independent kernel observation.
+                target=(w/"data"/targets[role]).stat()
+                out[role]={"sessions":len(ss),"trees":len(tt),"identity":[(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt],"handles":int(fd_count>0),"handle_identity":[(pid,birth,target.st_dev,target.st_ino)] if fd_count else []}
+            assert process_pins["a"][0]!=process_pins["b"][0],"clients share one server process; unqualified"
             return out
         def count(c):
             return {r: {"sessions": c[r]["sessions"], "trees": c[r]["trees"], "handles":c[r]["handles"]} for r in ("a","b")}
@@ -398,7 +446,7 @@ durable handles = no
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
         if isinstance(e,SMBResponseException): rec["failure"]["nt_status"]=f"0x{int(e.status):08x}"
-        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch"}: rec["failure"]["reason"]=str(e)
+        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified"}: rec["failure"]["reason"]=str(e)
         if server is not None:
             diag = rec.setdefault("startup", {})
             diag["server_exit_before_cleanup"] = server.poll()
