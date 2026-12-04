@@ -206,11 +206,21 @@ durable handles = no
         def proc_identity(pid):
             p=Path('/proc')/pid
             try:
-                raw=(p/'stat').read_text(); comm=(p/'comm').read_text().strip()
+                raw=(p/'stat').read_text()
             except FileNotFoundError:return None
-            assert comm=='smbd', 'unexpected server process'
             fields=raw[raw.rfind(')')+2:].split()
-            return (fields[19],fields[0])
+            birth,state,session=fields[19],fields[0],int(fields[3])
+            # Linux comm/process title is mutable; compare the executable inode
+            # and the run-owned session instead. For already-pinned zombies,
+            # the executable link may be absent but birth/session still bind it.
+            assert session==server.pid, 'foreign server session'
+            if state!='Z':
+                try:
+                    executable=(p/'exe').stat()
+                except FileNotFoundError:raise AssertionError('server executable observation absent')
+                expected=Path(shutil.which('smbd')).stat()
+                assert (executable.st_dev,executable.st_ino)==(expected.st_dev,expected.st_ino),'unexpected executable identity'
+            return birth,state
         def kernel_presence(role,pid):
             target=(w/'data'/targets[role]).stat()
             identity=proc_identity(pid)
@@ -225,7 +235,7 @@ durable handles = no
                 except FileNotFoundError:raise AssertionError('FD observation changed')
                 if (st.st_dev,st.st_ino)==(target.st_dev,target.st_ino):observed+=1
             after=proc_identity(pid)
-            assert after==identity, 'server identity changed during FD census'
+            assert after is not None and after[0]==identity[0] and after[1]!='Z', 'server identity changed during FD census'
             return identity,observed
         def census():
             data=json_load(run("smbstatus","-s",str(cfg),"--json").stdout)
@@ -446,7 +456,7 @@ durable handles = no
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
         if isinstance(e,SMBResponseException): rec["failure"]["nt_status"]=f"0x{int(e.status):08x}"
-        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified"}: rec["failure"]["reason"]=str(e)
+        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established","duplicate observation key","user filter escaped scope","text and scoped open observations disagree","aggregate observation inconsistent","open on wrong role target","unknown textual lock row","unexpected textual lock UID","text lock path mismatch","unexpected server process","server PID reuse","FD observation changed","server identity changed during FD census","ambiguous fixture session census","initial server process binding absent","initial server process absent","server process binding changed","live session on absent process","native positive contradicts kernel census","text positive contradicts kernel census","clients share one server process; unqualified","foreign server session","server executable observation absent","unexpected executable identity"}: rec["failure"]["reason"]=str(e)
         if server is not None:
             diag = rec.setdefault("startup", {})
             diag["server_exit_before_cleanup"] = server.poll()
