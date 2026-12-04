@@ -123,8 +123,16 @@ durable handles = no
                 p.wait(timeout=5)
         clean=True
         if p is not None:
-            try:os.killpg(p.pid,0);clean=False
-            except ProcessLookupError:pass
+            def group_gone():
+                try:os.killpg(p.pid,0);return False
+                except ProcessLookupError:return True
+            if not wait(group_gone,5):
+                try:os.killpg(p.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                r["forced_group_cleanup"]=True
+                clean=bool(wait(group_gone,5))
+            else:
+                r["forced_group_cleanup"]=False
         if user:
             clean=run("userdel",user,check=False).returncode==0 and clean
             if run("getent","group",user,check=False).returncode==0:
