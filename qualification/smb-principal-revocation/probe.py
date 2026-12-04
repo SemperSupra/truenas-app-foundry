@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -62,7 +63,7 @@ def retire_server(p):
 def trial(i):
     rec = {"repeat": i, "checks": {}, "cleanup": False, "result": "FAIL"}
     receipt["repetitions"].append(rec)
-    w = Path(tempfile.mkdtemp(prefix="smb-revoke-"))
+    w = Path(tempfile.mkdtemp(prefix="smb-revoke-", dir="/run"))
     users = []
     clients = []
     server = None
@@ -115,9 +116,11 @@ durable handles = no
             run("smbpasswd", "-s", "-c", str(cfg), "-a", name, data=password+"\n"+password+"\n")
             (w/(role+".auth")).write_text(f"username = {name}\npassword = {password}\n")
             del password
+            flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", name).stdout
+            assert re.search(r"Account Flags:\s*\[[^]]*U", flags) and not re.search(r"Account Flags:\s*\[[^]]*D", flags)
 
         def args(role):
-            return ["smbclient", "//127.0.0.1/fixture", "-p", "1445", "-t", "4", "-A", str(w/(role+".auth")), "--client-protection=encrypt", "-m", "SMB3"]
+            return ["smbclient", "//127.0.0.1/fixture", "-s", str(cfg), "-I", "127.0.0.1", "-p", "1445", "-t", "4", "-A", str(w/(role+".auth")), "--client-protection=encrypt", "-m", "SMB3"]
         def fresh(role, cmd):
             return run(*args(role), "-c", cmd, check=False)
         def census():
@@ -169,7 +172,30 @@ durable handles = no
         slog = (w/"server.log").open("w")
         logs.append(slog)
         server = sp.Popen(["smbd","-F","--no-process-group","-s",str(cfg)], stdout=slog, stderr=slog, start_new_session=True)
-        await_true(lambda: fresh("a","ls").returncode == 0, 20)
+        # Separate socket admission, encrypted authentication and positive data read.
+        # Never lower AppArmor, change a system security profile or retain raw logs.
+        def listener():
+            if server.poll() is not None:
+                raise RuntimeError("server exited before listener")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(.3)
+                return sock.connect_ex(("127.0.0.1",1445)) == 0
+        rec["startup"] = {"listener": False, "positive_read": False, "attempts": 0}
+        phase = "native_listener"
+        await_true(listener, 12)
+        rec["startup"]["listener"] = True
+        phase = "native_encrypted_auth_and_read"
+        def ready():
+            q = fresh("a", f"get marker {w/'startup-read'}")
+            diag = rec["startup"]
+            diag["attempts"] += 1
+            diag["last_client_exit"] = q.returncode
+            diag["last_nt_status"] = sorted(set(re.findall(r"NT_STATUS_[A-Z0-9_]+", q.stdout+q.stderr)))[:12]
+            diag["positive_read"] = q.returncode == 0 and valid_file(w/"startup-read")
+            return diag["positive_read"]
+        await_true(ready, 20)
+        rec["startup"]["sibling_positive_read"] = fresh("b", f"get marker {w/'startup-sibling'}").returncode == 0 and valid_file(w/"startup-sibling")
+        assert rec["startup"]["sibling_positive_read"]
         phase = "baseline_two_live_trees"
         pa, pb = open_live("a"), open_live("b")
         before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 for r in ("a","b")) else None)(census()))
@@ -240,6 +266,33 @@ durable handles = no
         rec["result"] = "PASS"
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
+        if server is not None:
+            diag = rec.setdefault("startup", {})
+            diag["server_exit_before_cleanup"] = server.poll()
+            try:
+                diag["server_lsm"] = (Path(f"/proc/{server.pid}/attr/current").read_text().strip().split(" ")[0] in ("smbd", "/usr/sbin/smbd"))
+            except OSError:
+                diag["server_lsm"] = None
+            # Only fixed error categories; no account names, paths, secrets or raw transcripts.
+            raw = ""
+            for logfile in (w/"server.log", w/"smb.log"):
+                if logfile.is_file():
+                    with logfile.open("rb") as f:
+                        f.seek(max(0,logfile.stat().st_size-65536))
+                        raw += f.read(65536).decode("utf-8","replace")
+            raw=raw.lower()
+            diag["server_log_categories"] = [k for k,terms in {
+                "PERMISSION": ("permission denied","access denied"),
+                "BIND": ("bind failed","address already in use","failed to bind"),
+                "INTERFACE": ("no network interfaces","no interfaces"),
+                "CONFIG": ("error loading","unknown parameter","invalid configuration"),
+                "PASSDB": ("passdb","pdb backend"),
+                "RPC": ("dcerpc","ncalrpc"),
+                "NT_STATUS": ("nt_status_",),
+            }.items() if any(t in raw for t in terms)]
+            k=run("dmesg","--time-format","iso",check=False)
+            diag["kernel_audit_readable"]=k.returncode==0
+            diag["apparmor_fixture_denial_count"]=sum('apparmor="DENIED"' in line and str(w) in line and 'smbd' in line for line in k.stdout.splitlines()) if k.returncode==0 else None
     finally:
         clean = True
         for p in clients:
