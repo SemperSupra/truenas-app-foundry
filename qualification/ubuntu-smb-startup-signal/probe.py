@@ -10,6 +10,9 @@ assert os.environ.get("GITHUB_ACTIONS")=="true"
 assert os.environ.get("GITHUB_REPOSITORY")=="SemperSupra/truenas-app-foundry"
 assert (os.getpid()==1)==(profile=="net-pid")
 out=pathlib.Path(out)
+RUNTIME=os.environ["RUNTIME_PROFILE"]
+assert RUNTIME in ("absent-control","package-init")
+assert profile=="net-pid" and trace_mode=="signal-trace"
 def run(*a,check=True,data=None):
     p=sp.run(a,input=data,text=True,capture_output=True,timeout=12)
     if check and p.returncode:raise RuntimeError("command failed")
@@ -78,11 +81,54 @@ def startup_diagnostics(w):
             key=f"{call}:{err}:{area}"
             errors[key]=errors.get(key,0)+1
     return {"log_categories":{k:v for k,v in categories.items() if v},"syscall_error_classes":errors}
+def runtime_contract():
+    # The outer workflow mounts a private tmpfs over /run. Never remove a real
+    # package runtime directory; both profiles must be in this identical mount.
+    assert run("findmnt","-n","-o","SOURCE,FSTYPE","--mountpoint","/run").stdout.split()==["fdy-samba-runtime","tmpfs"]
+    p=pathlib.Path("/run/samba")
+    if p.exists():
+        assert p.is_dir() and not p.is_symlink()
+        shutil.rmtree(p)
+    packages=run("dpkg-query","-L","samba","samba-common-bin").stdout.splitlines()
+    units=[]; tmpfiles=[]
+    for f in packages:
+        if f.endswith("/smbd.service") and "/systemd/system/" in f:
+            q=pathlib.Path(f)
+            if q.is_file() and not q.is_symlink():units.append(q)
+        if "/tmpfiles.d/" in f and f.endswith(".conf"):
+            q=pathlib.Path(f)
+            if q.is_file() and not q.is_symlink():tmpfiles.append(q)
+    modes=[]
+    for unit in units:
+        t=unit.read_text()
+        if any("samba" in row.split("=",1)[1].split() for row in t.splitlines() if row.strip().startswith("RuntimeDirectory=")):
+            m=re.findall(r"^RuntimeDirectoryMode=(0?[0-7]{3})\s*$",t,re.M)
+            modes.append(int(m[-1],8) if m else 0o755)
+    declarations=[]
+    for q in tmpfiles:
+        for line in q.read_text().splitlines():
+            tokens=line.strip().split()
+            if len(tokens)>=4 and tokens[0] in ("d","D","v") and tokens[1] in ("/run/samba","/var/run/samba") and re.fullmatch(r"0?[0-7]{3}",tokens[2]) and tokens[3] in ("root","-","0"):
+                declarations.append(int(tokens[2],8))
+    # A missing package declaration is UNKNOWN, not permission to invent one.
+    candidates=modes+declarations
+    result={"unit_runtime_declared":bool(modes),"tmpfiles_runtime_declared":bool(declarations),"admitted":bool(candidates) and len(set(candidates))==1}
+    if not result["admitted"]:
+        return result
+    mode=candidates[0];result["declared_mode"]=format(mode,"04o")
+    if RUNTIME=="package-init":
+        p.mkdir(mode=mode)
+        p.chmod(mode)
+        assert p.stat().st_uid==0 and stat.S_IMODE(p.stat().st_mode)==mode
+    result["runtime_present_before_setup"]=p.is_dir()
+    return result
 def trial(i):
     w=pathlib.Path(tempfile.mkdtemp(prefix="fdy-smb-start-",dir="/run"))
     r={"repeat":i,"listener":False,"encrypted_exact_read":False,"cleanup":False,"phase":"prepare"}
     p=None; user=None
     try:
+        r["runtime_contract"]=runtime_contract()
+        assert r["runtime_contract"]["admitted"],"runtime contract unavailable"
         w.chmod(0o755)
         for n in ("private","state","cache","lock","pid","rpc","data"):
             (w/n).mkdir(mode=0o700)
@@ -129,6 +175,7 @@ durable handles = no
         q=run("runuser","-u",n,"--","sha256sum",str(w/"data"/"marker"))
         assert q.stdout.split()[0]==hashlib.sha256(marker).hexdigest()
         r["phase"]="startup"
+        r["runtime_present_before_start"]=pathlib.Path("/run/samba").is_dir()
         cmd=["smbd","-F","--no-process-group","-d","3","--debug-stdout","-s",str(cfg)]
         if trace_mode=="signal-trace":
             cmd=["strace","-f","-e","trace=kill,tgkill,tkill,openat,openat2,mkdir,mkdirat,bind,listen,socket,connect,access,faccessat,faccessat2,newfstatat","-e","signal=SIGTERM","-o",str(w/"trace"),*cmd]
@@ -187,11 +234,16 @@ durable handles = no
                 clean=run("groupdel",user,check=False).returncode==0 and clean
             clean=run("getent","passwd",user,check=False).returncode==2 and run("getent","group",user,check=False).returncode==2 and clean
         shutil.rmtree(w)
-        r["cleanup"]=clean and not w.exists()
+        pth=pathlib.Path("/run/samba")
+        if pth.exists():
+            assert run("findmnt","-n","-o","SOURCE,FSTYPE","--mountpoint","/run").stdout.split()==["fdy-samba-runtime","tmpfs"]
+            assert pth.is_dir() and not pth.is_symlink()
+            shutil.rmtree(pth)
+        r["cleanup"]=clean and not w.exists() and not pth.exists()
     return r
 run("ip","link","set","lo","up")
 assert [x["ifname"] for x in json.loads(run("ip","-j","link","show").stdout)]==["lo"]
-r={"schema":1,"scope":"disposable Ubuntu stock smbd startup DOE only","profile":profile,"trace":trace_mode,"source":os.environ["FIXTURE_SOURCE_SHA"],"samba_version":run("smbd","--version").stdout.strip(),"kernel":run("uname","-r").stdout.strip(),"repetitions":[trial(i) for i in (1,2)]}
-r["result"]="OBSERVED" if all(x["cleanup"] for x in r["repetitions"]) else "CLEANUP_FAILURE"
+r={"schema":1,"scope":"disposable Ubuntu stock smbd runtime-directory DOE only","profile":profile,"runtime":RUNTIME,"trace":trace_mode,"source":os.environ["FIXTURE_SOURCE_SHA"],"samba_version":run("smbd","--version").stdout.strip(),"kernel":run("uname","-r").stdout.strip(),"repetitions":[trial(i) for i in (1,2)]}
+r["result"]="OBSERVED" if all(x["cleanup"] and x.get("runtime_contract",{}).get("admitted") for x in r["repetitions"]) else "UNQUALIFIED"
 out.write_text(json.dumps(r,sort_keys=True,indent=2)+"\n");out.chmod(0o644);print(json.dumps(r,sort_keys=True))
 sys.exit(0 if r["result"]=="OBSERVED" else 1)
