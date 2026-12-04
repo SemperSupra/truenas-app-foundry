@@ -1,0 +1,52 @@
+name: Public Deluge native role boundary qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-deluge-native-authority.yml'
+      - 'tools/rdte/qualify_deluge_native_authority.py'
+permissions:
+  contents: read
+jobs:
+  native-role-probe:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [catalog-render, custom-compose]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.profile == 'catalog-render'
+        with:
+          repository: truenas/apps
+          ref: 320a75b19bbea728123bf710fff61ebce0943b59
+          path: upstream
+          persist-credentials: false
+      - name: Pinned public catalog render
+        if: matrix.profile == 'catalog-render'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/role-receipts"
+          python3 -m venv "$RUNNER_TEMP/role-venv"
+          "$RUNNER_TEMP/role-venv/bin/python" -m pip install --disable-pip-version-check PyYAML==6.0.2
+          "$RUNNER_TEMP/role-venv/bin/python" tools/rdte/qualify_torrent_synthetic.py render --client deluge --upstream upstream --compose "$RUNNER_TEMP/catalog-compose.json" --out "$RUNNER_TEMP/role-receipts/render.json"
+      - name: Native TLS daemon principals, shared task, negative authority and revocation
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/role-receipts"
+          python3 -m py_compile tools/rdte/qualify_deluge_native_authority.py
+          python3 tools/rdte/qualify_deluge_native_authority.py host --profile "$PROFILE" --compose "$RUNNER_TEMP/catalog-compose.json" --work "$RUNNER_TEMP/role-work" --out "$RUNNER_TEMP/role-receipts/native-role.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: deluge-authority-${{ matrix.profile }}
+          path: ${{ runner.temp }}/role-receipts/*.json
+          retention-days: 7
+          if-no-files-found: warn
