@@ -39,6 +39,45 @@ def signal_classes(path):
                 except OSError:sender_type="other-not-visible"
         rows.append({"signal":"SIGTERM","code":code if code in ("SI_USER","SI_TKILL","SI_KERNEL","SI_QUEUE") else "OTHER","sender_class":sender_type})
     return rows[:20]
+def startup_diagnostics(w):
+    # Raw logs and traces exist only in the run-owned directory and are never uploaded.
+    # Retain exact error classes, operation names and fixture/system path roles.
+    text=""
+    for log in (w/"server.log",w/"smb.log"):
+        if log.is_file():
+            with log.open("rb") as f:
+                f.seek(max(0,log.stat().st_size-262144))
+                text+=f.read(262144).decode("utf-8","replace")
+    patterns={
+        "INTERFACE":r"no network interfaces|no interfaces|no sockets available|failed to open.*socket",
+        "BIND":r"bind failed|address already in use|failed to bind",
+        "PASSDB":r"failed to (?:initialize|init|open).*passdb|pdb backend.*failed|secrets\.tdb.*(?:failed|denied)|can not open secrets",
+        "MESSAGING":r"messaging.*(?:failed|denied)|(?:failed|denied).*messaging|msg\.sock.*(?:failed|denied)",
+        "LOCK_DB":r"(?:tdb|lock|state directory).*(?:permission denied|failed to open|not a directory)",
+        "PERMISSION":r"permission denied|access denied|operation not permitted",
+        "RPC":r"(?:rpc|rpcd|dcerpc).*(?:failed|error|denied)",
+        "PID":r"(?:pidfile|pid file).*(?:failed|error|already|denied)",
+        "CONFIG":r"(?:config|parameter).*(?:failed|unknown|invalid)",
+        "FATAL_EXIT":r"exit_daemon|exit_server|fatal|panic|server exit",
+        "STARTUP_COMPLETED":r"waiting for connections|daemon_ready",
+    }
+    categories={k:len(re.findall(p,text,re.I)) for k,p in patterns.items()}
+    errors={}
+    trace=w/"trace"
+    if trace.is_file():
+        with trace.open("rb") as f:
+            f.seek(max(0,trace.stat().st_size-524288))
+            lines=f.read(524288).decode("utf-8","replace").splitlines()
+        for line in lines:
+            m=re.search(r"\b(openat|openat2|mkdir|mkdirat|bind|listen|socket|connect|access|faccessat|faccessat2|stat|newfstatat)\(.*=\s*-1\s+(EACCES|EPERM|EADDRINUSE|EADDRNOTAVAIL|ENOTDIR|ENOSPC|EROFS|ENOENT)\b",line)
+            if not m:continue
+            call,err=m.groups()
+            # ENOENT on optional system files is routine; count only fixture and Samba runtime paths.
+            area=next((k for k,p in (("fixture",str(w)),("samba-runtime","/run/samba"),("samba-cache","/var/cache/samba"),("samba-state","/var/lib/samba"),("samba-config","/etc/samba")) if p in line),"other")
+            if err=="ENOENT" and area=="other":continue
+            key=f"{call}:{err}:{area}"
+            errors[key]=errors.get(key,0)+1
+    return {"log_categories":{k:v for k,v in categories.items() if v},"syscall_error_classes":errors}
 def trial(i):
     w=pathlib.Path(tempfile.mkdtemp(prefix="fdy-smb-start-",dir="/run"))
     r={"repeat":i,"listener":False,"encrypted_exact_read":False,"cleanup":False,"phase":"prepare"}
@@ -90,9 +129,9 @@ durable handles = no
         q=run("runuser","-u",n,"--","sha256sum",str(w/"data"/"marker"))
         assert q.stdout.split()[0]==hashlib.sha256(marker).hexdigest()
         r["phase"]="startup"
-        cmd=["smbd","-F","--no-process-group","-s",str(cfg)]
+        cmd=["smbd","-F","--no-process-group","-d","3","--debug-stdout","-s",str(cfg)]
         if trace_mode=="signal-trace":
-            cmd=["strace","-f","-e","trace=kill,tgkill,tkill","-e","signal=SIGTERM","-o",str(w/"trace"),*cmd]
+            cmd=["strace","-f","-e","trace=kill,tgkill,tkill,openat,openat2,mkdir,mkdirat,bind,listen,socket,connect,access,faccessat,faccessat2,newfstatat","-e","signal=SIGTERM","-o",str(w/"trace"),*cmd]
         with (w/"server.log").open("w") as log:
             p=sp.Popen(cmd,stdout=log,stderr=log,start_new_session=True)
             def listener():
@@ -113,6 +152,7 @@ durable handles = no
     finally:
         r["exit_before_cleanup"]=p.poll() if p is not None else None
         r["signals_before_cleanup"]=signal_classes(w/"trace") if trace_mode=="signal-trace" else None
+        r["startup_diagnostics"]=startup_diagnostics(w)
         if p is not None:
             try:os.killpg(p.pid,signal.SIGTERM)
             except ProcessLookupError:pass
@@ -124,6 +164,14 @@ durable handles = no
         clean=True
         if p is not None:
             def group_gone():
+                # Only namespace init may have adopted orphaned helper children.
+                # Reap them after direct child wait, never treat a zombie as live residue.
+                if os.getpid()==1:
+                    while True:
+                        try: pid,_=os.waitpid(-1,os.WNOHANG)
+                        except ChildProcessError:break
+                        if pid==0:break
+                        r["adopted_children_reaped"]=r.get("adopted_children_reaped",0)+1
                 try:os.killpg(p.pid,0);return False
                 except ProcessLookupError:return True
             if not wait(group_gone,5):
