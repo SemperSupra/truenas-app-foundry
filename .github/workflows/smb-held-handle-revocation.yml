@@ -1,4 +1,4 @@
-name: Public Debian SMB lock range and release isolation DOE
+name: Public Debian SMB within-file read and lock isolation DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-range-release-isolation-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-within-file-read-isolation-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -18,51 +18,15 @@ jobs:
           - arm: disable-only
             profile: corrected
             file: same-file
-            lock_profile: s1f1o0
+            lock_profile: s1f1o1
             range: within-eof
-            sequence: conflict-only
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o0
-            range: within-eof
-            sequence: read-nonoverlap
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o0
-            range: beyond-eof
-            sequence: conflict-only
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o0
-            range: beyond-eof
-            sequence: read-nonoverlap
+            sequence: read-only-probe
           - arm: disable-only
             profile: corrected
             file: same-file
             lock_profile: s1f1o1
             range: within-eof
-            sequence: conflict-only
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o1
-            range: within-eof
-            sequence: read-nonoverlap
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o1
-            range: beyond-eof
-            sequence: conflict-only
-          - arm: disable-only
-            profile: corrected
-            file: same-file
-            lock_profile: s1f1o1
-            range: beyond-eof
-            sequence: read-nonoverlap
+            sequence: nonoverlap-only
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -74,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 1b23200fe9a0e02748c58c48e2f1681f52de4486
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 87da4b8a441571bbf084a45425c49a0c5a0d7430
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
