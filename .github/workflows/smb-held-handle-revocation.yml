@@ -1,4 +1,4 @@
-name: Public Debian SMB held file observer crosscheck DOE
+name: Public Debian SMB held file kernel observer DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-held-handle-observer-doe-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-held-handle-kernel-observer-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 15825f854d9db3795ceb8ef58b5f2fcc74187d48
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = ecad388b8b967534541b2df1c3ab1f883f73b328
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -52,7 +52,7 @@ jobs:
           mkdir -m 755 "$RUNNER_TEMP/smb-receipts"
           name="smb-revoke-$GITHUB_RUN_ID-$ARM-$FIXTURE_SHARE_MODE"
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --security-opt no-new-privileges \
+          docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --cap-add SYS_PTRACE --security-opt no-new-privileges \
             -e FIXTURE_SOURCE_SHA -e FIXTURE_SHARE_MODE -e FIXTURE_FILE_PROFILE --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
             smb-revocation-fixture:"$GITHUB_RUN_ID" "$ARM" /receipt/smb-revocation-receipt.json
           test -z "$(docker ps -aq --filter "name=^/$name$")"
@@ -60,7 +60,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-held-handle-${{ matrix.arm }}-${{ matrix.file }}
+          name: smb-held-kernel-${{ matrix.arm }}-${{ matrix.file }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
