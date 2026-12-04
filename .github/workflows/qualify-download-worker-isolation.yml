@@ -1,0 +1,74 @@
+name: Public download worker placement and WireGuard boundary
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-download-worker-isolation.yml'
+      - 'tools/rdte/qualify_download_worker_isolation.py'
+      - 'tools/rdte/qualify_wireguard_fail_closed_reference.py'
+permissions:
+  contents: read
+jobs:
+  same-content-placement:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        backend: [gopeed, transmission]
+        placement: [shared, isolated]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fetch and verify official Gopeed headless release
+        if: matrix.backend == 'gopeed'
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 -o "$RUNNER_TEMP/gopeed.zip" https://github.com/GopeedLab/gopeed/releases/download/v2.0.0/gopeed-web-v2.0.0-linux-amd64.zip
+          echo "53fab803dc7d927016370e440be34284da17e5a5c99f92575bea1019b7e3371d  $RUNNER_TEMP/gopeed.zip" | sha256sum --check
+      - name: Actual identical content and independent worker placement
+        env:
+          BACKEND: ${{ matrix.backend }}
+          PLACEMENT: ${{ matrix.placement }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/isolation-receipt"
+          python3 -m py_compile tools/rdte/qualify_download_worker_isolation.py
+          python3 tools/rdte/qualify_download_worker_isolation.py --backend "$BACKEND" --placement "$PLACEMENT" --asset "$RUNNER_TEMP/gopeed.zip" --work "$RUNNER_TEMP/isolation-work" --out "$RUNNER_TEMP/isolation-receipt/result.json" --reps 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: placement-${{ matrix.backend }}-${{ matrix.placement }}
+          path: ${{ runner.temp }}/isolation-receipt/*.json
+          retention-days: 7
+          if-no-files-found: warn
+  wireguard-reference:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Prepare disposable namespace tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools nftables iproute2
+          mkdir -p "$RUNNER_TEMP/wireguard-receipt"
+      - name: Real isolated WireGuard dual-stack positive and loss/fallback negatives
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/qualify_wireguard_fail_closed_reference.py
+          sudo python3 tools/rdte/qualify_wireguard_fail_closed_reference.py run --work "$RUNNER_TEMP/wireguard-work" --out "$RUNNER_TEMP/wireguard-receipt/result.json" --reps 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: wireguard-reference
+          path: ${{ runner.temp }}/wireguard-receipt/*.json
+          retention-days: 7
+          if-no-files-found: warn
