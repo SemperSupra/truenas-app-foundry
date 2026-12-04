@@ -1,4 +1,4 @@
-name: Public Ubuntu Samba initiating startup error DOE
+name: Public Ubuntu Samba runtime-directory prerequisite DOE
 on:
   pull_request:
     paths:
@@ -8,14 +8,13 @@ permissions:
   contents: read
 jobs:
   startup:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-startup-cause-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-runtime-directory-doe-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        profile: [net, net-pid]
-        trace: [signal-trace]
+        runtime: [absent-control, package-init]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/ubuntu-smb-startup-signal/probe.py)" = fbb91a1545f2a85289dcc14bac9e01ef58af0746
+          test "$(git hash-object qualification/ubuntu-smb-startup-signal/probe.py)" = 4bee959fb62b5824b5aae034710342fb9cbb8b2d
           python3 -m py_compile qualification/ubuntu-smb-startup-signal/probe.py
           sudo systemctl mask smbd.service nmbd.service winbind.service
           sudo apt-get update -qq
@@ -38,18 +37,20 @@ jobs:
       - name: Run namespace and trace-factor startup diagnostic
         env:
           FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
-          PROFILE: ${{ matrix.profile }}
-          TRACE_MODE: ${{ matrix.trace }}
+          RUNTIME_PROFILE: ${{ matrix.runtime }}
         run: |
           set -euo pipefail
-          args=(--net)
-          if [ "$PROFILE" = net-pid ]; then args+=(--pid --fork --mount-proc); fi
-          sudo --preserve-env=FIXTURE_SOURCE_SHA,GITHUB_ACTIONS,GITHUB_REPOSITORY unshare "${args[@]}" -- python3 qualification/ubuntu-smb-startup-signal/probe.py "$PROFILE" "$TRACE_MODE" "$RUNNER_TEMP/smb-startup.json"
+          sudo --preserve-env=FIXTURE_SOURCE_SHA,GITHUB_ACTIONS,GITHUB_REPOSITORY,RUNTIME_PROFILE unshare --mount --net --pid --fork --mount-proc -- bash -euc '
+            mount --make-rprivate /
+            mount -t tmpfs -o mode=0755,nosuid,nodev,size=64m fdy-samba-runtime /run
+            test "$(findmnt -n -o SOURCE,FSTYPE --mountpoint /run)" = "fdy-samba-runtime tmpfs" || test "$(findmnt -n -o SOURCE --mountpoint /run)" = fdy-samba-runtime
+            exec python3 qualification/ubuntu-smb-startup-signal/probe.py net-pid signal-trace "$1"
+          ' _ "$RUNNER_TEMP/smb-startup.json"
       - name: Retain only bounded signal classification and fixture receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-startup-${{ matrix.profile }}-${{ matrix.trace }}
+          name: smb-runtime-${{ matrix.runtime }}
           path: ${{ runner.temp }}/smb-startup.json
           if-no-files-found: warn
           retention-days: 7
