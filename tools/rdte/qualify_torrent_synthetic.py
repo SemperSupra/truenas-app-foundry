@@ -167,7 +167,7 @@ class Client:
             return self.req("/api/v2/torrents/add",data,{"Content-Type":"multipart/form-data; boundary="+boundary}).decode()
         enc=base64.b64encode(meta).decode()
         if self.name=="transmission": return self.jsonrpc("torrent_add",{"metainfo":enc,"download_dir":"/downloads","paused":False})
-        return self.jsonrpc("core.add_torrent_file",["fixture.torrent",enc,{"download_location":"/downloads","add_paused":False}])
+        return self.jsonrpc("core.add_torrent_file_async",["fixture.torrent",enc,{"download_location":"/downloads","add_paused":False}])
     def status(self):
         if self.name=="qbittorrent":
             return {x["hash"].lower():{"progress":x["progress"],"downloaded":x["downloaded"],"left":x["amount_left"]} for x in json.loads(self.req("/api/v2/torrents/info"))}
@@ -205,8 +205,12 @@ def render(args):
         v["transmission"]["additional_config"]=[]
     t=p.with_name("rdte-synthetic-values.yaml");t.write_text(yaml.safe_dump(v))
     # Vendor command is source rendering only; preserve its exit and pinned SHA.
-    result=subprocess.run([sys.executable,".github/scripts/ci.py","--app",args.client,"--train","community","--test-file",t.name,"--render-only=True","--skip-metadata"],cwd=root,timeout=360)
-    if result.returncode: raise RuntimeError("vendor renderer failed")
+    command("docker","network","create","--internal","--subnet","172.30.251.0/24","--gateway",GW,LAB)
+    try:
+        result=subprocess.run([sys.executable,".github/scripts/ci.py","--app",args.client,"--train","community","--test-file",t.name,"--render-only=True","--skip-metadata"],cwd=root,timeout=360)
+        if result.returncode: raise RuntimeError("vendor renderer failed")
+    finally:
+        command("docker","network","rm",LAB,check=False)
     rendered=d/"templates/rendered/docker-compose.yaml"
     model=json.loads(command("docker","compose","-f",str(rendered),"config","--format","json").stdout)
     s=model["services"][args.client]
@@ -215,7 +219,7 @@ def render(args):
     report={"catalog_ref":REF,"source_template_git_blob":command("git","-C",str(root),"hash-object",str(d/"templates/docker-compose.yaml")).stdout.strip(),
             "image":s["image"],"rendered_networks":s.get("networks",{}),"network_definitions":model.get("networks",{}),
             "normalized_compose_sha256":hashlib.sha256(json.dumps(model,sort_keys=True).encode()).hexdigest(),
-            "catalog_native_lifecycle":False}
+            "catalog_native_lifecycle":False,"validator_image_identity":json.loads(command("docker","image","inspect","--format","{{json .RepoDigests}}","ghcr.io/truenas/apps_validation:slim").stdout)}
     write_json(Path(args.out),report)
     write_json(Path(args.compose),model)
 
@@ -332,7 +336,18 @@ def trial(name,profile,source,work,rep,row):
         assert row["duplicate_job_no_growth"]
         path=downloads/good_name;publish=work/"published";publish.mkdir()
         target=publish/good_name
-        os.link(path,target)
+        row["seed_owner"]={"uid":path.stat().st_uid,"gid":path.stat().st_gid,"importer_uid":os.getuid()}
+        try:
+            os.link(path,target)
+            row["link_authority"]="runner_identity"
+        except PermissionError:
+            # Keep Linux protected_hardlinks intact; an isolated, explicitly authorized
+            # import directory and source owner are the least-privilege comparator.
+            st=path.stat()
+            row["runner_hardlink_denied"]=True
+            command("sudo","chown",f"{st.st_uid}:{st.st_gid}",str(publish))
+            command("sudo","setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(path),str(target))
+            row["link_authority"]="source_owner"
         inode=target.stat().st_ino
         # A re-delivered completion only verifies already-published bytes.
         assert target.exists() and hashlib.sha256(target.read_bytes()).hexdigest()==DIGEST
@@ -373,6 +388,7 @@ def run(args):
                 row["disposition"]="SCREENING_FAILED_OR_BLOCKED"
                 row["error_type"]=type(e).__name__
                 if isinstance(e,RuntimeError): row["safe_error"]=str(e)
+                if isinstance(e,OSError): row["errno"]=e.errno
             row["wall_seconds"]=round(time.monotonic()-start,3)
             write_json(out,report)
     finally:
