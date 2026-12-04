@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Public-only native Samba credential vs live-tree withdrawal experiment."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+os.umask(0o077)
+os.environ["LC_ALL"] = "C.UTF-8"
+ARM = sys.argv[1]
+OUT = Path(sys.argv[2])
+assert ARM in ("disable-only", "disable-and-fence")
+assert os.geteuid() == 0
+OUT.parent.mkdir(parents=True, exist_ok=True)
+receipt = {"schema": 1, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "native Samba, loopback-only synthetic same-share users"}
+def run(*args, data=None, check=True, timeout=15):
+    p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
+    if check and p.returncode:
+        raise RuntimeError("command failed: " + args[0])
+    return p
+
+def await_true(fn, seconds=12):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = fn()
+        if result:
+            return result
+        time.sleep(0.15)
+    raise AssertionError("bounded observation not established")
+
+def process_alive(pid):
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+def retire_server(p):
+    if process_alive(p.pid):
+        os.killpg(p.pid, signal.SIGTERM)
+    try:
+        p.wait(timeout=5)
+    except sp.TimeoutExpired:
+        pass
+    until = time.monotonic() + 5
+    while process_alive(p.pid) and time.monotonic() < until:
+        time.sleep(.1)
+    if process_alive(p.pid):
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait(timeout=5)
+        return False
+    return True
+
+def trial(i):
+    rec = {"repeat": i, "checks": {}, "cleanup": False, "result": "FAIL"}
+    receipt["repetitions"].append(rec)
+    w = Path(tempfile.mkdtemp(prefix="smb-revoke-"))
+    users = []
+    clients = []
+    server = None
+    logs = []
+    phase = "prepare"
+    try:
+        w.chmod(0o755)
+        for d in ("private", "state", "cache", "lock", "pid", "rpc", "data"):
+            (w/d).mkdir(mode=0o755 if d == "data" else 0o700)
+        names = ["fr" + secrets.token_hex(5), "fs" + secrets.token_hex(5)]
+        a, b = names
+        marker = secrets.token_hex(32).encode() + b"\n"
+        (w/"data"/"marker").write_bytes(marker)
+        (w/"data"/"marker").chmod(0o644)
+        digest = hashlib.sha256(marker).hexdigest()
+        cfg = w/"smb.conf"
+        cfg.write_text(f"""[global]
+server role = standalone server
+security = user
+passdb backend = tdbsam:{w}/private/passdb.tdb
+private dir = {w}/private
+state directory = {w}/state
+cache directory = {w}/cache
+lock directory = {w}/lock
+pid directory = {w}/pid
+ncalrpc dir = {w}/rpc
+log file = {w}/smb.log
+interfaces = 127.0.0.1
+bind interfaces only = yes
+smb ports = 1445
+server min protocol = SMB3_00
+server smb encrypt = required
+map to guest = Never
+load printers = no
+disable spoolss = yes
+usershare max shares = 0
+[fixture]
+path = {w}/data
+valid users = {a} {b}
+read only = yes
+durable handles = no
+""")
+        run("testparm", "-s", str(cfg))
+        for role, name in zip(("a", "b"), names):
+            assert run("getent", "passwd", name, check=False).returncode == 2
+            assert run("getent", "group", name, check=False).returncode == 2
+            run("useradd", "-U", "-M", "-s", "/usr/sbin/nologin", name)
+            users.append(name)
+            password = secrets.token_hex(24)
+            run("smbpasswd", "-s", "-c", str(cfg), "-a", name, data=password+"\n"+password+"\n")
+            (w/(role+".auth")).write_text(f"username = {name}\npassword = {password}\n")
+            del password
+
+        def args(role):
+            return ["smbclient", "//127.0.0.1/fixture", "-p", "1445", "-t", "4", "-A", str(w/(role+".auth")), "--client-protection=encrypt", "-m", "SMB3"]
+        def fresh(role, cmd):
+            return run(*args(role), "-c", cmd, check=False)
+        def census():
+            raw = run("smbstatus", "-s", str(cfg), "--json").stdout
+            data = json.loads(raw)
+            sessions, trees = data["sessions"], data["tcons"]
+            assert isinstance(sessions, dict) and isinstance(trees, dict)
+            out = {}
+            for role, name in zip(("a", "b"), names):
+                ss = [s for s in sessions.values() if s.get("username") == name]
+                ids = {str(s["session_id"]) for s in ss}
+                tt = [t for t in trees.values() if t.get("service") == "fixture" and str(t["session_id"]) in ids]
+                # exact server-side tree/session relation and encrypted share
+                for t in tt:
+                    s = next(s for s in ss if str(s["session_id"]) == str(t["session_id"]))
+                    assert t["server_id"] == s["server_id"]
+                    assert t["encryption"]["degree"] == "full"
+                out[role] = {"sessions": len(ss), "trees": len(tt),
+                             "identity": [(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt]}
+            return out
+        def count(c):
+            return {r: {"sessions": c[r]["sessions"], "trees": c[r]["trees"]} for r in ("a","b")}
+        def send(p, cmd):
+            p.stdin.write(cmd+"\n")
+            p.stdin.flush()
+        def valid_file(path):
+            return path.is_file() and path.read_bytes() == marker
+        def read_live(p, dest):
+            send(p, f"get marker {dest}")
+            await_true(lambda: valid_file(dest))
+        def open_live(role):
+            log = (w/(role+".log")).open("w")
+            logs.append(log)
+            p = sp.Popen(args(role), stdin=sp.PIPE, stdout=log, stderr=log, text=True)
+            clients.append(p)
+            read_live(p, w/(role+"-initial"))
+            return p
+        def quit_live(p):
+            if p.poll() is None:
+                try:
+                    send(p, "quit")
+                except BrokenPipeError:
+                    pass
+            if p.stdin and not p.stdin.closed:
+                p.stdin.close()
+            p.wait(timeout=12)
+
+        phase = "native_server_start"
+        slog = (w/"server.log").open("w")
+        logs.append(slog)
+        server = sp.Popen(["smbd","-F","--no-process-group","-s",str(cfg)], stdout=slog, stderr=slog, start_new_session=True)
+        await_true(lambda: fresh("a","ls").returncode == 0, 20)
+        phase = "baseline_two_live_trees"
+        pa, pb = open_live("a"), open_live("b")
+        before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 for r in ("a","b")) else None)(census()))
+        rec["checks"]["baseline"] = count(before)
+        phase = "disable_account"
+        run("smbpasswd", "-c", str(cfg), "-d", a)
+        flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", a).stdout
+        assert re.search(r"Account Flags:\s*\[[^]]*D", flags)
+        denied = fresh("a", "ls")
+        assert denied.returncode != 0 and re.search(r"NT_STATUS_(ACCOUNT_DISABLED|LOGON_FAILURE|ACCESS_DENIED)", denied.stdout+denied.stderr)
+        rec["checks"]["fresh_disabled_principal_denied"] = True
+        # The decisive negative control: a login disable need not retire an existing tree.
+        phase = "existing_tree_after_account_disable"
+        read_live(pa, w/"a-disabled")
+        read_live(pb, w/"b-disabled")
+        after_disable = census()
+        assert all(after_disable[r]["identity"] == before[r]["identity"] for r in ("a","b"))
+        rec["checks"]["old_tree_still_reads_after_disable"] = True
+        rec["checks"]["after_disable"] = count(after_disable)
+
+        if ARM == "disable-and-fence":
+            phase = "withdraw_share_acl_and_close_denied"
+            new_cfg = cfg.read_text().replace(f"valid users = {a} {b}",f"valid users = {b}")
+            assert new_cfg != cfg.read_text()
+            next_cfg = w/"next.conf"
+            next_cfg.write_text(new_cfg)
+            run("testparm","-s",str(next_cfg))
+            os.replace(next_cfg, cfg)
+            run("smbcontrol","-s",str(cfg),"smbd","reload-config")
+            run("smbcontrol","-s",str(cfg),"smbd","close-denied-share","fixture")
+            after = await_true(lambda: (lambda c: c if c["a"]["trees"] == 0 and c["b"]["identity"] == before["b"]["identity"] else None)(census()))
+            rec["checks"]["after_fence_before_client_quit"] = count(after)
+            phase = "old_tree_denial_and_same_share_sibling"
+            dest = w/"a-fenced"
+            if pa.poll() is None:
+                try:
+                    send(pa, f"get marker {dest}")
+                except BrokenPipeError:
+                    pass
+            quit_live(pa)
+            log = (w/"a.log").read_text(errors="replace")
+            assert not valid_file(dest)
+            status = re.search(r"NT_STATUS_(NETWORK_NAME_DELETED|BAD_NETWORK_NAME|ACCESS_DENIED|CONNECTION_DISCONNECTED|USER_SESSION_DELETED|INVALID_HANDLE|CONNECTION_RESET|CONNECTION_ABORTED)", log)
+            # Do not call generic exit or missing output a protocol denial.
+            assert status is not None
+            rec["checks"]["old_tree_explicit_denial"] = status.group(0)
+            read_live(pb, w/"b-fenced")
+            assert fresh("b", f"get marker {w/'b-fresh'}").returncode == 0
+            assert valid_file(w/"b-fresh")
+            final = await_true(lambda: (lambda c: c if c["b"]["identity"] == before["b"]["identity"] and c["a"]["trees"] == 0 else None)(census()))
+            rec["checks"]["same_sibling_tree_and_fresh_access"] = True
+            rec["checks"]["after_client_probe"] = count(final)
+        else:
+            phase = "disable_only_control"
+            read_live(pa, w/"a-control")
+            read_live(pb, w/"b-control")
+            control = census()
+            assert all(control[r]["identity"] == before[r]["identity"] for r in ("a","b"))
+            rec["checks"]["no_fence_old_tree_survives"] = True
+
+        phase = "retire_clients_and_verify_bytes"
+        for p in clients:
+            quit_live(p)
+        gone = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 0 and c[r]["sessions"] == 0 for r in ("a","b")) else None)(census()))
+        rec["checks"]["after_client_retirement"] = count(gone)
+        assert hashlib.sha256((w/"data"/"marker").read_bytes()).hexdigest() == digest
+        rec["checks"]["synthetic_bytes_preserved"] = True
+        rec["result"] = "PASS"
+    except Exception as e:
+        rec["failure"] = {"phase": phase, "category": type(e).__name__}
+    finally:
+        clean = True
+        for p in clients:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+                    clean = False
+        if server is not None:
+            clean = retire_server(server) and clean
+        for log in logs:
+            log.close()
+        for u in users:
+            if run("userdel",u,check=False).returncode:
+                clean = False
+            if run("getent","group",u,check=False).returncode == 0:
+                clean = run("groupdel",u,check=False).returncode == 0 and clean
+            clean = (run("getent","passwd",u,check=False).returncode == 2 and
+                     run("getent","group",u,check=False).returncode == 2 and clean)
+        shutil.rmtree(w)
+        rec["cleanup"] = clean and not w.exists()
+        if not rec["cleanup"]:
+            rec["result"] = "FAIL"
+    return rec["result"] == "PASS"
+
+try:
+    run("ip","link","set","lo","up")
+    links = json.loads(run("ip","-j","link","show").stdout)
+    assert [x["ifname"] for x in links] == ["lo"]
+    receipt["isolated_loopback_only"] = True
+    receipt["samba_version"] = run("smbd","--version").stdout.strip()
+    receipt["kernel"] = run("uname","-r").stdout.strip()
+    # Independent fresh passdb, user accounts, sessions and marker bytes on each repeat.
+    results = [trial(i) for i in range(1,3)]
+    receipt["result"] = "PASS" if all(results) else "FAIL"
+finally:
+    OUT.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
+    OUT.chmod(0o644)
+    print(json.dumps(receipt,sort_keys=True))
+sys.exit(0 if receipt.get("result") == "PASS" else 1)
