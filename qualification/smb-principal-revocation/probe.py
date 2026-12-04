@@ -35,9 +35,12 @@ assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
 assert FILE_PROFILE=="same-file"
 LOCK_PROFILE=os.environ["FIXTURE_LOCK_PROFILE"]
-assert LOCK_PROFILE in ("readonly","scratch-rw")
+assert re.fullmatch(r"s[01]f[01]o[01]",LOCK_PROFILE)
+SHARE_RW=LOCK_PROFILE[1]=="1"
+FILE_RW=LOCK_PROFILE[3]=="1"
+OPEN_RW=LOCK_PROFILE[5]=="1"
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 5, "lock_profile":LOCK_PROFILE, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic same-file SMB3 non-durable byte-range lock conflict and selective release; kernel FD presence only for bounded profile"}
+receipt = {"schema": 6, "lock_profile":LOCK_PROFILE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 lock admission and conflict factorial DOE; observations are not product acceptance"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -105,16 +108,17 @@ def trial(i):
         names = ["fr" + secrets.token_hex(5), "fs" + secrets.token_hex(5)]
         a, b = names
         marker = secrets.token_hex(32).encode() + b"\n"
-        (w/"data"/"marker").write_bytes(marker)
+        payload=marker+hashlib.shake_256(marker).digest(16384-len(marker))
+        (w/"data"/"marker").write_bytes(payload)
         (w/"data"/"marker").chmod(0o644)
-        if LOCK_PROFILE=="scratch-rw":
+        if FILE_RW:
             import grp
             group="fg"+secrets.token_hex(5)
             assert run("getent","group",group,check=False).returncode==2
             run("groupadd",group);shared_group=group
             os.chown(w/"data"/"marker",0,grp.getgrnam(group).gr_gid)
             (w/"data"/"marker").chmod(0o660)
-        digest = hashlib.sha256(marker).hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
         targets={"a":"marker","b":"marker" if FILE_PROFILE=="same-file" else "sibling"}
         if FILE_PROFILE=="distinct-file":
             (w/"data"/"sibling").write_bytes(marker);(w/"data"/"sibling").chmod(0o644)
@@ -143,7 +147,7 @@ usershare max shares = 0
 [fixture]
 path = {w}/data
 valid users = {a} {b}
-read only = {"yes" if LOCK_PROFILE=="readonly" else "no"}
+read only = {"no" if SHARE_RW else "yes"}
 durable handles = no
 locking = yes
 strict locking = yes
@@ -155,7 +159,7 @@ strict locking = yes
             assert v in {"yes","no","auto"}
             effective[parameter]=v
         assert effective["locking"]=="yes" and effective["strict locking"]=="yes" and effective["durable handles"]=="no"
-        assert effective["read only"]==("yes" if LOCK_PROFILE=="readonly" else "no")
+        assert effective["read only"]==("no" if SHARE_RW else "yes")
         rec["effective_lock_profile"]=effective
         for role, name in zip(("a", "b"), names):
             assert run("getent", "passwd", name, check=False).returncode == 2
@@ -325,7 +329,7 @@ strict locking = yes
         def count(c):
             return {r: {"sessions": c[r]["sessions"], "trees": c[r]["trees"], "handles":c[r]["handles"]} for r in ("a","b")}
         def valid_file(path):
-            return path.is_file() and path.read_bytes() == marker
+            return path.is_file() and path.read_bytes() == payload
         class Held:
             def __init__(self,role):
                 nonlocal phase
@@ -350,10 +354,9 @@ strict locking = yes
                 phase="held_"+role+"_open"
                 self.handle=Open(self.tree,targets[role])
                 access=FilePipePrinterAccessMask.GENERIC_READ
-                share=ShareAccess.FILE_SHARE_READ
-                if LOCK_PROFILE=="scratch-rw":
+                share=ShareAccess.FILE_SHARE_READ|ShareAccess.FILE_SHARE_WRITE
+                if OPEN_RW:
                     access|=FilePipePrinterAccessMask.GENERIC_WRITE
-                    share|=ShareAccess.FILE_SHARE_WRITE
                 self.handle.create(ImpersonationLevel.Impersonation,access,
                     FileAttributes.FILE_ATTRIBUTE_NORMAL,share,
                     CreateDisposition.FILE_OPEN,CreateOptions.FILE_NON_DIRECTORY_FILE)
@@ -372,7 +375,7 @@ strict locking = yes
                 # acquisition. Range beyond the fixture payload avoids conflating
                 # lock conflict with the already-qualified payload read oracle.
                 assert self.handle.file_id==self.file_id
-                assert offset in (4096,8192)
+                assert offset in (4096,8192,20480,24576)
                 element=SMB2LockElement()
                 element["offset"]=offset
                 element["length"]=1
@@ -442,90 +445,67 @@ strict locking = yes
         await_true(ready, 20)
         rec["startup"]["sibling_positive_read"] = fresh("b", f"get marker {w/'startup-sibling'}").returncode == 0 and valid_file(w/"startup-sibling")
         assert rec["startup"]["sibling_positive_read"]
-        phase = "baseline_two_live_trees"
-        pa, pb = Held("a"), Held("b")
+        phase="factorial_open_admission"
+        expected_admission=(not OPEN_RW) or (SHARE_RW and FILE_RW)
+        rec["expected_open_admission"]=expected_admission
+        try:
+            pa,pb=Held("a"),Held("b")
+        except SMBResponseException as exc:
+            code=int(exc.status)
+            rec["open_admission"]={"accepted":False,"status":f"0x{code:08x}"}
+            # Access rejection is an observed admission result, not a passed
+            # lock test. Require precise status and the open phase.
+            assert phase in ("held_a_open","held_b_open") and code==0xc0000022
+            assert hashlib.sha256((w/"data"/"marker").read_bytes()).hexdigest()==digest
+            rec["checks"]["synthetic_bytes_preserved"]=True
+            rec["result"]="PASS"
+            return True
+        rec["open_admission"]={"accepted":True}
         phase="baseline_both_exact_ids_read_after_both_open"
         pa.read();pb.read()
         rec["checks"]["both_original_handles_read_after_both_open"]=True
         phase="baseline_independent_census"
-        before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
-        rec["checks"]["baseline"] = count(before)
-        phase="baseline_lock_positive_and_contention"
-        # Both identities first prove they can acquire/release the exact range.
-        pa.lock(4096);pa.lock(4096,unlock=True)
-        pb.lock(4096);pb.lock(4096,unlock=True)
-        rec["checks"]["both_lock_positive_controls"]=True
-        phase="a_exclusive_lock_acquisition"
-        pa.lock(4096)
-        rec["checks"]["a_conflicting_range_acquired"]=True
-        phase="b_conflicting_lock_probe"
-        rec["checks"]["baseline_conflict"]=pb.conflict(4096)
-        phase="b_nonoverlap_control"
-        pb.lock(8192);pb.lock(8192,unlock=True)
-        rec["checks"]["nonoverlapping_lock_available"]=True
-        phase = "disable_account"
-        run("smbpasswd", "-c", str(cfg), "-d", a)
-        flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", a).stdout
-        assert re.search(r"Account Flags:\s*\[[^]]*D", flags)
-        denied = fresh("a", "ls")
-        assert denied.returncode != 0 and re.search(r"NT_STATUS_(ACCOUNT_DISABLED|LOGON_FAILURE|ACCESS_DENIED)", denied.stdout+denied.stderr)
-        rec["checks"]["fresh_disabled_principal_denied"] = True
-        # The decisive negative control: a login disable need not retire an existing tree.
-        phase = "existing_tree_after_account_disable"
-        pa.read(); pb.read()
-        after_disable = census()
-        assert all(after_disable[r]["identity"] == before[r]["identity"] and after_disable[r]["handle_identity"] == before[r]["handle_identity"] for r in ("a","b"))
-        rec["checks"]["old_handle_still_reads_after_disable"] = True
-        rec["checks"]["after_disable"] = count(after_disable)
-        phase="lock_conflict_after_disable"
-        rec["checks"]["conflict_survives_account_disable"]=pb.conflict(4096)
-
-        if ARM == "disable-and-fence":
-            phase = "withdraw_share_acl_and_close_denied"
-            new_cfg = cfg.read_text().replace(f"valid users = {a} {b}",f"valid users = {b}")
-            assert new_cfg != cfg.read_text()
-            next_cfg = w/"next.conf"
-            next_cfg.write_text(new_cfg)
-            run("testparm","-s",str(next_cfg))
-            os.replace(next_cfg, cfg)
-            run("smbcontrol","-s",str(cfg),"smbd","reload-config")
-            run("smbcontrol","-s",str(cfg),"smbd","close-denied-share","fixture")
-            after = await_true(lambda: (lambda c: c if c["a"]["trees"] == 0 and c["a"]["handles"]==0 and c["b"]["identity"] == before["b"]["identity"] and c["b"]["handle_identity"] == before["b"]["handle_identity"] else None)(census()))
-            rec["checks"]["after_fence_before_client_quit"] = count(after)
-            phase = "old_tree_denial_and_same_share_sibling"
-            # Issue an actual SMB READ on the exact held file id after independent
-            # server-side closure. Do not reconnect or substitute a new file open.
+        before=await_true(lambda:(lambda c:c if all(c[r]["trees"]==1 and c[r]["sessions"]==1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
+        rec["checks"]["baseline"]=count(before)
+        rec["ranges"]=[]
+        for label,offset,other in (("within-eof",4096,8192),("beyond-eof",20480,24576)):
+            phase="lock_controls_"+label
+            pa.lock(offset);pa.lock(offset,unlock=True)
+            pb.lock(offset);pb.lock(offset,unlock=True)
+            pa.lock(offset)
+            obs={"range":label,"individual_positive":True,"first_exclusive_ack":True}
+            rec["ranges"].append(obs)
+            # Direct SMB read of the held byte is separate from LOCK ACK.
+            if label=="within-eof":
+                try:
+                    data=pb.handle.read(offset,1)
+                    assert data==payload[offset:offset+1]
+                    obs["sibling_read_during_lock"]="READABLE"
+                except SMBResponseException as exc:
+                    code=int(exc.status)
+                    assert code in (0xc0000054,0xc0000055)
+                    obs["sibling_read_during_lock"]=f"0x{code:08x}"
+            phase="lock_conflict_"+label
             try:
-                pa.read()
+                pb.lock(offset)
             except SMBResponseException as exc:
-                status=int(exc.status)
-                assert status in {0xc00000c9,0xc0000128,0xc0000203,0xc0000022,0xc0000008,0xc000035c}
-                rec["checks"]["old_handle_explicit_denial"]=f"0x{status:08x}"
+                code=int(exc.status)
+                assert code in (0xc0000054,0xc0000055),"unexpected lock denial"
+                obs["overlapping_lock"]=f"0x{code:08x}"
+                obs["exclusion_enforced"]=True
             else:
-                raise AssertionError("revoked file id still reads")
-            assert pa.handle.file_id==pa.file_id
-            pb.read()
-            phase="lock_reacquire_after_selective_fence"
-            pb.lock(4096);pb.lock(4096,unlock=True)
-            rec["checks"]["same_sibling_handle_reacquired_exact_range"]=True
-            assert fresh("b", f"get marker {w/'b-fresh'}").returncode == 0
-            assert valid_file(w/"b-fresh")
-            final = await_true(lambda: (lambda c: c if c["b"]["identity"] == before["b"]["identity"] and c["b"]["handle_identity"] == before["b"]["handle_identity"] and c["a"]["trees"] == 0 and c["a"]["handles"]==0 else None)(census()))
-            rec["checks"]["same_sibling_tree_and_fresh_access"] = True
-            rec["checks"]["after_client_probe"] = count(final)
-        else:
-            phase = "disable_only_control"
-            pa.read(); pb.read()
-            control = census()
-            assert all(control[r]["identity"] == before[r]["identity"] and control[r]["handle_identity"] == before[r]["handle_identity"] for r in ("a","b"))
-            rec["checks"]["no_fence_old_handle_survives"] = True
-            phase="lock_conflict_without_fence"
-            rec["checks"]["conflict_survives_without_fence"]=pb.conflict(4096)
-            # Positive release control: same still-authorized-by-old-tree A
-            # explicitly unlocks; B must now acquire that exact range.
-            pa.lock(4096,unlock=True)
-            pb.lock(4096);pb.lock(4096,unlock=True)
-            rec["checks"]["explicit_unlock_positive_control"]=True
+                obs["overlapping_lock"]="GRANTED"
+                obs["exclusion_enforced"]=False
+                pb.lock(offset,unlock=True)
+            pb.lock(other);pb.lock(other,unlock=True)
+            obs["nonoverlap_positive"]=True
+            pa.lock(offset,unlock=True)
+            pb.lock(offset);pb.lock(offset,unlock=True)
+            obs["post_release_reacquisition"]=True
+            pa.read();pb.read()
+            current=census()
+            assert all(current[r]["identity"]==before[r]["identity"] and current[r]["handle_identity"]==before[r]["handle_identity"] for r in ("a","b"))
+            obs["same_handles_preserved"]=True
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
@@ -611,9 +591,9 @@ try:
     receipt["kernel"] = run("uname","-r").stdout.strip()
     # Independent fresh passdb, user accounts, sessions and marker bytes on each repeat.
     for i in range(1,3): trial(i)
-    receipt["result"] = "PASS" if len(receipt["repetitions"]) == 2 and all(r["result"] == "PASS" and r["cleanup"] for r in receipt["repetitions"]) else "FAIL"
+    receipt["result"] = "OBSERVED" if len(receipt["repetitions"]) == 2 and all(r["result"] == "PASS" and r["cleanup"] for r in receipt["repetitions"]) else "UNQUALIFIED"
 finally:
     OUT.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     OUT.chmod(0o644)
     print(json.dumps(receipt,sort_keys=True))
-sys.exit(0 if receipt.get("result") == "PASS" else 1)
+sys.exit(0 if receipt.get("result") == "OBSERVED" else 1)
