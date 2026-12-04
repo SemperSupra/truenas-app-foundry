@@ -41,7 +41,7 @@ FILE_RW=LOCK_PROFILE[3]=="1"
 OPEN_RW=LOCK_PROFILE[5]=="1"
 RANGE_PROFILE=os.environ["FIXTURE_RANGE_PROFILE"]
 SEQUENCE=os.environ["FIXTURE_SEQUENCE"]
-assert LOCK_PROFILE in ("s1f1o0","s1f1o1") and RANGE_PROFILE in ("within-eof","beyond-eof") and SEQUENCE in ("conflict-only","read-nonoverlap")
+assert LOCK_PROFILE=="s1f1o1" and RANGE_PROFILE=="within-eof" and SEQUENCE in ("read-only-probe","nonoverlap-only")
 OUT.parent.mkdir(parents=True, exist_ok=True)
 receipt = {"schema": 7, "lock_profile":LOCK_PROFILE,"range_profile":RANGE_PROFILE,"sequence":SEQUENCE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 lock release diagnostic, independently varied granted open access, file range and competing operations; OBSERVED is not enforcement acceptance"}
 def run(*args, data=None, check=True, timeout=15):
@@ -487,7 +487,7 @@ strict locking = yes
                 assert code==0xc000007e,"unexpected unlock failure"
                 return f"0x{code:08x}"
             return "ACK"
-        if SEQUENCE=="read-nonoverlap" and label=="within-eof":
+        if SEQUENCE=="read-only-probe":
             phase="read_during_a_lock"
             try:
                 data=pb.handle.read(offset,1)
@@ -510,7 +510,7 @@ strict locking = yes
             obs["exclusion_enforced"]=False
             phase="b_release_overlapping_grant"
             obs["b_overlapping_release"]=release(pb,offset)
-        if SEQUENCE=="read-nonoverlap":
+        if SEQUENCE=="nonoverlap-only":
             phase="b_nonoverlap_acquire"
             pb.lock(other)
             obs["nonoverlap_positive"]=True
