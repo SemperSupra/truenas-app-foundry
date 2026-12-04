@@ -1,4 +1,4 @@
-name: Public Debian SMB lock admission and contention DOE
+name: Public Debian SMB lock factor isolation DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-admission-contention-doe-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-factor-isolation-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -18,19 +18,35 @@ jobs:
           - arm: disable-only
             profile: corrected
             file: same-file
-            lock_profile: readonly
-          - arm: disable-and-fence
-            profile: corrected
-            file: same-file
-            lock_profile: readonly
+            lock_profile: s0f0o0
           - arm: disable-only
             profile: corrected
             file: same-file
-            lock_profile: scratch-rw
-          - arm: disable-and-fence
+            lock_profile: s0f0o1
+          - arm: disable-only
             profile: corrected
             file: same-file
-            lock_profile: scratch-rw
+            lock_profile: s0f1o0
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s0f1o1
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f0o0
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f0o1
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o0
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o1
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -42,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 92b40c0859621e5ea9ee23d4f89d3ddb5e005226
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = ec05c11516fb175853a290086d76a4b79d3a89cf
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -65,7 +81,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-lock-admission-${{ matrix.lock_profile }}-${{ matrix.arm }}
+          name: smb-lock-factors-${{ matrix.lock_profile }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
