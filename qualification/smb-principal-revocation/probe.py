@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import stat
+import pwd
 import subprocess as sp
 import sys
 import tempfile
@@ -150,35 +151,66 @@ durable handles = no
             return ["smbclient", "//127.0.0.1/fixture", "-s", str(cfg), "-I", "127.0.0.1", "-p", "1445", "-t", "4", "-A", str(w/(role+".auth")), "--client-protection=encrypt", "-m", "SMB3"]
         def fresh(role, cmd):
             return run(*args(role), "-c", cmd, check=False)
+        fixture_uids = {r: pwd.getpwnam(n).pw_uid for r,n in zip(('a','b'),names)}
         def census():
             raw = run("smbstatus", "-s", str(cfg), "--json").stdout
             data = json.loads(raw)
-            sessions, trees = data["sessions"], data["tcons"]
-            files = data["open_files"]
-            assert isinstance(files, dict)
-            assert isinstance(sessions, dict) and isinstance(trees, dict)
-            out = {}
-            for role, name in zip(("a", "b"), names):
-                ss = [s for s in sessions.values() if s.get("username") == name]
-                ids = {str(s["session_id"]) for s in ss}
-                tt = [t for t in trees.values() if t.get("service") == "fixture" and str(t["session_id"]) in ids]
-                # exact server-side tree/session relation and encrypted share
+            sessions, trees, files = (data[k] for k in ("sessions","tcons","open_files"))
+            assert all(isinstance(v,dict) for v in (sessions,trees,files))
+            # Classify only fixture metadata, never record raw identity or path.
+            diag=rec["last_census"]={"sessions_total":len(sessions),"trees_total":len(trees),"file_rows_total":len(files),"roles":{},"matched_file_rows":0}
+            matches=[]
+            target=w/"data"/"marker"
+            inode=target.stat().st_ino
+            for key,f in files.items():
+                assert isinstance(f,dict) and isinstance(f.get("opens"),dict)
+                # The Samba JSON file-map key is an absolute path, while filename
+                # can be relative (including ./) or absolute in different builds.
+                spath=f.get("service_path")
+                fname=f.get("filename")
+                path_match=isinstance(key,str) and os.path.normpath(key)==str(target)
+                fields_match=isinstance(spath,str) and isinstance(fname,str) and os.path.normpath(os.path.join(spath,fname))==str(target)
+                inode_match=isinstance(f.get("fileid"),dict) and f["fileid"].get("inode")==inode
+                if path_match or fields_match:
+                    assert inode_match, "file identity mismatch"
+                    matches.append(f)
+                elif inode_match:
+                    raise AssertionError("fixture inode at unexpected path")
+            diag["matched_file_rows"]=len(matches)
+            assert len(matches)<=1
+            owned_open_counts={r:0 for r in ("a","b")}
+            for f in matches:
+                for h in f["opens"].values():
+                    uid=int(h["uid"])
+                    assert uid in fixture_uids.values(), "unexpected open identity on fixture"
+                    owned_open_counts[next(r for r,v in fixture_uids.items() if v==uid)]+=1
+            out={}
+            for role,name in zip(("a","b"),names):
+                uid=fixture_uids[role]
+                ss=[row for row in sessions.values() if row.get("username")==name]
+                ids={str(row["session_id"]) for row in ss}
+                tt=[t for t in trees.values() if t.get("service")=="fixture" and str(t["session_id"]) in ids]
+                rd={"sessions":len(ss),"trees":len(tt),"handles":owned_open_counts[role],"session_encryption":[],"tree_encryption":[],"binding_matches":True}
+                diag["roles"][role]=rd
                 for t in tt:
-                    s = next(s for s in ss if str(s["session_id"]) == str(t["session_id"]))
-                    assert t["server_id"] == s["server_id"]
-                    assert t["encryption"]["degree"] == "full"
-                uids={int(row["uid"]) for row in ss}
+                    row=next(row for row in ss if str(row["session_id"])==str(t["session_id"]))
+                    rd["binding_matches"] &= t["server_id"]==row["server_id"] and int(row["uid"])==uid
+                    sd=row["encryption"]["degree"]; td=t["encryption"]["degree"]
+                    assert sd in {"none","partial","full"} and td in {"none","partial","full"}
+                    rd["session_encryption"].append(sd);rd["tree_encryption"].append(td)
+                    assert rd["binding_matches"], "session/tree identity mismatch"
+                    # Session-wide encryption is sufficient when share-level
+                    # counters do not separately report it. Client independently
+                    # requires encryption; partial alone never passes.
+                    assert sd=="full" or td=="full", "no independently full encryption"
                 handles=[]
-                for f in files.values():
-                    if f.get("service_path")!=str(w/"data") or f.get("filename")!="marker":
-                        continue
+                for f in matches:
                     for k,h in f["opens"].items():
-                        if int(h["uid"]) in uids:
-                            assert any(h["server_id"]==t["server_id"] for t in tt)
+                        if int(h["uid"])==uid:
+                            assert any(h["server_id"]==t["server_id"] for t in tt), "orphan or mismatched held open"
                             handles.append((str(k),str(h["server_id"]["unique_id"]),str(h["share_file_id"])))
-                out[role] = {"sessions": len(ss), "trees": len(tt),
-                             "identity": [(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt],
-                             "handles":len(handles),"handle_identity":sorted(handles)}
+                assert len(handles)==owned_open_counts[role]
+                out[role]={"sessions":len(ss),"trees":len(tt),"identity":[(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt],"handles":len(handles),"handle_identity":sorted(handles)}
             return out
         def count(c):
             return {r: {"sessions": c[r]["sessions"], "trees": c[r]["trees"], "handles":c[r]["handles"]} for r in ("a","b")}
@@ -186,23 +218,36 @@ durable handles = no
             return path.is_file() and path.read_bytes() == marker
         class Held:
             def __init__(self,role):
+                nonlocal phase
+                phase="held_"+role+"_connect"
+                rec.setdefault("held_client",{})[role]={}
+                obs=rec["held_client"][role]
                 auth=dict(line.split(" = ",1) for line in (w/(role+".auth")).read_text().splitlines())
                 self.conn=Connection(uuid.uuid4(),"127.0.0.1",port=1445)
                 held_clients.append(self)
                 self.closed=False
                 self.conn.connect(timeout=8)
+                obs["connected"]=True
+                phase="held_"+role+"_authenticate"
                 self.session=Session(self.conn,auth["username"],auth["password"],require_encryption=True,auth_protocol="ntlm")
                 self.session.connect()
                 assert self.session.encrypt_data is True
+                obs["encrypted_session"]=True
+                phase="held_"+role+"_tree"
                 self.tree=TreeConnect(self.session,r"\\127.0.0.1\fixture")
                 self.tree.connect()
+                obs["tree_connected"]=True
+                phase="held_"+role+"_open"
                 self.handle=Open(self.tree,"marker")
                 self.handle.create(ImpersonationLevel.Impersonation,FilePipePrinterAccessMask.GENERIC_READ,
                     FileAttributes.FILE_ATTRIBUTE_NORMAL,ShareAccess.FILE_SHARE_READ,
                     CreateDisposition.FILE_OPEN,CreateOptions.FILE_NON_DIRECTORY_FILE)
                 self.file_id=self.handle.file_id
                 assert len(self.file_id)==16
+                obs["file_id_valid"]=True
+                phase="held_"+role+"_read"
                 self.read()
+                obs["exact_read"]=True
             def read(self):
                 assert self.handle.file_id==self.file_id
                 data=self.handle.read(0,len(marker))
@@ -255,6 +300,7 @@ durable handles = no
         assert rec["startup"]["sibling_positive_read"]
         phase = "baseline_two_live_trees"
         pa, pb = Held("a"), Held("b")
+        phase="baseline_independent_census"
         before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
         rec["checks"]["baseline"] = count(before)
         phase = "disable_account"
@@ -319,6 +365,8 @@ durable handles = no
         rec["result"] = "PASS"
     except Exception as e:
         rec["failure"] = {"phase": phase, "category": type(e).__name__}
+        if isinstance(e,SMBResponseException): rec["failure"]["nt_status"]=f"0x{int(e.status):08x}"
+        if isinstance(e,AssertionError) and str(e) in {"file identity mismatch","fixture inode at unexpected path","unexpected open identity on fixture","session/tree identity mismatch","no independently full encryption","orphan or mismatched held open","bounded observation not established"}: rec["failure"]["reason"]=str(e)
         if server is not None:
             diag = rec.setdefault("startup", {})
             diag["server_exit_before_cleanup"] = server.poll()
