@@ -377,7 +377,7 @@ def trial(name,profile,source,work,rep,row):
             st=path.stat()
             row["runner_hardlink_denied"]=True
             command("sudo","chown",f"{st.st_uid}:{st.st_gid}",str(publish))
-            command("sudo","setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(path),str(target))
+            command("sudo","setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(path.relative_to(work)),str(target.relative_to(work)),cwd=work)
             row["link_authority"]="source_owner"
         inode=target.stat().st_ino
         # A re-delivered completion only verifies already-published bytes.
