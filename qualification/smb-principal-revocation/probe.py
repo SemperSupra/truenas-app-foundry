@@ -9,6 +9,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -20,8 +21,10 @@ ARM = sys.argv[1]
 OUT = Path(sys.argv[2])
 assert ARM in ("disable-only", "disable-and-fence")
 assert os.geteuid() == 0
+PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
+assert PROFILE in ("masked-control", "corrected")
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 1, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "native Samba, loopback-only synthetic same-share users"}
+receipt = {"schema": 2, "share_mode": PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "native Samba, loopback-only synthetic same-share users"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -73,6 +76,17 @@ def trial(i):
         w.chmod(0o755)
         for d in ("private", "state", "cache", "lock", "pid", "rpc", "data"):
             (w/d).mkdir(mode=0o755 if d == "data" else 0o700)
+        # A requested mode is masked by umask: only this public synthetic share
+        # directory gets the explicit read/traverse permission in the treatment.
+        # All private/state/auth material stays under the restrictive default.
+        before_mode = stat.S_IMODE((w/"data").stat().st_mode)
+        assert before_mode == 0o700
+        if PROFILE == "corrected":
+            (w/"data").chmod(0o755)
+        actual_mode = stat.S_IMODE((w/"data").stat().st_mode)
+        assert actual_mode == (0o755 if PROFILE == "corrected" else 0o700)
+        assert stat.S_IMODE((w/"private").stat().st_mode) == 0o700
+        rec["permissions"] = {"requested": "0755", "masked": format(before_mode,"04o"), "effective": format(actual_mode,"04o"), "profile": PROFILE}
         names = ["fr" + secrets.token_hex(5), "fs" + secrets.token_hex(5)]
         a, b = names
         marker = secrets.token_hex(32).encode() + b"\n"
@@ -118,6 +132,11 @@ durable handles = no
             del password
             flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", name).stdout
             assert re.search(r"Account Flags:\s*\[[^]]*U", flags) and not re.search(r"Account Flags:\s*\[[^]]*D", flags)
+            posix = run("runuser","-u",name,"--","sha256sum",str(w/"data"/"marker"),check=False)
+            ok = posix.returncode == 0 and posix.stdout.split()[0] == digest
+            rec["permissions"][role+"_posix_exact_read"] = ok
+            assert ok == (PROFILE == "corrected")
+            assert stat.S_IMODE((w/(role+".auth")).stat().st_mode) == 0o600
 
         def args(role):
             return ["smbclient", "//127.0.0.1/fixture", "-s", str(cfg), "-I", "127.0.0.1", "-p", "1445", "-t", "4", "-A", str(w/(role+".auth")), "--client-protection=encrypt", "-m", "SMB3"]
@@ -190,9 +209,22 @@ durable handles = no
             diag = rec["startup"]
             diag["attempts"] += 1
             diag["last_client_exit"] = q.returncode
+            transcript = (q.stdout+q.stderr).lower()
+            diag["last_denial_stage"] = next((name for name,token in (("session_setup","session setup failed"),("tree_connect","tree connect failed"),("file_open","opening remote file")) if token in transcript), "unclassified")
             diag["last_nt_status"] = sorted(set(re.findall(r"NT_STATUS_[A-Z0-9_]+", q.stdout+q.stderr)))[:12]
             diag["positive_read"] = q.returncode == 0 and valid_file(w/"startup-read")
             return diag["positive_read"]
+        if PROFILE == "masked-control":
+            # Single-variable negative control: the correct synthetic user is
+            # denied by filesystem traversal, not by changed credential policy.
+            assert not ready()
+            assert rec["startup"]["last_client_exit"] != 0
+            assert "NT_STATUS_ACCESS_DENIED" in rec["startup"]["last_nt_status"]
+            rec["checks"]["masked_directory_read_denied"] = True
+            rec["checks"]["synthetic_bytes_preserved"] = hashlib.sha256((w/"data"/"marker").read_bytes()).hexdigest() == digest
+            assert rec["checks"]["synthetic_bytes_preserved"]
+            rec["result"] = "PASS"
+            return True
         await_true(ready, 20)
         rec["startup"]["sibling_positive_read"] = fresh("b", f"get marker {w/'startup-sibling'}").returncode == 0 and valid_file(w/"startup-sibling")
         assert rec["startup"]["sibling_positive_read"]
@@ -329,8 +361,8 @@ try:
     receipt["samba_version"] = run("smbd","--version").stdout.strip()
     receipt["kernel"] = run("uname","-r").stdout.strip()
     # Independent fresh passdb, user accounts, sessions and marker bytes on each repeat.
-    results = [trial(i) for i in range(1,3)]
-    receipt["result"] = "PASS" if all(results) else "FAIL"
+    for i in range(1,3): trial(i)
+    receipt["result"] = "PASS" if len(receipt["repetitions"]) == 2 and all(r["result"] == "PASS" and r["cleanup"] for r in receipt["repetitions"]) else "FAIL"
 finally:
     OUT.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     OUT.chmod(0o644)
