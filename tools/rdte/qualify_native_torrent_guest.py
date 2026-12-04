@@ -15,13 +15,19 @@ import qualify_torrent_synthetic as lab
 VERSIONS={"qbittorrent":"1.4.25","transmission":"1.3.25","deluge":"1.3.19"}
 POOL="rdtepool"
 ROOT=Path("/mnt/rdtepool/rdte-synthetic-client-lab")
+RPC_METHODS=[]
 def rpc(method,*args,job=False,timeout=420):
-    c=["midclt","call"]
-    if job: c.append("-job")
-    c+=[method]+[json.dumps(x) for x in args]
-    p=subprocess.run(c,text=True,capture_output=True,timeout=timeout)
-    if p.returncode: raise RuntimeError(f"native {method} rejected ({p.returncode})")
-    return json.loads(p.stdout) if p.stdout.strip() else None
+    # Use the installed vendor client on the disposable guest's local Unix socket.
+    # midclt deliberately prints string results without JSON quoting.
+    from truenas_api_client import Client
+    try:
+        with Client(call_timeout=timeout) as c:
+            value=c.call(method,*args,job=job,timeout=timeout)
+        RPC_METHODS.append({"method":method,"job":job,"result_type":type(value).__name__})
+        return value
+    except Exception as e:
+        RPC_METHODS.append({"method":method,"job":job,"error_type":type(e).__name__})
+        raise RuntimeError(f"native {method} rejected: {type(e).__name__}") from None
 def query(name):
     rows=rpc("app.query", [["id","=",name]])
     return rows[0] if rows else None
@@ -113,7 +119,7 @@ def transfer(name,profile,app,work,row):
         target=dest/f.name
         st=f.stat()
         os.chown(dest,st.st_uid,st.st_gid)
-        lab.command("setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(f),str(target))
+        lab.command("setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(f.relative_to(work)),str(target.relative_to(work)),cwd=work)
         inode=target.stat().st_ino
         assert f.stat().st_ino==inode and f.stat().st_dev==target.stat().st_dev
         row["same_fs_link_seed_preserved"]=True
@@ -130,15 +136,22 @@ def transfer(name,profile,app,work,row):
     finally:
         for x in (peer,tracker): x.shutdown();x.server_close()
 def run():
-    report={"schema":"public-native-synthetic-client-screening/v1","target":"TrueNAS-25.10.7","native_app_lifecycle":True,
+    report={"schema":"public-native-synthetic-client-screening/v1","target":"TrueNAS-25.10.7","native_app_lifecycle":False,
             "actual_gateway":False,"ipv6_egress_qualified":False,"native_upgrade_qualified":False,"rows":[]}
     phase="preflight"
     try:
-        assert rpc("system.version")==report["target"]
+        phase="exact_guest_version"
+        version=rpc("system.version")
+        report["observed_version"]=version
+        if version!=report["target"]: raise RuntimeError("unexpected disposable guest version")
+        phase="fresh_guest_inventory"
         assert not ROOT.exists()
-        assert rpc("docker.config")["pool"] in (None,"",POOL)
-        rpc("docker.update",{"pool":POOL},job=True)
+        docker_cfg=rpc("docker.config")
+        assert docker_cfg["pool"] in (None,"",POOL)
+        phase="native_apps_pool_activation"
+        if docker_cfg["pool"]!=POOL: rpc("docker.update",{"pool":POOL},job=True)
         lab.wait(lambda:rpc("docker.status").get("status")=="RUNNING",180)
+        phase="fresh_app_inventory"
         assert not rpc("app.query"),"disposable app inventory not empty"
         phase="containment"
         # Guest-only fail-closed synthetic perimeter. Host registry/catalog
@@ -195,8 +208,10 @@ def run():
                 if not row["owned_app_absent"]:break
         report["all_rows_executed"]=len(report["rows"])==6
         report["all_rows_pass"]=report["all_rows_executed"] and all(x["disposition"]=="NATIVE_SCREENING_PASS" and x["owned_app_absent"] for x in report["rows"])
+        report["native_app_lifecycle"]=report["all_rows_pass"]
     except Exception as e:
         report["blocked_phase"]=phase;report["error_type"]=type(e).__name__
         if isinstance(e,RuntimeError):report["safe_error"]=str(e)
+    report["rpc_trace"]=RPC_METHODS
     print(json.dumps(report,indent=2,sort_keys=True))
 if __name__=="__main__":run()
