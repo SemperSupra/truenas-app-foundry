@@ -1,0 +1,88 @@
+name: Public three-audience torrent client interoperability
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-torrent-audiences.yml'
+      - 'tools/rdte/qualify_torrent_audiences.py'
+      - 'tools/rdte/qualify_shared_intent_reference.py'
+permissions:
+  contents: read
+jobs:
+  shared-intent-reference:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Actual SQLite concurrency and interruption reference
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/intent-receipt"
+          python3 tools/rdte/qualify_shared_intent_reference.py | tee "$RUNNER_TEMP/intent-receipt/reference.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shared-intent-reference
+          path: ${{ runner.temp }}/intent-receipt/*.json
+          retention-days: 7
+          if-no-files-found: warn
+  actual-audiences:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        client: [qbittorrent, transmission, deluge]
+        profile: [catalog-render, custom-compose]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.profile == 'catalog-render'
+        with:
+          repository: truenas/apps
+          ref: 320a75b19bbea728123bf710fff61ebce0943b59
+          path: upstream
+          persist-credentials: false
+      - name: Exact candidate preparation and browser tooling
+        env:
+          CLIENT: ${{ matrix.client }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/audience-receipt"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check PyYAML==6.0.2 playwright==1.51.0
+          "$RUNNER_TEMP/venv/bin/python" -m playwright install chromium
+          npm install --prefix "$RUNNER_TEMP/axe" --ignore-scripts --no-audit --no-fund axe-core@4.10.3
+          "$RUNNER_TEMP/venv/bin/python" -m py_compile tools/rdte/qualify_torrent_audiences.py
+          if [[ "$PROFILE" == catalog-render ]]; then
+            "$RUNNER_TEMP/venv/bin/python" tools/rdte/qualify_torrent_synthetic.py render --client "$CLIENT" --upstream upstream --compose "$RUNNER_TEMP/catalog-compose.json" --out "$RUNNER_TEMP/audience-receipt/render.json"
+          fi
+      - name: Native browser and separate automation and agent processes on same task
+        env:
+          CLIENT: ${{ matrix.client }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" tools/rdte/qualify_torrent_audiences.py run --client "$CLIENT" --profile "$PROFILE" --compose "$RUNNER_TEMP/catalog-compose.json" --work "$RUNNER_TEMP/audience-work" --out "$RUNNER_TEMP/audience-receipt" --axe "$RUNNER_TEMP/axe/node_modules/axe-core/axe.min.js" --reps 3
+      - name: Upload generated-only result and native screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audiences-${{ matrix.client }}-${{ matrix.profile }}
+          path: |
+            ${{ runner.temp }}/audience-receipt/*.json
+            ${{ runner.temp }}/audience-receipt/*.png
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Scope
+        if: always()
+        run: echo 'Native web interaction, reference CLI and typed agent process against same client, WCAG automated sample and mobile viewport only; no actual LLM, physical NAS, production roles, or product conformance claim.' >> "$GITHUB_STEP_SUMMARY"
