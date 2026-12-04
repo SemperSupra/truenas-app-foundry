@@ -144,10 +144,15 @@ class Client:
         return result.get("result")
     def connect(self):
         if self.name=="qbittorrent":
-            logs=command("docker","logs",self.cid,check=False).stdout
-            logs+=command("docker","logs",self.cid,check=False).stderr
+            raw=command("docker","logs",self.cid,check=False)
+            logs=raw.stdout+raw.stderr
             pw=re.findall(r"temporary password is provided for this session:\s*(\S+)",logs,re.I)
             if not pw: raise RuntimeError("temporary credential unavailable")
+            try:
+                self.req("/api/v2/app/version")
+            except urllib.error.HTTPError as e:
+                if e.code not in (401,403): raise
+            else: raise RuntimeError("unauthenticated API unexpectedly accessible")
             body=urllib.parse.urlencode({"username":"admin","password":pw[-1]}).encode()
             if self.req("/api/v2/auth/login",body,{"Content-Type":"application/x-www-form-urlencoded"}).strip()!=b"Ok.": raise RuntimeError("authentication rejected")
             return self.req("/api/v2/app/version").decode()
@@ -184,7 +189,7 @@ def wait(fn,timeout):
             v=fn()
             if v: return v
         except (OSError,RuntimeError,ValueError,KeyError,TypeError) as e:
-            error=type(e).__name__
+            error=str(e) if isinstance(e,RuntimeError) else type(e).__name__
         time.sleep(2)
     raise RuntimeError("bounded wait expired: "+str(error))
 
@@ -268,6 +273,27 @@ def compose_model(name,profile,source,work):
         assert s.get("network_mode")=="none" or set(s.get("networks",{}))=={LAB}
         for v in s.get("volumes",[]):
             assert "/var/run/docker.sock" not in str(v)
+    if name=="qbittorrent":
+        # Derive a secure test configuration from the exact pulled image, rather
+        # than accepting image-private-subnet authentication bypass defaults.
+        app=model["services"][name]
+        cfg=Path(next(v["source"] for v in app["volumes"] if v.get("target")=="/config"))
+        original=command("docker","run","--rm","--network","none","--entrypoint","/bin/cat",IMAGES[name],"/defaults/qBittorrent.conf").stdout
+        config=original
+        for key,value in ((r"WebUI\AuthSubnetWhitelistEnabled","false"),(r"WebUI\CSRFProtection","true"),(r"WebUI\HostHeaderValidation","true"),(r"WebUI\LocalHostAuth","true"),(r"WebUI\ServerDomains",CLIENT),(r"WebUI\Port","8081")):
+            pattern=r"(?m)^"+re.escape(key)+r"=.*$"
+            config,n=re.subn(pattern,lambda _:key+"="+value,config)
+            if n!=1: raise RuntimeError("qBittorrent config schema drift")
+        d=cfg/"qBittorrent";d.mkdir(parents=True,exist_ok=True)
+        p=d/"qBittorrent.conf";p.write_text(config)
+        command("sudo","chown","-R","568:568",str(cfg))
+        app.setdefault("environment",{})["QBT_CONFIRM_LEGAL_NOTICE"]="1"
+        write_json(work/"qbittorrent-image-default-receipt.json",{
+            "sha256":hashlib.sha256(original.encode()).hexdigest(),
+            "private_subnet_auth_bypass_default":r"WebUI\AuthSubnetWhitelistEnabled=true" in original,
+            "csrf_disabled_default":r"WebUI\CSRFProtection=false" in original,
+            "host_validation_disabled_default":r"WebUI\HostHeaderValidation=false" in original,
+            "fixture_config_hardened_before_start":True})
     return model,downloads
 
 def trial(name,profile,source,work,rep,row):
@@ -278,6 +304,7 @@ def trial(name,profile,source,work,rep,row):
     dc=["docker","compose","-p",project,"-f",str(cp)]
     good_name=f"synthetic-{rep}.bin";bad_name=f"unreachable-{rep}.bin"
     good,meta=fixture(good_name);bad,stale=fixture(bad_name)
+    if name=="qbittorrent": row["image_default_security"]=json.loads((work/"qbittorrent-image-default-receipt.json").read_text())
     row["fixture"]={"name":good_name,"infohash":good.hex(),"stale_infohash":bad.hex(),"payload_sha256":DIGEST,"size":SIZE,"piece_size":PIECE,"metainfo_sha256":hashlib.sha256(meta).hexdigest()}
     server=PeerServer((GW,16881),Peer);server.good=good;server.sent=0;server.lock=threading.Lock()
     tracker=http.server.ThreadingHTTPServer((GW,18080),Tracker);tracker.good=good;tracker.bad=bad;tracker.hits={};tracker.lock=threading.Lock()
@@ -301,6 +328,7 @@ def trial(name,profile,source,work,rep,row):
             return c,version,inspect
         c,version,ins=wait(connected,100)
         row["client_version"]=version;row["image_id"]=ins["Image"]
+        if name=="qbittorrent": row["unauthenticated_api_denied"]=True
         row["no_published_ports"]=True
         pid=str(ins["State"]["Pid"])
         routes=command("sudo","nsenter","--target",pid,"--net","ip","-4","route","show","default",check=False)
@@ -331,7 +359,10 @@ def trial(name,profile,source,work,rep,row):
                 row[case].update({"status":result,"tracker_announces":tracker.hits.get(bad,0),"elapsed_seconds":round(time.monotonic()-start,3)})
                 assert result and result["progress"]<1 and result["downloaded"]==0 and tracker.hits.get(bad,0)>0
                 row[case]["classification"]="TIMEOUT_UNVERIFIED"
-        before=set(c.status());c.add(meta);time.sleep(3)
+        before=set(c.status())
+        try: c.add(meta);row["duplicate_delivery_response"]="returned"
+        except RuntimeError: row["duplicate_delivery_response"]="rpc_rejected_reconcile"
+        time.sleep(3)
         row["duplicate_job_no_growth"]=set(c.status())==before and good.hex() in before
         assert row["duplicate_job_no_growth"]
         path=downloads/good_name;publish=work/"published";publish.mkdir()
