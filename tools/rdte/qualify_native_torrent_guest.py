@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Native disposable TrueNAS application screening; never use on a physical NAS."""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import socket
+import subprocess
+import threading
+import time
+import qualify_torrent_synthetic as lab
+
+VERSIONS={"qbittorrent":"1.4.25","transmission":"1.3.25","deluge":"1.3.19"}
+POOL="rdtepool"
+ROOT=Path("/mnt/rdtepool/rdte-synthetic-client-lab")
+def rpc(method,*args,job=False,timeout=420):
+    c=["midclt","call"]
+    if job: c.append("-job")
+    c+=[method]+[json.dumps(x) for x in args]
+    p=subprocess.run(c,text=True,capture_output=True,timeout=timeout)
+    if p.returncode: raise RuntimeError(f"native {method} rejected ({p.returncode})")
+    return json.loads(p.stdout) if p.stdout.strip() else None
+def query(name):
+    rows=rpc("app.query", [["id","=",name]])
+    return rows[0] if rows else None
+def app_running(name):
+    a=query(name)
+    return a if a and a["state"]=="RUNNING" else None
+def host_path(path,mount=None):
+    v={"type":"host_path","host_path_config":{"path":str(path),"acl_enable":False}}
+    if mount: v["mount_path"]=mount
+    return v
+def stock_values(name,fixture,work):
+    v=copy.deepcopy(fixture)
+    v.pop("ix_volumes",None)
+    v["resources"]["limits"]["memory"]=2048
+    v["network"]["host_network"]=False
+    v["network"]["networks"]=[{"name":lab.LAB,"containers":[{"name":name,"config":{"ipv4_address":lab.CLIENT,"gw_priority":1}}]}]
+    for k,item in v["network"].items():
+        if isinstance(item,dict) and "bind_mode" in item: item["bind_mode"]=""
+    v["storage"]["config"]=host_path(work/"config")
+    v["storage"]["additional_storage"]=[]
+    if name=="transmission":
+        v["transmission"]["additional_config"]=[]
+        v["transmission"]["additional_envs"]=[{"name":k,"value":x} for k,x in lab.TENV.items()]
+        v["storage"]["downloads_complete"]=host_path(work/"downloads","/downloads")
+        v["storage"]["enable_incomplete_dir"]=True
+        v["storage"]["mount_incomplete_as_separate_storage"]=False
+        v["storage"]["incomplete_dir_path"]="/downloads/incomplete"
+        v["storage"].pop("downloads_incomplete",None)
+    else:
+        v["storage"]["downloads"]=host_path(work/"downloads","/downloads" if name=="qbittorrent" else None)
+    return v
+def safe_container(name,app):
+    a=app_running(app)
+    if not a: return None
+    d=[x for x in a["active_workloads"]["container_details"] if x.get("service_name")==name and x.get("state")=="running"]
+    if len(d)!=1: return None
+    x=json.loads(lab.command("docker","inspect",d[0]["id"]).stdout)[0]
+    return a,x
+def observed(name,app,profile,row):
+    a,x=lab.wait(lambda:safe_container(name,app),100)
+    if a["custom_app"]!=(profile=="custom"): raise RuntimeError("native app realization kind mismatch")
+    if profile=="catalog" and a["version"]!=VERSIONS[name]: raise RuntimeError("native catalog revision drift")
+    row["actual_catalog_revision"]=a["version"]
+    row["container_image_ref"]=x["Config"]["Image"]
+    row["container_image_id"]=x["Image"]
+    row["actual_networks"]=sorted(x["NetworkSettings"]["Networks"])
+    row["published_ports"]=bool(x["HostConfig"]["PortBindings"])
+    row["host_network"]=x["HostConfig"]["NetworkMode"]=="host"
+    # The independent guest forwarding guard is already installed. No job is
+    # admitted to the synthetic peer until actual network and image readback agree.
+    if row["actual_networks"]!=[lab.LAB] or row["published_ports"] or row["host_network"]:
+        raise RuntimeError("native network not exclusively contained")
+    if x["Image"]!=lab.command("docker","image","inspect","--format","{{.Id}}",lab.IMAGES[name]).stdout.strip():
+        raise RuntimeError("native image identity mismatch")
+    addr=x["NetworkSettings"]["Networks"][lab.LAB]["IPAddress"]
+    if addr!=lab.CLIENT: raise RuntimeError("native static address mismatch")
+    row["network_readback_pass"]=True
+    c=lab.Client(name,x["Id"])
+    row["client_version"]=lab.wait(c.connect,75)
+    return c
+def transfer(name,profile,app,work,row):
+    good,meta=lab.fixture(app+".bin")
+    bad,stale=lab.fixture(app+"-unreachable.bin")
+    row["fixture"]={"infohash":good.hex(),"sha256":lab.DIGEST,"size":lab.SIZE}
+    peer=lab.PeerServer((lab.GW,16881),lab.Peer);peer.good=good;peer.sent=0;peer.lock=threading.Lock()
+    tracker=lab.http.server.ThreadingHTTPServer((lab.GW,18080),lab.Tracker);tracker.good=good;tracker.bad=bad;tracker.hits={};tracker.lock=threading.Lock()
+    for x in (peer,tracker): threading.Thread(target=x.serve_forever,daemon=True).start()
+    try:
+        lab.PORTS[name]={"qbittorrent":8081,"transmission":8080 if profile=="catalog" else 9091,"deluge":8112}[name]
+        c=observed(name,app,profile,row)
+        start=time.monotonic();c.add(meta)
+        p=lab.wait(lambda: (v if v and v["progress"]>=0.99999 and v["left"]==0 else None) if (v:=c.status().get(good.hex())) else None,120)
+        f=work/"downloads"/(app+".bin")
+        lab.wait(lambda:f.is_file() and f.stat().st_size==lab.SIZE,15)
+        assert hashlib.sha256(f.read_bytes()).hexdigest()==lab.DIGEST and peer.sent>=lab.SIZE and tracker.hits.get(good,0)>0
+        row["verified_transfer"]={"seconds":round(time.monotonic()-start,3),"status":p,"seed_bytes":peer.sent,"tracker_announces":tracker.hits.get(good,0)}
+        c.add(stale);lab.wait(lambda:c.status().get(bad.hex()),20);time.sleep(25)
+        b=c.status()[bad.hex()]
+        row["stale_advertisement_unverified"]=b["progress"]<1 and b["downloaded"]==0 and tracker.hits.get(bad,0)>0
+        assert row["stale_advertisement_unverified"]
+        before=set(c.status())
+        try:c.add(meta)
+        except RuntimeError:row["duplicate_rpc_rejected"]=True
+        time.sleep(2);assert set(c.status())==before
+        row["duplicate_no_growth"]=True
+        # Real ZFS filesystem handoff; preserve source and use the exact same
+        # owning UID instead of disabling protected hardlinks.
+        dest=work/"published";dest.mkdir()
+        target=dest/f.name
+        st=f.stat()
+        os.chown(dest,st.st_uid,st.st_gid)
+        lab.command("setpriv",f"--reuid={st.st_uid}",f"--regid={st.st_gid}","--clear-groups","ln",str(f),str(target))
+        inode=target.stat().st_ino
+        assert f.stat().st_ino==inode and f.stat().st_dev==target.stat().st_dev
+        row["same_fs_link_seed_preserved"]=True
+        rpc("app.stop",app,job=True)
+        lab.wait(lambda:query(app) and query(app)["state"]=="STOPPED",60)
+        rpc("app.start",app,job=True)
+        c=observed(name,app,profile,row);lab.wait(lambda:set(c.status())==before,60)
+        row["native_stop_start_preserved"]=True
+        rpc("app.redeploy",app,job=True)
+        c=observed(name,app,profile,row);lab.wait(lambda:set(c.status())==before,60)
+        assert hashlib.sha256(f.read_bytes()).hexdigest()==lab.DIGEST and target.stat().st_ino==inode
+        row["native_redeploy_preserved"]=True
+        row["native_upgrade"]="NOT_RUN_NO_PINNED_PRIOR_REVISION"
+    finally:
+        for x in (peer,tracker): x.shutdown();x.server_close()
+def run():
+    report={"schema":"public-native-synthetic-client-screening/v1","target":"TrueNAS-25.10.7","native_app_lifecycle":True,
+            "actual_gateway":False,"ipv6_egress_qualified":False,"native_upgrade_qualified":False,"rows":[]}
+    phase="preflight"
+    try:
+        assert rpc("system.version")==report["target"]
+        assert not ROOT.exists()
+        assert rpc("docker.config")["pool"] in (None,"",POOL)
+        rpc("docker.update",{"pool":POOL},job=True)
+        lab.wait(lambda:rpc("docker.status").get("status")=="RUNNING",180)
+        assert not rpc("app.query"),"disposable app inventory not empty"
+        phase="containment"
+        # Guest-only fail-closed synthetic perimeter. Host registry/catalog
+        # access is independent; forwarded container traffic is denied in both families.
+        guard="table inet rdte_synthetic_guard { chain forward { type filter hook forward priority -300; policy drop; } }\n"
+        for args in (["nft","-c","-f","-"],["nft","-f","-"]):
+            subprocess.run(args,input=guard,text=True,check=True,capture_output=True)
+        table=json.loads(lab.command("nft","-j","list","table","inet","rdte_synthetic_guard").stdout)
+        assert any(x.get("chain",{}).get("policy")=="drop" and x["chain"].get("hook")=="forward" for x in table["nftables"])
+        lab.command("docker","network","create","--internal","--subnet","172.30.251.0/24","--gateway",lab.GW,lab.LAB)
+        n=json.loads(lab.command("docker","network","inspect",lab.LAB).stdout)[0]
+        assert n["Internal"] and not n["EnableIPv6"]
+        report["guest_guard_verified"]=True
+        phase="catalog_sync"
+        try:
+            rpc("catalog.sync",job=True);report["catalog_sync"]="SUCCESS"
+        except RuntimeError:report["catalog_sync"]="FAILED_OR_UNAVAILABLE"
+        ROOT.mkdir()
+        fixtures=json.loads(Path("/tmp/rdte-native-catalog-values.json").read_text())
+        order=[(n,p) for n in VERSIONS for p in ("catalog","custom")]
+        random.Random(20261204).shuffle(order)
+        phase="native_workloads"
+        for name,profile in order:
+            app=f"rdte-{name}-{profile}";row={"client":name,"profile":profile,"app":app,"disposition":"NOT_RUN"};report["rows"].append(row)
+            start=time.monotonic()
+            work=ROOT/app;work.mkdir()
+            try:
+                assert query(app) is None
+                lab.command("docker","pull",lab.IMAGES[name],timeout=300)
+                model,downloads=lab.compose_model(name,"custom-compose",None,work)
+                # Same preseeded, owner-scoped fixture config/downloads in both arms.
+                if profile=="catalog":
+                    values=stock_values(name,fixtures[name],work)
+                    payload={"app_name":app,"catalog_app":name,"train":"community","version":VERSIONS[name],"custom_app":False,"values":values}
+                else:
+                    payload={"app_name":app,"custom_app":True,"custom_compose_config":model}
+                rpc("app.create",payload,job=True)
+                row["native_create_accepted"]=True
+                transfer(name,profile,app,work,row)
+                row["disposition"]="NATIVE_SCREENING_PASS"
+            except Exception as e:
+                row["disposition"]="NATIVE_SCREENING_FAILED_OR_BLOCKED";row["error_type"]=type(e).__name__
+                if isinstance(e,RuntimeError):row["safe_error"]=str(e)
+            finally:
+                # Exclusively owned app in the freshly verified empty disposable guest.
+                try:
+                    if query(app):
+                        rpc("app.delete",app,{"remove_images":False,"remove_ix_volumes":False},job=True)
+                    row["owned_app_absent"]=query(app) is None
+                except Exception:row["owned_app_absent"]=False
+                row["elapsed_seconds"]=round(time.monotonic()-start,3)
+                # A non-cleaned app may retain the fixed lab address. Stop rather
+                # than risk contaminating the next independent profile.
+                if not row["owned_app_absent"]:break
+        report["all_rows_executed"]=len(report["rows"])==6
+        report["all_rows_pass"]=report["all_rows_executed"] and all(x["disposition"]=="NATIVE_SCREENING_PASS" and x["owned_app_absent"] for x in report["rows"])
+    except Exception as e:
+        report["blocked_phase"]=phase;report["error_type"]=type(e).__name__
+        if isinstance(e,RuntimeError):report["safe_error"]=str(e)
+    print(json.dumps(report,indent=2,sort_keys=True))
+if __name__=="__main__":run()
