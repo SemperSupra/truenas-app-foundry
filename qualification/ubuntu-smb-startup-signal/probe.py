@@ -81,10 +81,26 @@ def startup_diagnostics(w):
             key=f"{call}:{err}:{area}"
             errors[key]=errors.get(key,0)+1
     return {"log_categories":{k:v for k,v in categories.items() if v},"syscall_error_classes":errors}
+def guard_private_run():
+    assert os.getpid()==1,"not private PID namespace init"
+    assert os.readlink("/proc/self/ns/mnt")!=os.environ["FDY_PARENT_MOUNT_NS"],"mount namespace not isolated"
+    dev=os.stat("/run").st_dev
+    assert dev!=int(os.environ["FDY_PARENT_RUN_DEV"]),"not newly mounted run filesystem"
+    expected=f"{os.major(dev)}:{os.minor(dev)}"
+    found=[]
+    for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines():
+        left,right=line.split(" - ",1)
+        fields=left.split();kind=right.split()[0]
+        if fields[4]=="/run" and fields[2]==expected:
+            found.append((fields[3],kind,fields[6:]))
+    assert len(found)==1 and found[0][0:2]==("/", "tmpfs"),"private run tmpfs identity not established"
+    assert not any(x.startswith("shared:") for x in found[0][2]),"run mount propagation not private"
+guard_private_run()
+print("PRIVATE_RUN_MOUNT_ADMISSION_PASS",flush=True)
 def runtime_contract():
     # The outer workflow mounts a private tmpfs over /run. Never remove a real
     # package runtime directory; both profiles must be in this identical mount.
-    assert run("findmnt","-n","-o","SOURCE,FSTYPE","--mountpoint","/run").stdout.split()==["fdy-samba-runtime","tmpfs"]
+    guard_private_run()
     p=pathlib.Path("/run/samba")
     if p.exists():
         assert p.is_dir() and not p.is_symlink()
@@ -236,7 +252,7 @@ durable handles = no
         shutil.rmtree(w)
         pth=pathlib.Path("/run/samba")
         if pth.exists():
-            assert run("findmnt","-n","-o","SOURCE,FSTYPE","--mountpoint","/run").stdout.split()==["fdy-samba-runtime","tmpfs"]
+            guard_private_run()
             assert pth.is_dir() and not pth.is_symlink()
             shutil.rmtree(pth)
         r["cleanup"]=clean and not w.exists() and not pth.exists()

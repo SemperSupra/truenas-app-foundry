@@ -1,4 +1,4 @@
-name: Public Ubuntu Samba runtime-directory prerequisite DOE
+name: Public Ubuntu Samba runtime-directory mount-admitted DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   startup:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-runtime-directory-doe-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-runtime-mount-admission-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/ubuntu-smb-startup-signal/probe.py)" = 4bee959fb62b5824b5aae034710342fb9cbb8b2d
+          test "$(git hash-object qualification/ubuntu-smb-startup-signal/probe.py)" = 3b6d9eddc83e7b274cd740fcbd2549c3f9148517
           python3 -m py_compile qualification/ubuntu-smb-startup-signal/probe.py
           sudo systemctl mask smbd.service nmbd.service winbind.service
           sudo apt-get update -qq
@@ -40,10 +40,12 @@ jobs:
           RUNTIME_PROFILE: ${{ matrix.runtime }}
         run: |
           set -euo pipefail
-          sudo --preserve-env=FIXTURE_SOURCE_SHA,GITHUB_ACTIONS,GITHUB_REPOSITORY,RUNTIME_PROFILE unshare --mount --net --pid --fork --mount-proc -- bash -euc '
+          export FDY_PARENT_MOUNT_NS="$(readlink /proc/self/ns/mnt)"
+          export FDY_PARENT_RUN_DEV="$(stat -c %d /run)"
+          sudo --preserve-env=FIXTURE_SOURCE_SHA,GITHUB_ACTIONS,GITHUB_REPOSITORY,RUNTIME_PROFILE,FDY_PARENT_MOUNT_NS,FDY_PARENT_RUN_DEV unshare --mount --net --pid --fork --mount-proc -- bash -euc '
             mount --make-rprivate /
             mount -t tmpfs -o mode=0755,nosuid,nodev,size=64m fdy-samba-runtime /run
-            test "$(findmnt -n -o SOURCE,FSTYPE --mountpoint /run)" = "fdy-samba-runtime tmpfs" || test "$(findmnt -n -o SOURCE --mountpoint /run)" = fdy-samba-runtime
+            echo PRIVATE_RUN_TMPFS_MOUNT_COMPLETED
             exec python3 qualification/ubuntu-smb-startup-signal/probe.py net-pid signal-trace "$1"
           ' _ "$RUNNER_TEMP/smb-startup.json"
       - name: Retain only bounded signal classification and fixture receipt
