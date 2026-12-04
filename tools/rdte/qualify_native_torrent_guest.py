@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Native disposable TrueNAS application screening; never use on a physical NAS."""
+import base64
 import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import re
+import secrets
 import socket
+import urllib.error
+import urllib.parse
 import subprocess
 import threading
 import time
@@ -16,6 +21,39 @@ VERSIONS={"qbittorrent":"1.4.25","transmission":"1.3.25","deluge":"1.3.19"}
 POOL="rdtepool"
 ROOT=Path("/mnt/rdtepool/rdte-synthetic-client-lab")
 RPC_METHODS=[]
+QBT_PASSWORDS={}
+def prepare_qbt(work,model):
+    # Apply the proven 5.3.1 R06 new WebUI settings group, instead of
+    # relying on migration of legacy image defaults. Guest-only credentials.
+    cfg=work/"config"/"qBittorrent"/"qBittorrent.conf"
+    original=cfg.read_text()
+    original=re.sub(r"(?m)^WebUI\\[^\n]*\n?","",original)
+    if re.search(r"(?m)^\[WebUI\]\s*$",original):raise RuntimeError("unexpected upstream configuration group")
+    pw=secrets.token_urlsafe(24)
+    salt=os.urandom(16)
+    enc=base64.b64encode(salt).decode()+":"+base64.b64encode(hashlib.pbkdf2_hmac("sha512",pw.encode(),salt,100000,64)).decode()
+    original+=("\n[WebUI]\nEnabled=true\nAddress=*\nPort=8081\nUsername=admin\n"
+               'Password_PBKDF2="@ByteArray('+enc+')"\n'
+               "\nAuthSubnetWhitelistEnabled=false\nLocalHostAuth=true\nCSRFProtection=true\nHostHeaderValidation=true\nServerDomains="+lab.CLIENT+
+               "\nSecureCookie=false\nUseUPnP=false\nClickjackingProtection=true\n")
+    cfg.write_text(original);cfg.chmod(0o600);os.chown(cfg,568,568)
+    return pw
+
+class NativeQbt(lab.Client):
+    def __init__(self,name,cid,app):
+        super().__init__(name,cid);self.app=app
+    def connect(self):
+        # A fresh unauthenticated session must fail every observation.
+        anon=lab.Client("qbittorrent",self.cid)
+        try:anon.req("/api/v2/app/version")
+        except urllib.error.HTTPError as e:
+            if e.code not in (401,403):raise
+        else:raise RuntimeError("unauthenticated native API unexpectedly accessible")
+        body=urllib.parse.urlencode({"username":"admin","password":QBT_PASSWORDS[self.app]}).encode()
+        self.req("/api/v2/auth/login",body,{"Content-Type":"application/x-www-form-urlencoded"})
+        version=self.req("/api/v2/app/version").decode().strip()
+        if not re.match(r"^v?5\.3\.1(?:$|[^0-9])",version):raise RuntimeError("protected version mismatch")
+        return version
 def rpc(method,*args,job=False,timeout=420):
     # Use the installed vendor client on the disposable guest's local Unix socket.
     # midclt deliberately prints string results without JSON quoting.
@@ -85,8 +123,9 @@ def observed(name,app,profile,row):
     addr=x["NetworkSettings"]["Networks"][lab.LAB]["IPAddress"]
     if addr!=lab.CLIENT: raise RuntimeError("native static address mismatch")
     row["network_readback_pass"]=True
-    c=lab.Client(name,x["Id"])
+    c=NativeQbt(name,x["Id"],app) if name=="qbittorrent" else lab.Client(name,x["Id"])
     row["client_version"]=lab.wait(c.connect,75)
+    if name=="qbittorrent":row["anonymous_denied_after_observe"]=True
     return c
 def transfer(name,profile,app,work,row):
     good,meta=lab.fixture(app+".bin")
@@ -210,6 +249,9 @@ def run():
                 assert query(app) is None
                 lab.command("docker","pull",lab.IMAGES[name],timeout=300)
                 model,downloads=lab.compose_model(name,"custom-compose",None,work)
+                if name=="qbittorrent":
+                    QBT_PASSWORDS[app]=prepare_qbt(work,model)
+                    row["hardened_source_defined_webui_group"]=True
                 # Same preseeded, owner-scoped fixture config/downloads in both arms.
                 if profile=="catalog":
                     values=stock_values(name,fixtures[name],work)
@@ -230,6 +272,7 @@ def run():
                         rpc("app.delete",app,{"remove_images":False,"remove_ix_volumes":False},job=True)
                     row["owned_app_absent"]=query(app) is None
                 except Exception:row["owned_app_absent"]=False
+                QBT_PASSWORDS.pop(app,None)
                 row["elapsed_seconds"]=round(time.monotonic()-start,3)
                 # A non-cleaned app may retain the fixed lab address. Stop rather
                 # than risk contaminating the next independent profile.
