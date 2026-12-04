@@ -1,0 +1,47 @@
+name: Public native SMB principal revocation DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/smb-principal-revocation/**'
+      - '.github/workflows/smb-principal-revocation.yml'
+permissions:
+  contents: read
+jobs:
+  principal:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-principal-revocation-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [disable-only, disable-and-fence]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify source and install distribution packages
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          python3 -m py_compile qualification/smb-principal-revocation/probe.py
+          sudo systemctl mask smbd.service nmbd.service winbind.service
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends samba smbclient iproute2
+      - name: Native loopback-only revocation and independent server census
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          ARM: ${{ matrix.arm }}
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=FIXTURE_SOURCE_SHA unshare --net -- python3 qualification/smb-principal-revocation/probe.py "$ARM" "$RUNNER_TEMP/smb-revocation-receipt.json"
+      - name: Retain bounded nonsecret experiment receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: smb-principal-${{ matrix.arm }}
+          path: ${{ runner.temp }}/smb-revocation-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
