@@ -11,17 +11,18 @@ mp=/run/fdy-native-mount
 key=/run/fdy-native-key
 wrong=/run/fdy-native-wrong
 owned=0
+mounted=0
 cleanup() {
   set +e
-  if mountpoint -q "$mp"; then umount "$mp"; fi
+  if [[ "$mounted" = 1 ]] && mountpoint -q "$mp"; then umount "$mp"; fi
   if [[ "$owned" = 1 && -e /dev/mapper/$mapper ]]; then cryptsetup close "$mapper"; fi
   rm -f "$key" "$wrong"
 }
 trap 'rc=$?; if [[ "$rc" != 0 ]]; then cleanup; printf "FOUNDRY_FIXTURE %s FAIL\n" "$nonce"; exit 0; fi' EXIT
 [[ -z "$(swapon --show --noheadings)" ]]
 [[ ! -e /dev/mapper/$mapper ]]
-! systemctl is-active --quiet smbd.service
-! mountpoint -q "$mp"
+if systemctl is-active --quiet smbd.service; then exit 1; fi
+if mountpoint -q "$mp"; then exit 1; fi
 mkdir -p "$mp"
 find_and_hash() {
   local name bytes sha path sum count=0
@@ -55,20 +56,22 @@ cryptsetup open --type luks2 --readonly --key-file "$key" "$data" "$mapper" >/de
 owned=1
 [[ "$(blockdev --getro "/dev/mapper/$mapper")" = 1 ]]
 mount -t ext4 -o ro,noload "/dev/mapper/$mapper" "$mp"
+mounted=1
 [[ "$(sha256sum "$mp/payload.txt" | cut -d' ' -f1)" = "$(printf 'public synthetic native retained storage\n' | sha256sum | cut -d' ' -f1)" ]]
 if touch "$mp/forbidden" 2>/dev/null; then exit 1; fi
 if dd if=/dev/zero of="/dev/mapper/$mapper" bs=512 count=1 conv=notrunc status=none 2>/dev/null; then exit 1; fi
 umount "$mp"
+mounted=0
 cryptsetup close "$mapper"
 owned=0
 rm -f "$key" "$wrong"
 [[ ! -e /dev/mapper/$mapper ]]
-! mountpoint -q "$mp"
+if mountpoint -q "$mp"; then exit 1; fi
 find_and_hash
 # A repeated marker is emitted only after all checks, closure and full-byte parity.
 while :; do
   [[ ! -e /dev/mapper/$mapper ]]
-  ! mountpoint -q "$mp"
+  if mountpoint -q "$mp"; then exit 1; fi
   printf 'FOUNDRY_FIXTURE %s %s RETAINED LOCKED\n' "$nonce" "$boot"
   sleep 5
 done
