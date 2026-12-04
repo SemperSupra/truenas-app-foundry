@@ -1,0 +1,62 @@
+name: Public synthetic torrent client screening
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-synthetic-torrent-clients.yml'
+      - 'tools/rdte/qualify_torrent_synthetic.py'
+permissions:
+  contents: read
+jobs:
+  screen:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        client: [qbittorrent, transmission, deluge]
+        profile: [catalog-render, custom-compose]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Pinned public catalog checkout
+        if: matrix.profile == 'catalog-render'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: truenas/apps
+          ref: 320a75b19bbea728123bf710fff61ebce0943b59
+          path: upstream
+          persist-credentials: false
+      - name: Render pinned official catalog candidate
+        if: matrix.profile == 'catalog-render'
+        env:
+          CLIENT: ${{ matrix.client }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipt"
+          python3 -m venv "$RUNNER_TEMP/render-venv"
+          "$RUNNER_TEMP/render-venv/bin/python" -m pip install --disable-pip-version-check PyYAML==6.0.2
+          "$RUNNER_TEMP/render-venv/bin/python" tools/rdte/qualify_torrent_synthetic.py render --client "$CLIENT" --upstream upstream --compose "$RUNNER_TEMP/catalog-compose.json" --out "$RUNNER_TEMP/receipt/render.json"
+      - name: Actual generated payload over isolated client network
+        env:
+          CLIENT: ${{ matrix.client }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipt"
+          python3 -m py_compile tools/rdte/qualify_torrent_synthetic.py
+          python3 tools/rdte/qualify_torrent_synthetic.py run --client "$CLIENT" --profile "$PROFILE" --compose "$RUNNER_TEMP/catalog-compose.json" --work "$RUNNER_TEMP/client-trials" --out "$RUNNER_TEMP/receipt/screening.json" --reps 3
+      - name: Retain sanitized result only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-${{ matrix.client }}-${{ matrix.profile }}
+          path: ${{ runner.temp }}/receipt/*.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Explicit evidence boundary
+        if: always()
+        run: echo 'Public synthetic IPv4 private metainfo, controlled peer/tracker, catalog render with lab containment overrides or custom Compose. Not native TrueNAS, actual VPN, DHT, IPv6, magnet metadata, native upgrade, or product promotion.' >> "$GITHUB_STEP_SUMMARY"
