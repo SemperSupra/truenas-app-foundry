@@ -32,6 +32,14 @@ def amu(a,work,row,peer,tracker,good,meta,bad,stale,cleanup):
     pw=secret()
     env={"NODE_ENV":"production","PORT":"4000","WEB_AUTH_ENABLED":"true","WEB_AUTH_ADMIN_USERNAME":"rdteadmin","WEB_AUTH_PASSWORD":pw,
          "TRUSTED_PROXY_ENABLED":"false","DEMO_MODE":"false","TRANSMISSION_ENABLED":"true","TRANSMISSION_HOST":lab.CLIENT,"TRANSMISSION_PORT":"9091","TRANSMISSION_USERNAME":"rdte","TRANSMISSION_PASSWORD":"synthetic-only-fixture","TRANSMISSION_PATH":"/transmission/rpc","QBITTORRENT_ENABLED":"false","DELUGE_ENABLED":"false","AMULE_ENABLED":"false","RTORRENT_ENABLED":"false","RUCIO_ENABLED":"false"}
+    # The exact upstream server starts HTTP in setup-only mode until
+    # firstRunCompleted is true. Pre-provision one authorized synthetic
+    # client in the documented persisted configuration, with auth enabled.
+    config={"version":"1.0","firstRunCompleted":True,
+            "server":{"host":"0.0.0.0","port":4000,"auth":{"enabled":True,"adminUsername":"rdteadmin","trustedProxy":{"enabled":False}}},
+            "clients":[{"id":"rdte-transmission","type":"transmission","source":"env","name":"Synthetic Transmission","enabled":True,"host":lab.CLIENT,"port":9091,"username":"rdte","useSsl":False,"path":"/transmission/rpc"}]}
+    cf=data/"config.json";cf.write_text(json.dumps(config));cf.chmod(0o600)
+    row["provisioned_first_run_completed"]=True
     ef=work/"fixture.env";ef.write_text("".join(k+"="+v+"\n" for k,v in env.items()));ef.chmod(0o600)
     args=["docker","run","-d","--name",name,"--network",lab.LAB,"--ip",AMU_IP,"--dns","127.0.0.1","--user",f"{os.getuid()}:{os.getgid()}","--cap-drop","ALL","--security-opt","no-new-privileges","--env-file",str(ef),"-v",str(data)+":/usr/src/app/server/data","-v",str(logs)+":/usr/src/app/server/logs",image]
     lab.command(*args,timeout=120)
@@ -44,6 +52,8 @@ def amu(a,work,row,peer,tracker,good,meta,bad,stale,cleanup):
     row["phase"]="service_admin_login"
     must(admin,"POST","/api/auth/login",{"username":"rdteadmin","password":pw})
     row["admin_login_verified"]=True
+    row["setup_status"]=must(admin,"GET","/api/config/status").get("firstRun")
+    if row["setup_status"] is not False:raise RuntimeError("native setup still incomplete")
     row["phase"]="native_rpc_differential"
     probe=r'''(async()=>{
       const out={};
