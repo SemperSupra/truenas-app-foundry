@@ -1,4 +1,4 @@
-name: Public Debian SMB byte-range lock revocation DOE
+name: Public Debian SMB lock admission and contention DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-byte-range-revocation-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-admission-contention-doe-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -18,9 +18,19 @@ jobs:
           - arm: disable-only
             profile: corrected
             file: same-file
+            lock_profile: readonly
           - arm: disable-and-fence
             profile: corrected
             file: same-file
+            lock_profile: readonly
+          - arm: disable-only
+            profile: corrected
+            file: same-file
+            lock_profile: scratch-rw
+          - arm: disable-and-fence
+            profile: corrected
+            file: same-file
+            lock_profile: scratch-rw
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -32,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 4cb68c9357e88c6f12c82c271f0a10b52aa9a7fd
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 92b40c0859621e5ea9ee23d4f89d3ddb5e005226
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -41,20 +51,21 @@ jobs:
           ARM: ${{ matrix.arm }}
           FIXTURE_SHARE_MODE: ${{ matrix.profile }}
           FIXTURE_FILE_PROFILE: ${{ matrix.file }}
+          FIXTURE_LOCK_PROFILE: ${{ matrix.lock_profile }}
         run: |
           set -euo pipefail
           mkdir -m 755 "$RUNNER_TEMP/smb-receipts"
           name="smb-revoke-$GITHUB_RUN_ID-$ARM-$FIXTURE_SHARE_MODE"
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
           docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --cap-add SYS_PTRACE --security-opt no-new-privileges \
-            -e FIXTURE_SOURCE_SHA -e FIXTURE_SHARE_MODE -e FIXTURE_FILE_PROFILE --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
+            -e FIXTURE_SOURCE_SHA -e FIXTURE_SHARE_MODE -e FIXTURE_FILE_PROFILE -e FIXTURE_LOCK_PROFILE --mount "type=bind,src=$RUNNER_TEMP/smb-receipts,dst=/receipt" \
             smb-revocation-fixture:"$GITHUB_RUN_ID" "$ARM" /receipt/smb-revocation-receipt.json
           test -z "$(docker ps -aq --filter "name=^/$name$")"
       - name: Retain bounded nonsecret experiment receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-byte-range-${{ matrix.arm }}
+          name: smb-lock-admission-${{ matrix.lock_profile }}-${{ matrix.arm }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
