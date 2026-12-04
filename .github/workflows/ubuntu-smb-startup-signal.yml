@@ -1,4 +1,4 @@
-name: Public Ubuntu Samba startup signal isolation DOE
+name: Public Ubuntu Samba initiating startup error DOE
 on:
   pull_request:
     paths:
@@ -8,14 +8,14 @@ permissions:
   contents: read
 jobs:
   startup:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-startup-signal-doe-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-startup-cause-20261204'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         profile: [net, net-pid]
-        trace: [untraced, signal-trace]
+        trace: [signal-trace]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,6 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$(git hash-object qualification/ubuntu-smb-startup-signal/probe.py)" = fbb91a1545f2a85289dcc14bac9e01ef58af0746
           python3 -m py_compile qualification/ubuntu-smb-startup-signal/probe.py
           sudo systemctl mask smbd.service nmbd.service winbind.service
           sudo apt-get update -qq
