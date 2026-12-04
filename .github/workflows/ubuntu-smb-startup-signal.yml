@@ -1,0 +1,54 @@
+name: Public Ubuntu Samba startup signal isolation DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/ubuntu-smb-startup-signal/**'
+      - '.github/workflows/ubuntu-smb-startup-signal.yml'
+permissions:
+  contents: read
+jobs:
+  startup:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/ubuntu-smb-startup-signal-doe-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [net, net-pid]
+        trace: [untraced, signal-trace]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and disposable standard Ubuntu runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          python3 -m py_compile qualification/ubuntu-smb-startup-signal/probe.py
+          sudo systemctl mask smbd.service nmbd.service winbind.service
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends samba smbclient iproute2 strace
+          for unit in smbd nmbd winbind; do
+            if systemctl is-active --quiet "$unit"; then exit 1; fi
+          done
+      - name: Run namespace and trace-factor startup diagnostic
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          PROFILE: ${{ matrix.profile }}
+          TRACE_MODE: ${{ matrix.trace }}
+        run: |
+          set -euo pipefail
+          args=(--net)
+          if [ "$PROFILE" = net-pid ]; then args+=(--pid --fork --mount-proc); fi
+          sudo --preserve-env=FIXTURE_SOURCE_SHA,GITHUB_ACTIONS,GITHUB_REPOSITORY unshare "${args[@]}" -- python3 qualification/ubuntu-smb-startup-signal/probe.py "$PROFILE" "$TRACE_MODE" "$RUNNER_TEMP/smb-startup.json"
+      - name: Retain only bounded signal classification and fixture receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: smb-startup-${{ matrix.profile }}-${{ matrix.trace }}
+          path: ${{ runner.temp }}/smb-startup.json
+          if-no-files-found: warn
+          retention-days: 7
