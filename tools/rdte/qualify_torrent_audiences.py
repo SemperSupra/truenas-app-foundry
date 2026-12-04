@@ -67,6 +67,16 @@ class Session(lab.Client):
         if not re.match(r"^v?5\.3\.1(?:$|[^0-9])",version):
             raise RuntimeError("protected version readback mismatch")
         return version
+    def add_paused(self,meta):
+        if self.name=="qbittorrent":
+            boundary="rdtePausedFixtureBoundary"
+            data=(f'--{boundary}\r\nContent-Disposition: form-data; name="torrents"; filename="fixture.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode()+meta+
+                  f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="savepath"\r\n\r\n/downloads\r\n--{boundary}\r\nContent-Disposition: form-data; name="stopped"\r\n\r\ntrue\r\n--{boundary}--\r\n'.encode())
+            return self.req("/api/v2/torrents/add",data,{"Content-Type":"multipart/form-data; boundary="+boundary})
+        enc=base64.b64encode(meta).decode()
+        if self.name=="transmission":
+            return self.jsonrpc("torrent_add",{"metainfo":enc,"download_dir":"/downloads","paused":True})
+        return self.jsonrpc("core.add_torrent_file_async",["fixture.torrent",enc,{"download_location":"/downloads","add_paused":True}])
     def raw(self):
         if self.name=="qbittorrent":
             return {x["hash"].lower():dict(x,paused=x["state"].startswith(("stopped","paused"))) for x in json.loads(self.req("/api/v2/torrents/info"))}
@@ -235,8 +245,10 @@ def run(a):
                     pw,key=qbt_config(model,work);os.environ["LAB_QBT_PASSWORD"]=pw;os.environ["LAB_QBT_KEY"]=key
                 cp=work/"compose.json";lab.write_json(cp,model)
                 dc=["docker","compose","-p","audience-"+str(rep),"-f",str(cp)]
-                # Tracker is present but no good peer listens until all resume
-                # requests have been attempted, so UI cannot race a fast completion.
+                # Start the controlled peer before announcing. Creating a paused
+                # task prevents pre-resume transfer without inducing peer backoff.
+                peer=lab.PeerServer((lab.GW,16881),lab.Peer);peer.good=TASK_HASH;peer.sent=0;peer.lock=threading.Lock()
+                threading.Thread(target=peer.serve_forever,daemon=True).start()
                 tracker=lab.http.server.ThreadingHTTPServer((lab.GW,18080),lab.Tracker)
                 tracker.good=TASK_HASH;tracker.bad=b"\x00"*20;tracker.hits={};tracker.lock=threading.Lock()
                 threading.Thread(target=tracker.serve_forever,daemon=True).start()
@@ -255,9 +267,11 @@ def run(a):
                 row["anonymous"]=anonymous_test(a.client,lab.PORTS[a.client],cid)
                 row["native_cli"]=native_cli(a.client,cid)
                 row["phase"]="stage_paused"
-                s.add(META);lab.wait(lambda:s.raw().get(HASH),35);s.action("pause",HASH)
+                s.add_paused(META);lab.wait(lambda:s.raw().get(HASH),35)
                 lab.wait(lambda:s.raw()[HASH]["paused"],30)
                 assert set(s.raw())=={HASH}
+                row["paused_creation_verified"]=True
+                assert peer.sent==0 and s.status()[HASH]["downloaded"]==0,"payload transferred before task release"
                 row["phase"]="browser"
                 base=s.base
                 with sync_playwright() as pw:
@@ -326,6 +340,8 @@ def run(a):
                         children.append(subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True))
                     lab.wait(lambda:all(p.exists() for p in ready),35)
                     row["all_machine_actors_ready"]=True
+                    assert peer.sent==0 and s.raw()[HASH]["paused"],"premature transfer or resume"
+                    row["pre_release_payload_bytes"]=peer.sent
                     try:
                         row["human_action_mode"]=start_ui(page,button,keys)
                     except Exception as e:
@@ -360,12 +376,14 @@ def run(a):
                     row["same_task_no_duplicate"]=set(s.raw())=={HASH}
                     row["resume_state_observed"]=not s.raw()[HASH]["paused"]
                     if not row["resume_state_observed"]:raise RuntimeError("shared resume did not converge")
-                    # The exact synthetic peer becomes reachable now.
-                    peer=lab.PeerServer((lab.GW,16881),lab.Peer);peer.good=TASK_HASH;peer.sent=0;peer.lock=threading.Lock()
-                    threading.Thread(target=peer.serve_forever,daemon=True).start()
                     row["phase"]="actual_transfer"
                     f=downloads/NAME
-                    lab.wait(lambda:f.is_file() and f.stat().st_size==lab.SIZE and hashlib.sha256(f.read_bytes()).hexdigest()==lab.DIGEST,120)
+                    try:
+                        lab.wait(lambda:f.is_file() and f.stat().st_size==lab.SIZE and hashlib.sha256(f.read_bytes()).hexdigest()==lab.DIGEST and s.status()[HASH]["left"]==0,120)
+                    finally:
+                        row["transfer_observation"]={"peer_bytes":peer.sent,"tracker_announces":tracker.hits.get(TASK_HASH,0),"observed_file_size":f.stat().st_size if f.is_file() else None}
+                        try:row["transfer_observation"]["client_status"]=s.status().get(HASH)
+                        except Exception:pass
                     row["verified_transfer"]=peer.sent>=lab.SIZE and tracker.hits.get(TASK_HASH,0)>0
                     row["actual_bytes_sent"]=peer.sent
                     row["automation_final"]=view(s)
