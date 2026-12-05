@@ -1,0 +1,48 @@
+name: Public confidential configuration and key approval DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/privacy-bootstrap/**'
+      - '.github/workflows/qualify-privacy-bootstrap.yml'
+permissions:
+  contents: read
+jobs:
+  privacy:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/privacy-sealed-bootstrap-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [TestConfidentialDescriptor, TestKeyApprovalBoundary]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run actual synthetic stdlib crypto and policy controls
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          FIXTURE_TEST: ${{ matrix.test }}
+          GO111MODULE: 'off'
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          mkdir "$RUNNER_TEMP/receipt"
+          go version | tee "$RUNNER_TEMP/receipt/toolchain.txt"
+          cd qualification/privacy-bootstrap
+          go test -v -race -count=2 -run "^$FIXTURE_TEST$" . | tee "$RUNNER_TEMP/receipt/test.txt"
+          go vet .
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: privacy-bootstrap-${{ matrix.test }}
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: warn
+          retention-days: 7
