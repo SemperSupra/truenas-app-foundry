@@ -1,4 +1,4 @@
-name: Public Debian SMB shared-worker session scope DOE
+name: Public Debian SMB cooperative retirement boundaries DOE
 on:
   pull_request:
     paths:
@@ -8,17 +8,17 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-shared-worker-session-scope-20261205'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-cooperative-retirement-boundaries-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arm: shared-worker-refuse
+          - arm: cooperative-transport-retirement
             profile: corrected
             file: distinct-file
-          - arm: cooperative-session-logoff
+          - arm: cooperative-session-retirement
             profile: corrected
             file: distinct-file
     steps:
@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 800ad3900c9341853b09e6da8858298b78827304
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = c6b0eb71d00bb5d6c16cfd844ab3e823354c6ab8
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -54,7 +54,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-shared-worker-${{ matrix.arm }}
+          name: smb-cooperative-retirement-${{ matrix.arm }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
