@@ -1,0 +1,62 @@
+name: Public native Hyper-V OCI VM realization
+on:
+  pull_request:
+    paths:
+      - 'qualification/portable-hyperv/**'
+      - '.github/workflows/qualify-portable-hyperv.yml'
+permissions:
+  contents: read
+  packages: read
+jobs:
+  native-hyperv:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-native-hyperv-20261205'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
+          path: .rdte-ghcr-producer
+          persist-credentials: false
+      - name: Admit exact source and native Hyper-V profile
+        shell: powershell
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:FIXTURE_SOURCE_SHA -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'source or runner' }
+          & qualification/portable-vm-oci/hyperv-preflight.ps1
+          $r=Get-Content -Raw "$env:RUNNER_TEMP/hyperv-preflight.json" | ConvertFrom-Json
+          if (-not $r.host_readback -or -not $r.vm_inventory_readback -or $r.vm_count -ne 0) { throw 'native Hyper-V not admitted' }
+          python -m py_compile qualification/portable-hyperv/prepare.py
+          if ($LASTEXITCODE -ne 0) { throw 'compile' }
+      - name: Install previously exercised QEMU conversion package
+        shell: pwsh
+        run: choco install qemu --version=2026.8.11 -y --no-progress
+      - name: Direct OCI digest consumer and VHDX target lowering
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:PYTHONPATH=$PWD.Path
+          python qualification/portable-hyperv/prepare.py "$env:RUNNER_TEMP/portable-hyperv" "$PWD/.rdte-ghcr-producer"
+          if ($LASTEXITCODE -ne 0) { throw 'prepare failed' }
+      - name: Actual native Generation 2 VM and retained synthetic media
+        shell: powershell
+        run: |
+          & qualification/portable-hyperv/native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'native fixture failed' }
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-hyperv-oci-receipts
+          path: |
+            ${{ runner.temp }}/hyperv-preflight.json
+            ${{ runner.temp }}/portable-hyperv/prepare.json
+            ${{ runner.temp }}/native-hyperv-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
