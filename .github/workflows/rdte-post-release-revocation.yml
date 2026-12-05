@@ -29,6 +29,7 @@ jobs:
           work="$(mktemp -d)"
           cat > "$work/trial.py" <<'PYFIXTURE'
           import contextlib
+          import errno
           import fcntl
           import hashlib
           import json
@@ -210,9 +211,17 @@ jobs:
               return opened
           
           @contextlib.contextmanager
-          def effect_lock():
+          def effect_lock(contention_label=None):
               with open(ROOT / "effect.lock", "a+b") as f:
-                  fcntl.flock(f, fcntl.LOCK_EX)
+                  if contention_label is None:
+                      fcntl.flock(f, fcntl.LOCK_EX)
+                  else:
+                      try:
+                          fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                      except BlockingIOError as exc:
+                          assert exc.errno == errno.EWOULDBLOCK
+                          marker(contention_label, "contended").write_text(str(exc.errno))
+                          fcntl.flock(f, fcntl.LOCK_EX)
                   yield
           
           def marker(label, suffix):
@@ -271,7 +280,7 @@ jobs:
           def revoke_worker():
               label = sys.stdin.readline().strip()
               marker(label, "waiting").touch()
-              with effect_lock():
+              with effect_lock(contention_label=label):
                   marker(label, "acquired").touch()
                   changed = rpc({"op":"revoke"})
                   assert changed["result"] == "POLICY"
@@ -402,7 +411,8 @@ jobs:
               wait_marker("dispatchfirst", "opened")
               payload_check()
               waiting = revoke("revoke2")
-              wait_marker("revoke2", "waiting")
+              wait_marker("revoke2", "contended")
+              assert marker("revoke2", "contended").read_text() == str(errno.EWOULDBLOCK)
               assert waiting.poll() is None and not marker("revoke2", "acquired").exists()
               assert rpc({"op":"status"})["rev"] == active_revision
               marker("dispatchfirst", "finish").touch()
@@ -414,7 +424,7 @@ jobs:
               ack_seq = max(e[0] for e in status["events"] if e[1] == "REVOKE_ACK")
               assert closed_seq < commit_seq < ack_seq and not status["active"]
               intact()
-              print("PASS dispatch-first ordering: revoker waits; independent close precedes revoke commit and revoke ACK; no completed effect is undone", flush=True)
+              print("PASS dispatch-first ordering: kernel LOCK_NB/EWOULDBLOCK contention observed before worker release; independent close precedes revoke commit and revoke ACK", flush=True)
           
               activate()
               persistent = issue()
