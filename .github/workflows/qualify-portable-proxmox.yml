@@ -1,0 +1,66 @@
+name: Public native Proxmox OCI VM qualification
+on:
+  pull_request:
+    paths:
+      - 'qualification/portable-proxmox/**'
+      - '.github/workflows/qualify-portable-proxmox.yml'
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: foundry-native-proxmox-heavyweight
+  cancel-in-progress: false
+jobs:
+  native-proxmox:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-proxmox-admission-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
+          path: .rdte-ghcr-producer
+          persist-credentials: false
+      - name: Admit exact source and disposable standard KVM runner
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          test "$(git hash-object qualification/native-vm-storage/prepare-registry.sh)" = 70d5314fb5d8c9af629d9d339fdcadc683829211
+          python3 -m py_compile qualification/portable-proxmox/{firstboot,run}.py
+          bash -n qualification/portable-proxmox/prepare.sh
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-utils qemu-system-x86 skopeo xorriso gnupg
+      - name: Consume exact immutable public GHCR release pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qualification/native-vm-storage/prepare-registry.sh "$RUNNER_TEMP/native-image" "$PWD/.rdte-ghcr-producer"
+      - name: Verify signed vendor ISO and prepare automated isolated fixture
+        run: bash qualification/portable-proxmox/prepare.sh
+      - name: Actual vendor PVE install and native owned VM import
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_RUN_ID,RUNNER_TEMP,RUNNER_ENVIRONMENT env LC_ALL=C python3 qualification/portable-proxmox/run.py "$RUNNER_TEMP/proxmox-fixture" "$RUNNER_TEMP/native-proxmox.json"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-proxmox-oci
+          path: ${{ runner.temp }}/native-proxmox.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Retire owned temporary installer and synthetic payload
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo -n rm -rf -- "$RUNNER_TEMP/proxmox-fixture" "$RUNNER_TEMP/native-image"
+          docker image rm "fdy-pve-assistant:$GITHUB_RUN_ID" >/dev/null 2>&1 || true
