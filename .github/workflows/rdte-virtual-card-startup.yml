@@ -1,0 +1,116 @@
+name: RDTE generic virtual card startup diagnosis
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-virtual-card-startup.yml'
+permissions:
+  contents: read
+jobs:
+  smartcard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install packaged virtual PCSC and ISO7816 emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pcscd vsmartcard-vpcd vsmartcard-vpicc python3-pyscard
+          dpkg-query -W pcscd vsmartcard-vpcd vsmartcard-vpicc python3-pyscard
+          set +e
+          /usr/bin/vicc --version
+          before=$?
+          set -e
+          echo "Baseline emulator version exit: $before"
+          sudo apt-get install -y --no-install-recommends python3-pycryptodome
+          dpkg-query -W python3-pycryptodome
+          /usr/bin/vicc --version
+      - name: Actual virtual reader connection APDU and removal
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/check.py" <<'PY'
+          import subprocess
+          import sys
+          import time
+          from smartcard.System import readers
+          from smartcard.Exceptions import CardConnectionException, NoCardException
+
+          def poll(fn, description):
+              for _ in range(60):
+                  try:
+                      value=fn()
+                      if value is not None: return value
+                  except (CardConnectionException,NoCardException):
+                      pass
+                  time.sleep(.15)
+              raise AssertionError(description)
+          def reader():
+              found=[r for r in readers() if "virtual" in str(r).lower()]
+              return found[0] if found else None
+          r=poll(reader,"virtual reader unavailable")
+          def connect():
+              c=r.createConnection()
+              c.connect()
+              return c
+          try:
+              c=connect()
+          except (CardConnectionException,NoCardException):
+              print("PASS virtual reader enumerated without card")
+          else:
+              c.disconnect()
+              raise AssertionError("unexpected card before emulator")
+          card=None
+          def insert():
+              global card
+              card=subprocess.Popen(["/usr/bin/vicc","-t","iso7816","-H","127.0.0.1","-P","35963"])
+              def inserted():
+                  if card.poll() is not None:
+                      raise AssertionError("emulator exited: "+str(card.returncode))
+                  return connect()
+              return poll(inserted,"card connection unavailable")
+          def remove():
+              global card
+              card.terminate();card.wait(timeout=5);card=None
+              def absent():
+                  try:
+                      c=connect();c.disconnect()
+                      return None
+                  except (CardConnectionException,NoCardException):
+                      return True
+              poll(absent,"removed card still available")
+          def examine(c):
+              atr=bytes(c.getATR());assert len(atr)>=2 and atr[0] in (0x3b,0x3f),atr
+              data,sw1,sw2=c.transmit([0x00,0xA4,0x00,0x0C,0x02,0x3F,0x00])
+              assert (sw1,sw2)==(0x90,0x00) or sw1==0x61,(sw1,sw2)
+              data,sw1,sw2=c.transmit([0x00,0xFF,0x00,0x00])
+              assert sw1==0x6d,(sw1,sw2)
+              c.disconnect()
+              return atr
+          try:
+              first=examine(insert())
+              print("PASS actual PCSC insertion, ATR, ISO7816 select and unsupported instruction refusal")
+              remove()
+              print("PASS virtual card removal observed")
+              second=examine(insert())
+              assert first==second
+              remove()
+              print("PASS fresh virtual card process reconnect and same profile ATR; not unique identity")
+              print("LIMITATION: generic ISO7816 transport, no PIV/CCID USB, PIN verification, certificate or hardware assurance")
+          finally:
+              if card is not None:
+                  card.terminate();card.wait(timeout=5)
+          PY
+          sudo systemctl stop pcscd.socket pcscd.service
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            pcscd --foreground --debug >"$1/pcsc.log" 2>&1 &
+            daemon=$!
+            trap "kill $daemon 2>/dev/null || true; wait $daemon 2>/dev/null || true" EXIT
+            if ! /usr/bin/python3 "$1/check.py"; then cat "$1/pcsc.log"; exit 1; fi
+          ' _ "$work"
