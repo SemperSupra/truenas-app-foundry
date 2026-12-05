@@ -64,7 +64,7 @@ def launch(a,work,index,cleanup,report):
         image=image_pin("alpine:3.23");token=secrets.token_urlsafe(32)
         fixture=work/"fixtures";fixture.mkdir();(fixture/"source.torrent").write_bytes(meta)
         p=fixture/"config.json"
-        p.write_text(json.dumps({"address":"0.0.0.0","port":9999,"username":"rdte","password":secret(),"apiToken":token,"mcpEnable":False,"storageDir":"/state","whiteDownloadDirs":["/downloads"],"downloadConfig":{"downloadDir":"/downloads","autoCategorize":False,"autoStartTasks":True,"maxRunning":2}}));p.chmod(0o600)
+        p.write_text(json.dumps({"address":"0.0.0.0","port":9999,"username":"rdte","password":secret(),"apiToken":token,"mcpEnable":False,"storageDir":"/state","whiteDownloadDirs":["/downloads","/downloads/a","/downloads/b"],"downloadConfig":{"downloadDir":"/downloads","autoCategorize":False,"autoStartTasks":True,"maxRunning":2}}));p.chmod(0o600)
         args+=["--user",f"{os.getuid()}:{os.getgid()}","--cap-drop","ALL","--read-only","--tmpfs","/tmp:rw,noexec,nosuid,size=64m","-e","HOME=/state","-v",str(binary)+":/opt/gopeed:ro","-v",str(fixture)+":/fixtures:ro","-v",str(cfg)+":/state","-v",str(downloads)+":/downloads","-w","/state","--entrypoint","/opt/gopeed",image,"-c","/fixtures/config.json"]
         port=9999
         lab.command(*args,timeout=120)
@@ -102,13 +102,23 @@ def one(a,work,row,cleanup):
     row["same_infohash"]=x["hash"]
     row["phase"]="first_acquisition"
     one=add(a,x,"a","domain-a")
-    lab.wait(lambda:valid(x,"a"),120)
+    row["first_add_receipt"]=one
+    def evidence(x,folder):
+        states=[]
+        try:
+            for t in items(a,x):
+                states.append({"id":str(t.get("id")),"status":t.get("status"),"path_matches":((t.get("meta") or {}).get("opts") or {}).get("path")=="/downloads/"+folder if a.backend=="gopeed" else t.get("download_dir")=="/downloads/"+folder})
+        except Exception as e:states=[{"error_type":type(e).__name__}]
+        return {"peer_bytes":x["peer"].sent,"tracker_announces":x["tracker"].hits,"expected_file_exists":(x["downloads"]/folder/NAME).is_file(),"native_states":states}
+    try:lab.wait(lambda:valid(x,"a"),120)
+    finally:row["first_observation"]=evidence(x,"a")
     row["first_verified"]=x["peer"].sent>=lab.SIZE and x["tracker"].hits>0
     row["phase"]="second_acquisition"
     two=add(a,y,"b","domain-b");row["add_receipts"]=[one,two]
     row["first_task_id"]=one["id"];row["second_task_id"]=two["id"]
     try:lab.wait(lambda:valid(y,"b"),60)
     except RuntimeError:pass
+    row["second_observation"]=evidence(y,"b")
     row["first_file_verified"]=valid(x,"a");row["second_file_verified"]=valid(y,"b")
     row["first_native_count"]=len(items(a,x));row["second_native_count"]=len(items(a,y))
     row["first_peer_bytes"]=x["peer"].sent;row["second_peer_bytes"]=y["peer"].sent if y is not x else None
