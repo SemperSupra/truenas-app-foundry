@@ -140,7 +140,7 @@ jobs:
           import sys
           import tempfile
 
-          CHILD = """
+          CHILD = r"""
           import sys
           value = sys.stdin.buffer.readline().strip()
           assert value
