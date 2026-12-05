@@ -20,6 +20,10 @@ ADAPTERS = {
     "truenas-native-container": ("system-container", "truenas", {"system-image"}),
     "truenas-native-vm": ("vm", "truenas", {"raw", "qcow2"}),
     "hyperv-vm": ("vm", "hyperv", {"vhdx"}),
+    # Identity-only candidate families; this does not authorize runtime apply.
+    "qemu-vm": ("vm", "qemu", {"raw", "qcow2"}),
+    "libvirt-vm": ("vm", "libvirt", {"raw", "qcow2"}),
+    "proxmox-vm": ("vm", "proxmox", {"raw", "qcow2"}),
 }
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
