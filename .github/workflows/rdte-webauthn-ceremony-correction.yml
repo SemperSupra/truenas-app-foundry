@@ -1,0 +1,203 @@
+name: RDTE generic WebAuthn ceremony correction
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-webauthn-ceremony-correction.yml'
+permissions:
+  contents: read
+jobs:
+  webauthn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Actual browser virtual CTAP2 ceremony and independent signature verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/test.py" <<'PY'
+          import base64
+          import hashlib
+          import http.server
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import shutil
+          import socket
+          import subprocess
+          import tempfile
+          import threading
+          import time
+          import urllib.request
+          import urllib.error
+
+          def sha(b):
+              return hashlib.sha256(b).digest()
+
+          def b64(b):
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+          def dec(s):
+              return base64.b64decode(s)
+
+          class Page(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b"<!doctype html><title>Synthetic authenticator fixture</title>"
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *_):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+          origin = "http://localhost:" + str(server.server_port)
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          driver = shutil.which("chromedriver") or str(Path(os.environ["CHROMEWEBDRIVER"]) / "chromedriver")
+          base = "http://127.0.0.1:" + str(port)
+          def req(path, data=None, method=None):
+              body = None if data is None else json.dumps(data).encode()
+              r = urllib.request.Request(base + path, data=body, headers={"Content-Type":"application/json"}, method=method)
+              with urllib.request.urlopen(r, timeout=20) as res:
+                  value = json.load(res)["value"]
+              if isinstance(value, dict) and "error" in value:
+                  raise RuntimeError(value["error"] + ": " + value.get("message", ""))
+              return value
+
+          CREATE = """
+          const [challenge, user] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.create({publicKey:{
+            rp:{id:'localhost', name:'Synthetic RP'},
+            user:{id:new Uint8Array(user), name:'fixture', displayName:'Fixture'},
+            challenge:new Uint8Array(challenge),
+            pubKeyCredParams:[{type:'public-key',alg:-7}],
+            authenticatorSelection:{userVerification:'required'},
+            attestation:'none',timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),pub:b64(c.response.getPublicKey()),
+             data:b64(c.response.getAuthenticatorData()),client:b64(c.response.clientDataJSON)}))
+            .catch(e=>done({ceremonyError:e.name}));
+          """
+          GET = """
+          const [challenge,id,uv,rp] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.get({publicKey:{
+            challenge:new Uint8Array(challenge),rpId:rp,userVerification:uv,
+            allowCredentials:[{type:'public-key',id:new Uint8Array(id)}],timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),data:b64(c.response.authenticatorData),
+             client:b64(c.response.clientDataJSON),sig:b64(c.response.signature)}))
+            .catch(e=>done({ceremonyError:e.name}));
+          """
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              with open(root/"driver.log","wb") as log:
+                  proc = subprocess.Popen([driver, "--port="+str(port), "--allowed-ips=127.0.0.1"], stdout=log, stderr=log)
+                  session = None
+                  try:
+                      for _ in range(50):
+                          try:
+                              req("/status")
+                              break
+                          except (OSError, urllib.error.URLError):
+                              if proc.poll() is not None:
+                                  raise RuntimeError("chromedriver exited")
+                              time.sleep(.2)
+                      else:
+                          raise RuntimeError("chromedriver unavailable")
+                      caps = {"browserName":"chrome","goog:chromeOptions":{"args":["--headless=new","--disable-dev-shm-usage","--user-data-dir="+str(root/"profile")]}}
+                      result = req("/session", {"capabilities":{"alwaysMatch":caps}})
+                      session = result["sessionId"]
+                      prefix = "/session/"+session
+                      print("Browser version:", result["capabilities"]["browserVersion"])
+                      req(prefix+"/url", {"url":origin})
+                      req(prefix+"/timeouts", {"script":15000})
+                      def cdp(method, params=None):
+                          return req(prefix+"/goog/cdp/execute", {"cmd":method,"params":params or {}})
+                      def js(script,*args):
+                          return req(prefix+"/execute/async", {"script":script,"args":list(args)})
+                      cdp("WebAuthn.enable")
+                      auth = cdp("WebAuthn.addVirtualAuthenticator", {"options":{"protocol":"ctap2","transport":"usb","hasResidentKey":True,"hasUserVerification":True,"isUserVerified":True,"automaticPresenceSimulation":True}})["authenticatorId"]
+                      challenge = secrets.token_bytes(32)
+                      reg = js(CREATE,list(challenge),list(secrets.token_bytes(16)))
+                      assert "ceremonyError" not in reg, reg
+                      client = json.loads(dec(reg["client"]))
+                      ad = dec(reg["data"])
+                      assert client["type"]=="webauthn.create" and client["origin"]==origin and client["challenge"]==b64(challenge)
+                      assert ad[:32]==sha(b"localhost") and ad[32]&5==5
+                      cid = dec(reg["id"])
+                      (root/"pub.der").write_bytes(dec(reg["pub"]))
+                      subprocess.run(["openssl","pkey","-pubin","-inform","DER","-in",str(root/"pub.der"),"-out",str(root/"pub.pem")],check=True)
+                      print("PASS browser registration with synthetic user verification and RP binding (attestation none)")
+                      consumed = set()
+                      def operation_challenge(scope):
+                          return sha(secrets.token_bytes(32)+scope.encode())
+                      def get(ch, uv="required", rp="localhost"):
+                          return js(GET,list(ch),list(cid),uv,rp)
+                      def validate(a,ch,expected_origin=origin,expected_rp="localhost"):
+                          if "ceremonyError" in a: return "browser-error"
+                          if dec(a["id"])!=cid: return "credential"
+                          raw = dec(a["client"])
+                          c = json.loads(raw)
+                          data = dec(a["data"])
+                          if c["type"]!="webauthn.get" or c["origin"]!=expected_origin or c.get("crossOrigin",False): return "origin"
+                          if c["challenge"]!=b64(ch): return "challenge"
+                          if ch in consumed: return "replay"
+                          if len(data)<37 or data[:32]!=sha(expected_rp.encode()): return "rp"
+                          (root/"message").write_bytes(data+sha(raw))
+                          (root/"sig").write_bytes(dec(a["sig"]))
+                          v=subprocess.run(["openssl","dgst","-sha256","-verify",str(root/"pub.pem"),"-signature",str(root/"sig"),str(root/"message")],capture_output=True)
+                          if v.returncode: return "signature"
+                          if data[32]&5!=5: return "uv/up"
+                          consumed.add(ch)
+                          return "allow"
+                      ch = operation_challenge("unlock/synthetic-volume/rev-1")
+                      assertion = get(ch)
+                      assert "ceremonyError" not in assertion, assertion
+                      assert validate(assertion,operation_challenge("unlock/other-volume/rev-1"))=="challenge"
+                      assert validate(assertion,ch,expected_origin="https://invalid.example")=="origin"
+                      assert validate(assertion,ch,expected_rp="invalid.example")=="rp"
+                      bad = dict(assertion)
+                      sig = bytearray(dec(bad["sig"])); sig[-1]^=1
+                      bad["sig"]=base64.b64encode(sig).decode()
+                      assert validate(bad,ch)=="signature"
+                      assert validate(assertion,ch)=="allow"
+                      assert validate(assertion,ch)=="replay"
+                      assert get(operation_challenge("other"),rp="example.com").get("ceremonyError")=="SecurityError"
+                      print("PASS actual signed assertion; wrong scope challenge, origin, RP, altered signature, replay and browser cross-RP refused")
+                      cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":False})
+                      fresh=operation_challenge("unlock/synthetic-volume/rev-2")
+                      no_uv=get(fresh,"discouraged")
+                      assert "ceremonyError" not in no_uv, no_uv
+                      assert validate(no_uv,fresh)=="uv/up"
+                      cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":True})
+                      assert validate(get(fresh),fresh)=="allow"
+                      print("PASS signed assertion without UV refused; fresh verified approval accepted")
+                      cdp("WebAuthn.removeVirtualAuthenticator",{"authenticatorId":auth})
+                      print("LIMITATION: virtual authenticator, simulated user verification, no hardware attestation or physical presence proof")
+                  finally:
+                      if session:
+                          try:
+                              req("/session/"+session, method="DELETE")
+                          except (OSError, urllib.error.URLError):
+                              pass
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.kill();proc.wait()
+                      server.shutdown()
+                      server.server_close()
+          PY
+          python3 "$work/test.py"
