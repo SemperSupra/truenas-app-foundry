@@ -1,4 +1,4 @@
-name: Public native Hyper-V canonical OCI VM realization
+name: Public native Hyper-V VHDX start isolation DOE
 on:
   pull_request:
     paths:
@@ -9,9 +9,13 @@ permissions:
   packages: read
 jobs:
   native-hyperv:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-hyperv-canonical-oci-20261205'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-hyperv-vhdx-start-doe-20261205'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [qemu-vhdx, native-rewrite]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -44,8 +48,10 @@ jobs:
           $env:PYTHONPATH=$PWD.Path
           python qualification/portable-hyperv/prepare.py "$env:RUNNER_TEMP/portable-hyperv" "$PWD/.rdte-ghcr-producer"
           if ($LASTEXITCODE -ne 0) { throw 'prepare failed' }
-      - name: Actual native Generation 2 VM and retained synthetic media
+      - name: Matched diskless control and native Generation 2 VM
         shell: powershell
+        env:
+          VHDX_PROFILE: ${{ matrix.profile }}
         run: |
           & qualification/portable-hyperv/native.ps1
           if ($LASTEXITCODE -ne 0) { throw 'native fixture failed' }
@@ -53,7 +59,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: native-hyperv-oci-receipts
+          name: native-hyperv-vhdx-${{ matrix.profile }}
           path: |
             ${{ runner.temp }}/hyperv-preflight.json
             ${{ runner.temp }}/portable-hyperv/prepare.json
