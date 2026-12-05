@@ -1,0 +1,55 @@
+name: Public native libvirt OCI VM lifecycle
+on:
+  pull_request:
+    paths:
+      - 'qualification/portable-libvirt/**'
+      - '.github/workflows/qualify-portable-libvirt.yml'
+permissions:
+  contents: read
+  packages: read
+jobs:
+  native-libvirt:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-native-libvirt-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
+          path: .rdte-ghcr-producer
+          persist-credentials: false
+      - name: Admit source and stock confined libvirt
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          test "$(git hash-object qualification/native-vm-storage/prepare-registry.sh)" = 70d5314fb5d8c9af629d9d339fdcadc683829211
+          python3 -m py_compile qualification/portable-libvirt/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils ovmf skopeo
+          sudo systemctl start libvirtd
+          sudo virsh --connect qemu:///system version
+      - name: Consume exact immutable GHCR release pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qualification/native-vm-storage/prepare-registry.sh "$RUNNER_TEMP/native-image" "$PWD/.rdte-ghcr-producer"
+      - name: Stock libvirt native install upgrade rollback and retained storage
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_RUN_ID,RUNNER_TEMP,RUNNER_ENVIRONMENT env LC_ALL=C python3 qualification/portable-libvirt/probe.py "$RUNNER_TEMP/native-image" "$RUNNER_TEMP/native-libvirt.json"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-libvirt-oci
+          path: ${{ runner.temp }}/native-libvirt.json
+          if-no-files-found: warn
+          retention-days: 7
