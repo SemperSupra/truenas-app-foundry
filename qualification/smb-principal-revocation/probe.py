@@ -21,20 +21,20 @@ from smbprotocol.connection import Connection
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 from smbprotocol.open import Open, ImpersonationLevel, FilePipePrinterAccessMask, FileAttributes, ShareAccess, CreateDisposition, CreateOptions
-from smbprotocol.exceptions import SMBResponseException
+from smbprotocol.exceptions import SMBResponseException, SMBConnectionClosed
 
 os.umask(0o077)
 os.environ["LC_ALL"] = "C.UTF-8"
 ARM = sys.argv[1]
 OUT = Path(sys.argv[2])
-assert ARM in ("disable-only", "disable-and-fence")
+assert ARM in ("tree-fence-only", "session-retirement")
 assert os.geteuid() == 0
 PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
 assert FILE_PROFILE in ("same-file","distinct-file")
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 4, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "bounded synthetic one raw client handle per distinct server process; kernel FD presence plus actual protocol outcome; not general handle count"}
+receipt = {"schema": 5, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic read-only no-cache SMB session generation and credential rotation; one original session per distinct owned worker; observation is not universal session retirement"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -125,6 +125,7 @@ bind interfaces only = yes
 smb ports = 1445
 server min protocol = SMB3_00
 server smb encrypt = required
+smb2 leases = no
 map to guest = Never
 load printers = no
 disable spoolss = yes
@@ -134,8 +135,13 @@ path = {w}/data
 valid users = {a} {b}
 read only = yes
 durable handles = no
+oplocks = no
 """)
         run("testparm", "-s", str(cfg))
+        for parameter,expected in (("read only","yes"),("durable handles","no"),("oplocks","no")):
+            assert run("testparm","-s","--section-name=fixture","--parameter-name="+parameter,str(cfg)).stdout.strip().lower()==expected
+        assert run("testparm","-s","--parameter-name=smb2 leases",str(cfg)).stdout.strip().lower()=="no"
+        rec["checks"]["effective_ro_no_cache_no_durable"]=True
         for role, name in zip(("a", "b"), names):
             assert run("getent", "passwd", name, check=False).returncode == 2
             assert run("getent", "group", name, check=False).returncode == 2
@@ -330,7 +336,7 @@ durable handles = no
                     FileAttributes.FILE_ATTRIBUTE_NORMAL,ShareAccess.FILE_SHARE_READ,
                     CreateDisposition.FILE_OPEN,CreateOptions.FILE_NON_DIRECTORY_FILE)
                 self.file_id=self.handle.file_id
-                assert len(self.file_id)==16
+                assert len(self.file_id)==16 and self.handle.oplock_level==0
                 obs["file_id_valid"]=True
                 phase="held_"+role+"_read"
                 self.read()
@@ -408,42 +414,131 @@ durable handles = no
         rec["checks"]["old_handle_still_reads_after_disable"] = True
         rec["checks"]["after_disable"] = count(after_disable)
 
-        if ARM == "disable-and-fence":
-            phase = "withdraw_share_acl_and_close_denied"
-            new_cfg = cfg.read_text().replace(f"valid users = {a} {b}",f"valid users = {b}")
-            assert new_cfg != cfg.read_text()
-            next_cfg = w/"next.conf"
-            next_cfg.write_text(new_cfg)
-            run("testparm","-s",str(next_cfg))
-            os.replace(next_cfg, cfg)
+        phase="withdraw_share_and_close_old_tree"
+        original_cfg=cfg.read_text()
+        withdrawn=original_cfg.replace(f"valid users = {a} {b}",f"valid users = {b}")
+        assert withdrawn!=original_cfg
+        def apply_cfg(content):
+            candidate=w/"next.conf"
+            assert not candidate.exists()
+            candidate.write_text(content)
+            run("testparm","-s",str(candidate))
+            os.replace(candidate,cfg)
             run("smbcontrol","-s",str(cfg),"smbd","reload-config")
-            run("smbcontrol","-s",str(cfg),"smbd","close-denied-share","fixture")
-            after = await_true(lambda: (lambda c: c if c["a"]["trees"] == 0 and c["a"]["handles"]==0 and c["b"]["identity"] == before["b"]["identity"] and c["b"]["handle_identity"] == before["b"]["handle_identity"] else None)(census()))
-            rec["checks"]["after_fence_before_client_quit"] = count(after)
-            phase = "old_tree_denial_and_same_share_sibling"
-            # Issue an actual SMB READ on the exact held file id after independent
-            # server-side closure. Do not reconnect or substitute a new file open.
-            try:
-                pa.read()
-            except SMBResponseException as exc:
-                status=int(exc.status)
-                assert status in {0xc00000c9,0xc0000128,0xc0000203,0xc0000022,0xc0000008,0xc000035c}
-                rec["checks"]["old_handle_explicit_denial"]=f"0x{status:08x}"
-            else:
-                raise AssertionError("revoked file id still reads")
-            assert pa.handle.file_id==pa.file_id
-            pb.read()
-            assert fresh("b", f"get marker {w/'b-fresh'}").returncode == 0
-            assert valid_file(w/"b-fresh")
-            final = await_true(lambda: (lambda c: c if c["b"]["identity"] == before["b"]["identity"] and c["b"]["handle_identity"] == before["b"]["handle_identity"] and c["a"]["trees"] == 0 and c["a"]["handles"]==0 else None)(census()))
-            rec["checks"]["same_sibling_tree_and_fresh_access"] = True
-            rec["checks"]["after_client_probe"] = count(final)
+        apply_cfg(withdrawn)
+        run("smbcontrol","-s",str(cfg),"smbd","close-denied-share","fixture")
+        def sibling_bound(c):
+            return c["b"]["identity"]==before["b"]["identity"] and c["b"]["handle_identity"]==before["b"]["handle_identity"]
+        after=await_true(lambda:(lambda c:c if c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+        rec["checks"]["after_tree_fence"]=count(after)
+        phase="old_file_id_refusal"
+        try:
+            pa.read()
+        except SMBResponseException as exc:
+            code=int(exc.status)
+            assert code in {0xc00000c9,0xc0000128,0xc0000203,0xc0000022,0xc0000008,0xc000035c}
+            rec["checks"]["old_file_id_denied"]=f"0x{code:08x}"
         else:
-            phase = "disable_only_control"
-            pa.read(); pb.read()
-            control = census()
-            assert all(control[r]["identity"] == before[r]["identity"] and control[r]["handle_identity"] == before[r]["handle_identity"] for r in ("a","b"))
-            rec["checks"]["no_fence_old_handle_survives"] = True
+            raise AssertionError("revoked old file still reads")
+        pb.read()
+        assert sibling_bound(census())
+        original_session=pa.session.session_id
+        def old_session_probe():
+            # Never reconnect or authenticate again on the original connection.
+            assert pa.session.session_id==original_session
+            t=TreeConnect(pa.session,r"\\127.0.0.1\fixture")
+            try:
+                t.connect()
+            except SMBResponseException as exc:
+                code=int(exc.status)
+                assert code in {0xc0000022,0xc00000cc,0xc0000203,0xc000035c,0xc00000c9}
+                return {"accepted":False,"status":f"0x{code:08x}"}
+            except SMBConnectionClosed:
+                return {"accepted":False,"transport_closed":True}
+            # Same pre-rotation session, newly opened tree and file, not stale FileId.
+            h=Open(t,targets["a"])
+            try:
+                h.create(ImpersonationLevel.Impersonation,FilePipePrinterAccessMask.GENERIC_READ,
+                    FileAttributes.FILE_ATTRIBUTE_NORMAL,ShareAccess.FILE_SHARE_READ,
+                    CreateDisposition.FILE_OPEN,CreateOptions.FILE_NON_DIRECTORY_FILE)
+                assert h.read(0,len(marker))==marker
+                assert pa.session.session_id==original_session
+                return {"accepted":True,"exact_bytes":True,"original_session":True}
+            finally:
+                h.close()
+                t.disconnect()
+        phase="old_session_with_share_withdrawn"
+        withdrawn_probe=old_session_probe()
+        rec["checks"]["withdrawn_old_session"]=withdrawn_probe
+        assert not withdrawn_probe["accepted"],"withdrawn session unexpectedly admitted"
+        pb.read()
+        phase="rotate_synthetic_credential"
+        old_auth=w/"old.auth"
+        shutil.copyfile(w/"a.auth",old_auth)
+        assert stat.S_IMODE(old_auth.stat().st_mode)==0o600
+        pw=secrets.token_hex(24)
+        run("smbpasswd","-s","-c",str(cfg),a,data=pw+"\n"+pw+"\n")
+        (w/"a.auth").write_text(f"username = {a}\npassword = {pw}\n")
+        del pw
+        run("smbpasswd","-c",str(cfg),"-e",a)
+        def old_fresh():
+            return fresh("old","ls")
+        def login_denied(p):
+            return p.returncode!=0 and bool(re.search(r"NT_STATUS_(LOGON_FAILURE|WRONG_PASSWORD|ACCOUNT_DISABLED|ACCESS_DENIED)",p.stdout+p.stderr))
+        assert login_denied(old_fresh()),"old password unexpectedly admitted"
+        denied_new=fresh("a","ls")
+        assert denied_new.returncode!=0 and "tree connect failed" in (denied_new.stdout+denied_new.stderr).lower() and "NT_STATUS_ACCESS_DENIED" in denied_new.stdout+denied_new.stderr
+        rec["checks"]["rotated_password_old_denied_new_share_withdrawn"]=True
+        current=census()
+        assert sibling_bound(current) and current["a"]["trees"]==current["a"]["handles"]==0
+        if ARM=="session-retirement":
+            phase="retire_exact_owned_worker"
+            pid,birth,unique=process_pins["a"]
+            assert pid!=str(server.pid) and pid!=process_pins["b"][0]
+            ident=proc_identity(pid)
+            if ident is not None and ident[1]!="Z":
+                assert ident[0]==birth and current["a"]["sessions"]==1
+                fd=os.pidfd_open(int(pid),0)
+                try:
+                    ident2=proc_identity(pid)
+                    assert ident2 and ident2[0]==birth and ident2[1]!="Z"
+                    # The exact pidfd cannot be redirected by PID reuse.
+                    signal.pidfd_send_signal(fd,signal.SIGTERM)
+                finally:
+                    os.close(fd)
+                rec["checks"]["owned_worker_retirement_dispatched_once"]=True
+            else:
+                rec["checks"]["owned_worker_already_absent"]=True
+            def retired():
+                ident=proc_identity(pid)
+                return ident is None or (ident[0]==birth and ident[1]=="Z")
+            await_true(retired)
+            closed=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+            rec["checks"]["original_session_worker_and_fd_retired"]=True
+            rec["checks"]["after_session_retirement"]=count(closed)
+            pb.read()
+        phase="explicit_synthetic_regrant"
+        apply_cfg(original_cfg)
+        pb.read()
+        assert sibling_bound(census())
+        phase="original_session_after_regrant"
+        # Probe original session once, not the new credential or a new connection.
+        outcome=old_session_probe()
+        rec["post_regrant_old_session"]=outcome
+        rec["classification"]="OLD_SESSION_REUSED" if outcome["accepted"] else "OLD_SESSION_NOT_REUSED"
+        if ARM=="session-retirement":
+            assert not outcome["accepted"]
+        pa.retire()
+        await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+        phase="fresh_rotated_credential_positive"
+        assert login_denied(old_fresh())
+        assert fresh("a",f"get marker {w/'fresh-generation'}").returncode==0
+        assert valid_file(w/"fresh-generation")
+        pb.read()
+        final=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+        rec["checks"]["old_credential_denied_new_credential_exact_read"]=True
+        rec["checks"]["same_sibling_tree_and_fd_preserved"]=True
+        rec["checks"]["after_fresh_generation"]=count(final)
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
@@ -526,9 +621,9 @@ try:
     receipt["kernel"] = run("uname","-r").stdout.strip()
     # Independent fresh passdb, user accounts, sessions and marker bytes on each repeat.
     for i in range(1,3): trial(i)
-    receipt["result"] = "PASS" if len(receipt["repetitions"]) == 2 and all(r["result"] == "PASS" and r["cleanup"] for r in receipt["repetitions"]) else "FAIL"
+    receipt["result"] = "OBSERVED" if len(receipt["repetitions"]) == 2 and all(r["result"] == "PASS" and r["cleanup"] for r in receipt["repetitions"]) else "FAIL"
 finally:
     OUT.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     OUT.chmod(0o644)
     print(json.dumps(receipt,sort_keys=True))
-sys.exit(0 if receipt.get("result") == "PASS" else 1)
+sys.exit(0 if receipt.get("result") == "OBSERVED" else 1)
