@@ -28,7 +28,7 @@ os.umask(0o077)
 os.environ["LC_ALL"] = "C.UTF-8"
 ARM = sys.argv[1]
 OUT = Path(sys.argv[2])
-assert ARM in ("disable-only", "disable-and-fence")
+assert ARM in ("disable-only", "disable-and-fence", "owner-close")
 assert os.geteuid() == 0
 PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
@@ -41,9 +41,9 @@ FILE_RW=LOCK_PROFILE[3]=="1"
 OPEN_RW=LOCK_PROFILE[5]=="1"
 RANGE_PROFILE=os.environ["FIXTURE_RANGE_PROFILE"]
 SEQUENCE=os.environ["FIXTURE_SEQUENCE"]
-assert LOCK_PROFILE=="s1f1o1" and RANGE_PROFILE=="within-eof" and SEQUENCE in ("read-only-probe","nonoverlap-only")
+assert LOCK_PROFILE=="s1f1o1" and RANGE_PROFILE=="within-eof" and SEQUENCE=="read-only-probe"
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 7, "lock_profile":LOCK_PROFILE,"range_profile":RANGE_PROFILE,"sequence":SEQUENCE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 lock release diagnostic, independently varied granted open access, file range and competing operations; OBSERVED is not enforcement acceptance"}
+receipt = {"schema": 8, "lock_profile":LOCK_PROFILE,"range_profile":RANGE_PROFILE,"sequence":SEQUENCE, "factors":{"share_rw":SHARE_RW,"file_rw":FILE_RW,"open_rw":OPEN_RW}, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic SMB3 uncertain unlock recovery after denied competing read; selective fencing versus no fence and explicit owner close; no payload writes"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -536,6 +536,77 @@ strict locking = yes
         current=census()
         assert all(current[r]["identity"]==before[r]["identity"] and current[r]["handle_identity"]==before[r]["handle_identity"] for r in ("a","b"))
         obs["same_handles_preserved"]=True
+
+        # Do not retry the ambiguous unlock. Require reproduction of both the
+        # misleading status and the independently observed continuing conflict.
+        phase="uncertain_release_admission"
+        assert obs.get("sibling_read_during_lock")=="0xc0000054"
+        assert obs["a_original_release"]=="0xc000007e"
+        assert obs["post_release_reacquisition"]=="0xc0000055"
+        rec["checks"]["uncertain_release_reproduced"]=True
+        def try_reacquire():
+            try:
+                pb.lock(offset)
+            except SMBResponseException as exc:
+                code=int(exc.status)
+                assert code in (0xc0000054,0xc0000055)
+                return f"0x{code:08x}"
+            else:
+                pb.lock(offset,unlock=True)
+                return "ACQUIRED_AND_RELEASED"
+        if ARM in ("disable-only","disable-and-fence"):
+            phase="disable_account"
+            run("smbpasswd","-c",str(cfg),"-d",a)
+            flags=run("pdbedit","-s",str(cfg),"-L","-v","-u",a).stdout
+            assert re.search(r"Account Flags:\s*\[[^]]*D",flags)
+            denied=fresh("a","ls")
+            assert denied.returncode!=0 and re.search(r"NT_STATUS_(ACCOUNT_DISABLED|LOGON_FAILURE|ACCESS_DENIED)",denied.stdout+denied.stderr)
+            rec["checks"]["fresh_disabled_principal_denied"]=True
+            assert pa.handle.file_id==pa.file_id
+            pa.read();pb.read()
+            rec["checks"]["original_handles_still_read_after_disable"]=True
+        if ARM=="disable-only":
+            phase="disable_only_control"
+            after=census()
+            assert all(after[r]["identity"]==before[r]["identity"] and after[r]["handle_identity"]==before[r]["handle_identity"] for r in ("a","b"))
+            rec["checks"]["disable_only_reacquire"]=try_reacquire()
+            rec["classification"]="CONFLICT_PERSISTS_WITHOUT_FENCE" if rec["checks"]["disable_only_reacquire"]=="0xc0000055" else "OTHER_CONTROL_OUTCOME"
+        else:
+            if ARM=="disable-and-fence":
+                phase="selective_tree_fence"
+                old=cfg.read_text()
+                new=old.replace(f"valid users = {a} {b}",f"valid users = {b}")
+                assert new!=old
+                temp=w/"smb.next.conf";temp.write_text(new)
+                run("testparm","-s",str(temp))
+                os.replace(temp,cfg)
+                run("smbcontrol","-s",str(cfg),"smbd","reload-config")
+                run("smbcontrol","-s",str(cfg),"smbd","close-denied-share","fixture")
+                fenced=await_true(lambda:(lambda c:c if c["a"]["trees"]==0 and c["a"]["handles"]==0 else None)(census()))
+                rec["checks"]["revoked_tree_and_fd_absent"]=True
+                phase="old_id_denial"
+                try:
+                    pa.read()
+                except SMBResponseException as exc:
+                    code=int(exc.status)
+                    assert code in {0xc00000c9,0xc0000128,0xc0000203,0xc0000022,0xc0000008,0xc000035c}
+                    rec["checks"]["old_file_id_denied"]=f"0x{code:08x}"
+                else:raise AssertionError("revoked old ID still readable")
+            else:
+                phase="owner_explicit_file_close"
+                pa.handle.close()
+                fenced=await_true(lambda:(lambda c:c if c["a"]["handles"]==0 else None)(census()))
+                rec["checks"]["owner_file_fd_absent"]=True
+                assert fenced["a"]["identity"]==before["a"]["identity"]
+                rec["checks"]["owner_tree_retained"]=True
+            phase="sibling_reacquire_after_retirement"
+            assert fenced["b"]["identity"]==before["b"]["identity"] and fenced["b"]["handle_identity"]==before["b"]["handle_identity"]
+            pb.read()
+            rec["checks"]["sibling_reacquire_after_retirement"]=try_reacquire()
+            rec["classification"]="RELEASE_VERIFIED" if rec["checks"]["sibling_reacquire_after_retirement"]=="ACQUIRED_AND_RELEASED" else "CONFLICT_REMAINS_AFTER_RETIREMENT"
+            final=census()
+            assert final["b"]["identity"]==before["b"]["identity"] and final["b"]["handle_identity"]==before["b"]["handle_identity"]
+            rec["checks"]["same_sibling_handle_preserved"]=True
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
