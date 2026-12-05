@@ -1,0 +1,434 @@
+name: RDTE generic worker retirement and block teardown
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-worker-retirement.yml'
+permissions:
+  contents: read
+jobs:
+  worker-retirement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    env:
+      LC_ALL: C
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Install stock synthetic block tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cryptsetup dmsetup util-linux python3
+      - name: Observe toolchain
+        run: |
+          set -euo pipefail
+          uname -srvm
+          python3 --version
+          cryptsetup --version
+          dpkg-query -W cryptsetup-bin dmsetup util-linux
+      - name: Verify process retirement before read-only block teardown
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          task_dir="$(mktemp -d "${RUNNER_TEMP}/rdte-retirement.XXXXXX")"
+          cat > "$task_dir/retirement.py" <<'PY'
+          #!/usr/bin/env python3
+          """Public synthetic process-lifetime and read-only block teardown experiment."""
+          import ctypes
+          import errno
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import select
+          import shutil
+          import signal
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          
+          def require(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+          
+          
+          def run(args, data=None, allowed=(0,), timeout=30):
+              result = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+              require(result.returncode in allowed,
+                      f"command {args[0]} failed rc={result.returncode}: "
+                      + result.stderr.decode(errors="replace")[:600])
+              return result
+          
+          
+          def record(pid):
+              try:
+                  raw = Path(f"/proc/{pid}/stat").read_text()
+              except (FileNotFoundError, ProcessLookupError):
+                  return None
+              tail = raw[raw.rfind(")") + 2:].split()
+              require(len(tail) >= 20, "incomplete process census")
+              return {"pid": pid, "state": tail[0], "ppid": int(tail[1]),
+                      "pgid": int(tail[2]), "sid": int(tail[3]), "start": int(tail[19])}
+          
+          
+          def identity(row):
+              return {key: row[key] for key in ("pid", "pgid", "sid", "start")}
+          
+          
+          def send_ready(report_fd, event, **extra):
+              data = {"event": event, **record(os.getpid()), **extra}
+              wire = (json.dumps(data, sort_keys=True) + "\n").encode()
+              require(len(wire) < 4096 and os.write(report_fd, wire) == len(wire), "readiness write")
+              os.close(report_fd)
+          
+          
+          def holder(mapper, mode, ready, control):
+              if mode != "normal":
+                  signal.signal(signal.SIGTERM, signal.SIG_IGN)
+              fd = os.open(mapper, os.O_RDONLY | os.O_CLOEXEC)
+              payload_hash = hashlib.sha256(os.pread(fd, 4096, 0)).hexdigest()
+              send_ready(ready, "holder", fd=fd, payload_hash=payload_hash)
+              require(os.read(control, 1) == b"q", "holder control ended unexpectedly")
+              os.close(control)
+              os.close(fd)
+          
+          
+          def wrapper(mapper, mode, ready, control):
+              child = subprocess.Popen([sys.executable, __file__, "holder", mapper, mode,
+                                        str(ready), str(control)],
+                                       pass_fds=(ready, control), stdout=subprocess.DEVNULL)
+              os.close(control)
+              send_ready(ready, "wrapper", child=child.pid)
+              if mode == "crash":
+                  os._exit(79)
+              require(child.wait(timeout=20) == 0, "holder did not exit normally")
+          
+          
+          class Cohort:
+              def __init__(self, mapper, mode, payload_hash):
+                  self.proc = None
+                  self.members = {}
+                  self.pidfds = {}
+                  self.pgid = None
+                  self.control = None
+                  self.complete = False
+                  read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+                  control_read, self.control = os.pipe2(os.O_CLOEXEC)
+                  try:
+                      self.proc = subprocess.Popen(
+                          [sys.executable, __file__, "wrapper", mapper, mode,
+                           str(write_fd), str(control_read)],
+                          pass_fds=(write_fd, control_read), start_new_session=True,
+                          stdout=subprocess.DEVNULL)
+                      self.pgid = self.proc.pid
+                      self.pidfds[self.proc.pid] = os.pidfd_open(self.proc.pid)
+                      first = record(self.proc.pid)
+                      require(first is not None, "wrapper disappeared before identity capture")
+                      require(first["pgid"] == first["sid"] == first["pid"], "fresh session missing")
+                      self.members[first["pid"]] = identity(first)
+                  finally:
+                      os.close(write_fd)
+                      os.close(control_read)
+                  ready = {}
+                  buf = b""
+                  deadline = time.monotonic() + 5
+                  try:
+                      while len(ready) < 2:
+                          left = deadline - time.monotonic()
+                          require(left > 0, "readiness timeout")
+                          require(select.select([read_fd], [], [], left)[0], "readiness timeout")
+                          chunk = os.read(read_fd, 8192)
+                          require(chunk, "readiness pipe ended before cohort enrollment")
+                          buf += chunk
+                          require(len(buf) <= 8192, "excessive readiness message")
+                          while b"\n" in buf:
+                              line, buf = buf.split(b"\n", 1)
+                              msg = json.loads(line)
+                              require(msg["event"] in ("holder", "wrapper") and msg["event"] not in ready,
+                                      "unexpected readiness event")
+                              ready[msg["event"]] = msg
+                      self.holder = ready["holder"]
+                      require(ready["wrapper"]["pid"] == self.proc.pid and
+                              ready["wrapper"]["child"] == self.holder["pid"], "child lineage mismatch")
+                      row = record(self.holder["pid"])
+                      require(row is not None and identity(row) == identity(self.holder),
+                              "holder generation mismatch")
+                      require(row["pgid"] == row["sid"] == self.pgid, "holder escaped fresh session")
+                      require(self.holder["payload_hash"] == payload_hash, "holder payload mismatch")
+                      self.pidfds[row["pid"]] = os.pidfd_open(row["pid"])
+                      require(identity(record(row["pid"])) == identity(row), "holder changed during pidfd pin")
+                      self.members[row["pid"]] = identity(row)
+                      self.complete = True
+                      self.census()
+                  finally:
+                      os.close(read_fd)
+          
+              def census(self):
+                  require(self.complete, "unenrolled cohort is fenced")
+                  found = []
+                  for path in Path("/proc").iterdir():
+                      if not path.name.isdigit():
+                          continue
+                      row = record(int(path.name))
+                      if row is not None and (row["pgid"] == self.pgid or row["sid"] == self.pgid):
+                          require(row["pid"] in self.members and identity(row) == self.members[row["pid"]],
+                                  "unknown process in owned session; fenced")
+                          found.append(row)
+                  for pid, enrolled in self.members.items():
+                      row = record(pid)
+                      require(row is None or identity(row) == enrolled,
+                              "enrolled numeric PID reused or process escaped; fenced")
+                  return found
+          
+              def verify_holder(self, major, minor):
+                  row = record(self.holder["pid"])
+                  require(row is not None and row["state"] != "Z" and
+                          identity(row) == self.members[row["pid"]], "holder not alive")
+                  fdpath = Path(f"/proc/{row['pid']}/fd/{self.holder['fd']}")
+                  fs = fdpath.stat()
+                  require(stat.S_ISBLK(fs.st_mode) and
+                          (os.major(fs.st_rdev), os.minor(fs.st_rdev)) == (major, minor),
+                          "independent held descriptor binding mismatch")
+                  info = Path(f"/proc/{row['pid']}/fdinfo/{self.holder['fd']}").read_text()
+                  flags = [line.split(":", 1)[1].strip() for line in info.splitlines() if line.startswith("flags:")]
+                  require(len(flags) == 1 and int(flags[0], 8) & os.O_ACCMODE == os.O_RDONLY,
+                          "holder descriptor not read-only")
+                  return row
+          
+              def reap(self):
+                  if self.proc is not None:
+                      self.proc.poll()
+                  for pid in self.members:
+                      if self.proc is not None and pid == self.proc.pid:
+                          continue
+                      try:
+                          os.waitpid(pid, os.WNOHANG)
+                      except ChildProcessError:
+                          pass  # The live wrapper owns this child until exit; census still decides.
+          
+              def wait_empty(self, seconds):
+                  deadline = time.monotonic() + seconds
+                  while True:
+                      self.reap()
+                      if not self.census():
+                          time.sleep(0.03)
+                          self.reap()
+                          if not self.census():
+                              return True
+                      if time.monotonic() >= deadline:
+                          return False
+                      time.sleep(0.02)
+          
+              def signal_members(self, sig):
+                  rows = self.census()
+                  for row in rows:
+                      if row["state"] == "Z":
+                          continue
+                      current = record(row["pid"])
+                      require(current is not None and identity(current) == self.members[row["pid"]],
+                              "generation changed before signal; fenced")
+                      try:
+                          signal.pidfd_send_signal(self.pidfds[row["pid"]], sig)
+                      except ProcessLookupError:
+                          pass
+          
+              def retire(self):
+                  require(self.complete, "unknown incomplete process cohort; preserve fixture")
+                  if self.wait_empty(0.1):
+                      return False
+                  self.signal_members(signal.SIGTERM)
+                  escalated = not self.wait_empty(0.35)
+                  if escalated:
+                      self.signal_members(signal.SIGKILL)
+                  require(self.wait_empty(3), "process cohort retirement unverified; fenced")
+                  return escalated
+          
+              def close_handles(self):
+                  if self.control is not None:
+                      os.close(self.control)
+                      self.control = None
+                  for fd in self.pidfds.values():
+                      os.close(fd)
+                  self.pidfds.clear()
+          
+          
+          def loop_census():
+              result = run(["losetup", "--json", "--list", "--output", "NAME,BACK-FILE,RO"])
+              data = json.loads(result.stdout)
+              require(isinstance(data, dict) and isinstance(data.get("loopdevices"), list),
+                      "loop census unknown")
+              for row in data["loopdevices"]:
+                  require(isinstance(row.get("name"), str) and
+                          isinstance(row.get("back-file"), str) and isinstance(row.get("ro"), bool),
+                          "loop census schema unknown")
+              return data["loopdevices"]
+          
+          
+          def mapper_census():
+              result = run(["dmsetup", "info", "--columns", "--noheadings", "--separator", "|",
+                            "--options", "name,major,minor,open"])
+              output = result.stdout.decode().strip()
+              if output == "No devices found":
+                  require(not list(Path("/sys/block").glob("dm-*")), "mapper census contradicted by sysfs")
+                  output = ""
+              rows = []
+              for line in output.splitlines():
+                  values = [part.strip() for part in line.split("|")]
+                  require(len(values) == 4 and values[0] and all(x.isdigit() for x in values[1:]),
+                          "mapper census schema unknown")
+                  rows.append(dict(name=values[0], major=int(values[1]), minor=int(values[2]),
+                                   opened=int(values[3])))
+              return rows
+          
+          
+          def observe(name, loop, image):
+              loops = loop_census()
+              selected = [row for row in loops if row["name"] == loop]
+              aliases = [row for row in loops if row["back-file"] == str(image)]
+              require(len(selected) == len(aliases) == 1 and selected == aliases and selected[0]["ro"],
+                      "read-only owned loop binding unknown")
+              require(run(["blockdev", "--getro", loop]).stdout.strip() == b"1", "loop not read-only")
+              maps = [row for row in mapper_census() if row["name"] == name]
+              require(len(maps) == 1, "owned mapper missing/ambiguous")
+              m = maps[0]
+              dev = Path("/dev/mapper") / name
+              fs = dev.stat()
+              require(stat.S_ISBLK(fs.st_mode) and
+                      (os.major(fs.st_rdev), os.minor(fs.st_rdev)) == (m["major"], m["minor"]),
+                      "mapper path binding mismatch")
+              status_result = run(["cryptsetup", "status", name]).stdout.decode()
+              fields = dict(line.strip().split(":", 1) for line in status_result.splitlines()[1:] if ":" in line)
+              require(fields.get("device", "").strip() == loop, "mapper points to foreign device")
+              require(run(["blockdev", "--getro", str(dev)]).stdout.strip() == b"1", "mapper not read-only")
+              return m
+          
+          
+          def full_hash(path):
+              with path.open("rb") as handle:
+                  return hashlib.file_digest(handle, "sha256").hexdigest()
+          
+          
+          def main():
+              resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+              os.umask(0o077)
+              libc = ctypes.CDLL(None, use_errno=True)
+              require(libc.prctl(36, 1, 0, 0, 0) == 0, "cannot enable child subreaper")
+              subreaper = ctypes.c_int()
+              require(libc.prctl(37, ctypes.byref(subreaper), 0, 0, 0) == 0 and subreaper.value == 1,
+                      "subreaper readback failed")
+              root = Path(tempfile.mkdtemp(prefix="worker-retirement-"))
+              image = root / "fixture.luks"
+              name = "rdte-retire-" + os.urandom(8).hex()
+              dev = Path("/dev/mapper") / name
+              loop = None
+              cohort = None
+              baseline = None
+              success = False
+              key = os.urandom(32)
+              payload = os.urandom(4096)
+              payload_hash = hashlib.sha256(payload).hexdigest()
+              try:
+                  with image.open("xb") as handle:
+                      handle.truncate(64 * 1024 * 1024)
+                  run(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--pbkdf", "pbkdf2",
+                       "--pbkdf-force-iterations", "1000", "--key-file", "-", str(image)], key)
+                  loop = run(["losetup", "--find", "--show", str(image)]).stdout.decode().strip()
+                  run(["cryptsetup", "open", "--key-file", "-", loop, name], key)
+                  with dev.open("r+b", buffering=0) as handle:
+                      require(handle.write(payload) == len(payload), "fixture initialization short write")
+                      os.fsync(handle.fileno())
+                  run(["cryptsetup", "close", name])
+                  run(["losetup", "--detach", loop])
+                  require(not any(row["name"] == loop or row["back-file"] == str(image) for row in loop_census()),
+                          "setup loop retirement unknown")
+                  loop = None
+                  baseline = full_hash(image)
+                  print("PASS setup: disposable initialized LUKS2, key only parent memory/stdin pipes", flush=True)
+                  for mode in ("normal", "timeout", "crash"):
+                      loop = run(["losetup", "--find", "--show", "--read-only", str(image)]).stdout.decode().strip()
+                      run(["cryptsetup", "open", "--readonly", "--key-file", "-", loop, name], key)
+                      m = observe(name, loop, image)
+                      cohort = Cohort(str(dev), mode, payload_hash)
+                      m = observe(name, loop, image)
+                      holder_row = cohort.verify_holder(m["major"], m["minor"])
+                      require(m["opened"] > 0, "held descriptor not reflected in dm open count")
+                      print(f"OBSERVED {mode}: wrapper={cohort.proc.pid} holder={holder_row['pid']} "
+                            f"start={holder_row['start']} pgid={cohort.pgid} dm_open={m['opened']}", flush=True)
+                      if mode == "normal":
+                          require(os.write(cohort.control, b"q") == 1, "normal stop write")
+                          require(cohort.proc.wait(timeout=3) == 0, "normal wrapper exit")
+                          require(cohort.wait_empty(3), "normal cohort not retired")
+                          print("PASS normal: wrapper and holder exit; independent original-session census empty", flush=True)
+                      else:
+                          if mode == "timeout":
+                              try:
+                                  cohort.proc.wait(timeout=0.25)
+                              except subprocess.TimeoutExpired:
+                                  signal.pidfd_send_signal(cohort.pidfds[cohort.proc.pid], signal.SIGKILL)
+                              else:
+                                  raise RuntimeError("wrapper timeout negative control did not time out")
+                              require(cohort.proc.wait(timeout=3) == -signal.SIGKILL, "wrapper kill result")
+                          else:
+                              require(cohort.proc.wait(timeout=3) == 79, "intentional crash result")
+                          m = observe(name, loop, image)
+                          holder_row = cohort.verify_holder(m["major"], m["minor"])
+                          require(holder_row["ppid"] == os.getpid(), "orphan not adopted by verified subreaper")
+                          require(m["opened"] > 0, "orphan did not retain mapper FD")
+                          refused = run(["cryptsetup", "close", name], allowed=(0, 1, 2, 3, 4, 5), timeout=10)
+                          require(refused.returncode != 0 and b"still in use" in refused.stderr.lower(),
+                                  "close negative control did not report BUSY")
+                          require(observe(name, loop, image)["opened"] > 0, "BUSY mapping not retained")
+                          print(f"PASS negative-control {mode}: wrapper terminal, original holder alive/adopted, "
+                                f"held RO FD, dm open-count positive, cryptsetup close BUSY rc={refused.returncode}", flush=True)
+                          require(cohort.retire(), "TERM-ignore holder did not require expected KILL escalation")
+                          print(f"PASS supervised {mode}: exact pidfd TERM/KILL, adopted child reaped, "
+                                "original PID generations and complete session census absent", flush=True)
+                      require(observe(name, loop, image)["opened"] == 0, "mapper still has an opener")
+                      run(["cryptsetup", "close", name])
+                      require(not any(row["name"] == name for row in mapper_census()) and not dev.exists(),
+                              "mapper retirement unknown")
+                      run(["losetup", "--detach", loop])
+                      require(not any(row["name"] == loop or row["back-file"] == str(image) for row in loop_census()),
+                              "backing loop retirement unknown")
+                      loop = None
+                      require(full_hash(image) == baseline, "encrypted bytes changed")
+                      cohort.close_handles()
+                      cohort = None
+                      print(f"PASS teardown {mode}: mapper absent; full loop census detached; encrypted media SHA256 unchanged", flush=True)
+                  success = True
+                  print("PASS all three process-lifetime cases; no plaintext key file, argv or environment", flush=True)
+                  print("LIMITATION cooperating descendants only; no cgroup containment, escaped/hostile descendant, "
+                        "malicious root, secret memory erasure, SMB session, production or hardware readiness claim", flush=True)
+              finally:
+                  key = None  # Lifetime reduction only; Python/runtime/kernel copies are not proven erased.
+                  if success:
+                      require(cohort is None and loop is None and
+                              not any(row["name"] == name for row in mapper_census()) and
+                              not any(row["back-file"] == str(image) for row in loop_census()),
+                              "final independent retirement unknown")
+                      shutil.rmtree(root)
+                      require(not root.exists(), "owned fixture directory remains")
+                      print("PASS cleanup: independent retirement verified; owned fixture directory removed", flush=True)
+                  else:
+                      print(f"FENCED failure: preserving owned fixture {root}; no absence inferred and no broad cleanup", flush=True)
+          
+          
+          if __name__ == "__main__":
+              if len(sys.argv) > 1:
+                  action, mapper, mode, ready, control = sys.argv[1:]
+                  require(action in ("holder", "wrapper"), "unknown child action")
+                  globals()[action](mapper, mode, int(ready), int(control))
+              else:
+                  main()
+          PY
+          sudo env PYTHONUNBUFFERED=1 LC_ALL=C python3 "$task_dir/retirement.py"
+          rm -- "$task_dir/retirement.py"
+          rmdir -- "$task_dir"
