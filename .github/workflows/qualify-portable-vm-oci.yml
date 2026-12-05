@@ -1,0 +1,82 @@
+name: Public portable OCI VM target lowering
+on:
+  pull_request:
+    paths:
+      - 'qualification/portable-vm-oci/**'
+      - 'tools/foundry_vm_release.py'
+      - 'tools/foundry_workload_artifact.py'
+      - '.github/workflows/qualify-portable-vm-oci.yml'
+permissions:
+  contents: read
+  packages: read
+jobs:
+  disk-shape:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-oci-target-lowering-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [raw, vhdx]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
+          path: .rdte-ghcr-producer
+          persist-credentials: false
+      - name: Admit source and independent conversion tools
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          test "$(git hash-object qualification/native-vm-storage/prepare-registry.sh)" = 70d5314fb5d8c9af629d9d339fdcadc683829211
+          python3 -m py_compile tools/foundry_vm_release.py tools/foundry_workload_artifact.py qualification/portable-vm-oci/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf skopeo
+      - name: Consume exact immutable existing GHCR release pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qualification/native-vm-storage/prepare-registry.sh "$RUNNER_TEMP/native-image" "$PWD/.rdte-ghcr-producer"
+      - name: Convert, compare virtual bytes, and observe bounded target
+        env:
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_RUN_ID,RUNNER_TEMP env PYTHONPATH="$PWD" python3 qualification/portable-vm-oci/probe.py "$RUNNER_TEMP/native-image" "$RUNNER_TEMP/portable-receipt.json" "$FORMAT"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portable-vm-${{ matrix.format }}
+          path: ${{ runner.temp }}/portable-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
+  hyperv-preflight:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-oci-target-lowering-20261205'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Read-only stock Windows Hyper-V capability census
+        shell: powershell
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:FIXTURE_SOURCE_SHA) { throw 'source mismatch' }
+          & qualification/portable-vm-oci/hyperv-preflight.ps1
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portable-vm-hyperv-preflight
+          path: ${{ runner.temp }}/hyperv-preflight.json
+          if-no-files-found: warn
+          retention-days: 7
