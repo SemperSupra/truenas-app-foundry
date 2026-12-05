@@ -1,0 +1,1495 @@
+name: RDTE generic coordinator and authority integration
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-generic-coordinator-authority.yml'
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [storage, authority]
+        repetition: [1, 2]
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      GOENV: 'off'
+      GOWORK: 'off'
+      CGO_ENABLED: '1'
+      FIXTURE_LANE: ${{ matrix.lane }}
+    steps:
+      - name: Prepare disposable source-only fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/volume-fixture"
+          mkdir -p "$RUNNER_TEMP/volume-fixture/src/internal/fixture"
+      - name: Materialize reviewed generic source 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'go.mod' <<'GENERIC_FIXTURE_SOURCE_1'
+          module example.invalid/volume-fixture
+          
+          go 1.24
+          GENERIC_FIXTURE_SOURCE_1
+      - name: Materialize reviewed generic source 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/plan.go' <<'GENERIC_FIXTURE_SOURCE_2'
+          package fixture
+          
+          import "time"
+          
+          type State string
+          const (
+          	Unknown State = "unknown"
+          	Locked State = "locked"
+          	Unlocked State = "unlocked-read-only"
+          	Mounted State = "mounted-private-read-only"
+          	Withdrawing State = "share-fenced-withdrawal-pending"
+          	Published State = "published-read-only"
+          	Draining State = "draining"
+          	Fenced State = "fenced"
+          )
+          
+          type Operation string
+          const (
+          	Unlock Operation = "unlock-read-only"
+          	Publish Operation = "publish-read-only-smb"
+          	Lock Operation = "lock"
+          )
+          
+          type Effect string
+          const (
+          	OpenReadOnly Effect = "open-read-only"
+          	MountReadOnly Effect = "mount-read-only-private"
+          	ExposeReadOnly Effect = "expose-read-only-smb"
+          	Unmount Effect = "unmount-and-verify"
+          	Withdraw Effect = "withdraw-and-drain"
+          	Close Effect = "close-and-verify"
+          	Fence Effect = "fence-and-reobserve"
+          	NoOp Effect = "verified-no-op"
+          )
+          
+          type Evidence uint8
+          const (
+          	Unobserved Evidence = iota
+          	Absent
+          	Present
+          )
+          
+          type Observation struct {
+          	Volume, Incarnation, Profile string
+          	Revision uint64
+          	ObservedAt time.Time
+          	Owned, SourceReadOnly Evidence
+          	Mapping, Filesystem, SMB, ActiveIO Evidence
+          	VolumeSessions, OpenHandles, ByteRangeLocks Evidence
+          	AccessFenced, MappingReadOnly, FilesystemReadOnly, ShareReadOnly Evidence
+          }
+          
+          type Grant struct {
+          	Principal, Volume, Incarnation string
+          	Operation Operation
+          	ExpiresAt time.Time
+          	Verified bool
+          }
+          
+          type Intent struct {
+          	Token, Volume, Incarnation string
+          	Revision uint64
+          	Operation Operation
+          }
+          
+          type Plan struct {
+          	Allowed bool
+          	Reason string
+          	State State
+          	Effect Effect
+          	ExpectedRevision uint64
+          }
+          
+          const LegacyProfile = "fixture-ro-a"
+          const MaxObservationAge = 30 * time.Second
+          
+          func known(e Evidence) bool { return e == Absent || e == Present }
+          
+          func Classify(o Observation) State {
+          	if o.Owned != Present || !known(o.Mapping) || !known(o.Filesystem) ||
+          		!known(o.SMB) || !known(o.ActiveIO) || !known(o.AccessFenced) ||
+          		!known(o.VolumeSessions) || !known(o.OpenHandles) || !known(o.ByteRangeLocks) {
+          		return Unknown
+          	}
+          	busy := o.ActiveIO == Present || o.VolumeSessions == Present ||
+          		o.OpenHandles == Present || o.ByteRangeLocks == Present
+          	if o.Mapping == Absent && o.Filesystem == Absent && o.SMB == Absent &&
+          		!busy && o.AccessFenced == Present {
+          		return Locked
+          	}
+          	if o.SourceReadOnly != Present || o.Mapping != Present ||
+          		o.MappingReadOnly != Present {
+          		return Fenced
+          	}
+          	if o.Filesystem == Present && o.FilesystemReadOnly != Present {
+          		return Fenced
+          	}
+          	if o.SMB == Present {
+          		if o.Filesystem != Present || o.ShareReadOnly != Present {
+          			return Fenced
+          		}
+          		if o.AccessFenced == Present {
+          			return Withdrawing
+          		}
+          		return Published
+          	}
+          	if o.AccessFenced != Present {
+          		return Fenced
+          	}
+          	if busy {
+          		return Draining
+          	}
+          	if o.Filesystem == Present {
+          		return Mounted
+          	}
+          	return Unlocked
+          }
+          
+          func Evaluate(i Intent, g Grant, o Observation, now time.Time) Plan {
+          	s := Classify(o)
+          	deny := func(reason string) Plan {
+          		return Plan{Reason: reason, State: s, ExpectedRevision: o.Revision}
+          	}
+          	allow := func(e Effect) Plan {
+          		return Plan{Allowed: true, State: s, Effect: e, ExpectedRevision: o.Revision}
+          	}
+          	if i.Token == "" || i.Volume == "" || i.Incarnation == "" ||
+          		o.Volume != i.Volume || o.Incarnation != i.Incarnation {
+          		return deny("identity-mismatch")
+          	}
+          	if !g.Verified || g.Principal == "" || g.Volume != i.Volume ||
+          		g.Incarnation != i.Incarnation || g.Operation != i.Operation ||
+          		now.IsZero() || !now.Before(g.ExpiresAt) {
+          		return deny("grant-denied")
+          	}
+          	if i.Revision == 0 || i.Revision != o.Revision || o.ObservedAt.IsZero() ||
+          		o.ObservedAt.After(now) || now.Sub(o.ObservedAt) > MaxObservationAge {
+          		return deny("stale-observation")
+          	}
+          	if o.Owned != Present {
+          		return deny("ownership-not-proven")
+          	}
+          	if i.Operation != Unlock && i.Operation != Publish && i.Operation != Lock {
+          		return deny("unsupported-operation")
+          	}
+          	if s == Unknown || s == Fenced {
+          		return Plan{Reason:"effect-not-proven", State:s, Effect:Fence, ExpectedRevision:o.Revision}
+          	}
+          	switch i.Operation {
+          	case Unlock:
+          		if o.Profile != LegacyProfile || o.SourceReadOnly != Present {
+          			return deny("read-only-profile-not-proven")
+          		}
+          		if s == Locked { return allow(OpenReadOnly) }
+          		if s == Unlocked { return allow(NoOp) }
+          	case Publish:
+          		if o.Profile != LegacyProfile || o.SourceReadOnly != Present {
+          			return deny("read-only-profile-not-proven")
+          		}
+          		if s == Unlocked { return allow(MountReadOnly) }
+          		if s == Mounted { return allow(ExposeReadOnly) }
+          		if s == Published { return allow(NoOp) }
+          	case Lock:
+          		if s == Locked { return allow(NoOp) }
+          		if s == Published || s == Withdrawing { return allow(Withdraw) }
+          		if s == Mounted { return allow(Unmount) }
+          		if s == Unlocked { return allow(Close) }
+          		if s == Draining { return deny("active-volume-resources-remain") }
+          	}
+          	return deny("invalid-transition")
+          }
+          GENERIC_FIXTURE_SOURCE_2
+      - name: Materialize reviewed generic source 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/plan_test.go' <<'GENERIC_FIXTURE_SOURCE_3'
+          package fixture
+          
+          import (
+          	"testing"
+          	"time"
+          )
+          
+          func TestEvaluate(t *testing.T) {
+          	now := time.Unix(1000, 0)
+          	o := Observation{Volume:"v1", Incarnation:"vm1", Profile:LegacyProfile,
+          		Revision:7, ObservedAt:now, Owned:Present, SourceReadOnly:Present,
+          		Mapping:Absent, Filesystem:Absent, SMB:Absent, ActiveIO:Absent, AccessFenced:Present,
+          		VolumeSessions:Absent, OpenHandles:Absent, ByteRangeLocks:Absent}
+          	i := Intent{Token:"token1", Volume:"v1", Incarnation:"vm1", Revision:7, Operation:Unlock}
+          	g := Grant{Principal:"user1", Volume:"v1", Incarnation:"vm1", Operation:Unlock,
+          		ExpiresAt:now.Add(time.Minute), Verified:true}
+          	mapped := func(o *Observation) {
+          		o.Mapping=Present
+          		o.MappingReadOnly=Present
+          	}
+          	mounted := func(o *Observation) {
+          		mapped(o)
+          		o.Filesystem=Present
+          		o.FilesystemReadOnly=Present
+          	}
+          	published := func(o *Observation) {
+          		mounted(o)
+          		o.SMB=Present
+          		o.ShareReadOnly=Present
+          		o.AccessFenced=Absent
+          	}
+          	tests := []struct{
+          		name string
+          		mutate func(*Intent,*Grant,*Observation)
+          		allowed bool
+          		effect Effect
+          	}{
+          		{"open",func(*Intent,*Grant,*Observation){},true,OpenReadOnly},
+          		{"wrong-volume",func(_ *Intent,g *Grant,_ *Observation){g.Volume="v2"},false,""},
+          		{"unverified",func(_ *Intent,g *Grant,_ *Observation){g.Verified=false},false,""},
+          		{"expired",func(_ *Intent,g *Grant,_ *Observation){g.ExpiresAt=now},false,""},
+          		{"wrong-operation",func(_ *Intent,g *Grant,_ *Observation){g.Operation=Lock},false,""},
+          		{"stale-revision",func(i *Intent,_ *Grant,_ *Observation){i.Revision--},false,""},
+          		{"stale-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=now.Add(-time.Minute)},false,""},
+          		{"future-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=now.Add(time.Second)},false,""},
+          		{"foreign-incarnation",func(_ *Intent,_ *Grant,o *Observation){o.Incarnation="vm2"},false,""},
+          		{"unknown-owner",func(_ *Intent,_ *Grant,o *Observation){o.Owned=Unobserved},false,""},
+          		{"unknown-mapping",func(_ *Intent,_ *Grant,o *Observation){o.Mapping=Unobserved},false,Fence},
+          		{"unknown-write-barrier",func(_ *Intent,_ *Grant,o *Observation){o.SourceReadOnly=Unobserved},false,""},
+          		{"alternate-profile-held",func(_ *Intent,_ *Grant,o *Observation){o.Profile="fixture-ro-b"},false,""},
+          		{"open-noop",func(_ *Intent,_ *Grant,o *Observation){mapped(o)},true,NoOp},
+          		{"publish",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mapped(o)},true,MountReadOnly},
+          		{"publish-locked",func(i *Intent,g *Grant,_ *Observation){i.Operation=Publish;g.Operation=Publish},false,""},
+          		{"lock-published",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;published(o)},true,Withdraw},
+          		{"lock-unlocked",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mapped(o)},true,Close},
+          		{"lock-noop",func(i *Intent,g *Grant,_ *Observation){i.Operation=Lock;g.Operation=Lock},true,NoOp},
+          		{"lock-active-io",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mapped(o);o.ActiveIO=Present},false,""},
+          		{"publish-mounted",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mounted(o)},true,ExposeReadOnly},
+          		{"publish-noop",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;published(o)},true,NoOp},
+          		{"publish-unknown-fs-ro",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mounted(o);o.FilesystemReadOnly=Unobserved},false,Fence},
+          		{"publish-writable-map",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mapped(o);o.MappingReadOnly=Absent},false,Fence},
+          		{"publish-writable-share",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;published(o);o.ShareReadOnly=Absent},false,Fence},
+          		{"publish-unknown-fence",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mounted(o);o.AccessFenced=Unobserved},false,Fence},
+          		{"lock-mounted",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mounted(o)},true,Unmount},
+          		{"lock-withdrawing",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;published(o);o.AccessFenced=Present},true,Withdraw},
+          		{"lock-mounted-busy",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mounted(o);o.ActiveIO=Present},false,""},
+          		{"lock-unproven-fence",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.AccessFenced=Unobserved},false,Fence},
+          		{"lock-open-gate-without-share",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mapped(o);o.AccessFenced=Absent},false,Fence},
+          		{"lock-unknown-sessions",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.VolumeSessions=Unobserved},false,Fence},
+          		{"lock-unknown-handles",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.OpenHandles=Unobserved},false,Fence},
+          		{"lock-unknown-byte-locks",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.ByteRangeLocks=Unobserved},false,Fence},
+          		{"unlock-unknown-byte-locks",func(_ *Intent,_ *Grant,o *Observation){o.ByteRangeLocks=Unobserved},false,Fence},
+          		{"lock-idle-session",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mounted(o);o.VolumeSessions=Present},false,""},
+          		{"lock-idle-handle",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mounted(o);o.OpenHandles=Present},false,""},
+          		{"lock-idle-byte-lock",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mounted(o);o.ByteRangeLocks=Present},false,""},
+          		{"lock-no-map-but-session",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.VolumeSessions=Present},false,Fence},
+          		{"lock-no-map-but-byte-lock",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;o.ByteRangeLocks=Present},false,Fence},
+          		{"lock-published-active-resources",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;published(o);o.VolumeSessions=Present;o.OpenHandles=Present;o.ByteRangeLocks=Present},true,Withdraw},
+          		{"lock-withdrawn-but-held-lock",func(i *Intent,g *Grant,o *Observation){i.Operation=Lock;g.Operation=Lock;mapped(o);o.ByteRangeLocks=Present},false,""},
+          		{"publish-unknown-handles",func(i *Intent,g *Grant,o *Observation){i.Operation=Publish;g.Operation=Publish;mounted(o);o.OpenHandles=Unobserved},false,Fence},
+          		{"inconsistent",func(_ *Intent,_ *Grant,o *Observation){o.SMB=Present},false,Fence},
+          	}
+          	for _,tc:=range tests {
+          		t.Run(tc.name,func(t *testing.T){
+          			ii,gg,oo:=i,g,o;tc.mutate(&ii,&gg,&oo)
+          			p:=Evaluate(ii,gg,oo,now)
+          			if p.Allowed!=tc.allowed || p.Effect!=tc.effect {
+          				t.Fatalf("got %+v, want allowed=%t effect=%q",p,tc.allowed,tc.effect)
+          			}
+          		})
+          	}
+          }
+          GENERIC_FIXTURE_SOURCE_3
+      - name: Materialize reviewed generic source 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/ledger_linux.go' <<'GENERIC_FIXTURE_SOURCE_4'
+          //go:build linux
+          
+          package fixture
+          
+          import (
+          	"bytes"
+          	"crypto/sha256"
+          	"encoding/hex"
+          	"encoding/json"
+          	"errors"
+          	"io"
+          	"os"
+          	"path/filepath"
+          	"regexp"
+          	"syscall"
+          	"time"
+          )
+          
+          type Ledger struct { root string }
+          
+          type ReceiptStatus string
+          const (
+          	Reserved ReceiptStatus = "reserved-effect-unresolved"
+          	ObservedComplete ReceiptStatus = "observed-complete"
+          	ObservedNoOp ReceiptStatus = "observed-no-op"
+          	ReconciledLocked ReceiptStatus = "reconciled-locked"
+          )
+          
+          type StepReceipt struct {
+          	TokenDigest string
+          	PrincipalDigest string
+          	Operation Operation
+          	Effect Effect
+          	ExpectedRevision uint64
+          	ObservedRevision uint64
+          	ReservedAt time.Time
+          	CompletedAt time.Time
+          	Status ReceiptStatus
+          }
+          
+          type Reservation struct {
+          	Dispatch bool
+          	Disposition string
+          	Receipt *StepReceipt
+          }
+          
+          var (
+          	ErrLedgerIO = errors.New("ledger-io")
+          	ErrLedgerCorrupt = errors.New("ledger-corrupt")
+          	ErrLedgerBusy = errors.New("ledger-busy")
+          	ErrLedgerRefused = errors.New("ledger-refused")
+          )
+          const ledgerSchema = "fixture-ledger/v1"
+          const maxLedgerRecords = 4096
+          const maxLedgerBytes = 4 << 20
+          var opaqueID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$`)
+          var digestID = regexp.MustCompile(`^[a-f0-9]{64}$`)
+          
+          type volumeJournal struct {
+          	Schema string
+          	Volume string
+          	Incarnation string
+          	Revision uint64
+          	ObservationDigest string
+          	Active string
+          	Records map[string]StepReceipt
+          }
+          
+          func digest(b []byte) string {
+          	x := sha256.Sum256(b)
+          	return hex.EncodeToString(x[:])
+          }
+          func validOp(op Operation) bool { return op == Unlock || op == Publish || op == Lock }
+          func validEffect(op Operation, e Effect) bool {
+          	switch op {
+          	case Unlock: return e == OpenReadOnly || e == NoOp
+          	case Publish: return e == MountReadOnly || e == ExposeReadOnly || e == NoOp
+          	case Lock: return e == Withdraw || e == Unmount || e == Close || e == NoOp
+          	}
+          	return false
+          }
+          
+          func OpenLedger(root string) (*Ledger, error) {
+          	if !filepath.IsAbs(root) || filepath.Clean(root) != root { return nil, ErrLedgerRefused }
+          	resolved, err := filepath.EvalSymlinks(root)
+          	if err != nil || resolved != root { return nil, ErrLedgerRefused }
+          	st, err := os.Lstat(root)
+          	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 { return nil, ErrLedgerRefused }
+          	sys, ok := st.Sys().(*syscall.Stat_t)
+          	if !ok || sys.Uid != uint32(os.Geteuid()) { return nil, ErrLedgerRefused }
+          	return &Ledger{root:root}, nil
+          }
+          func (l *Ledger) name(volume string) string { return filepath.Join(l.root, "vol-"+digest([]byte(volume))) }
+          
+          func openOwnerFile(path string, flags int) (*os.File, error) {
+          	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0600)
+          	if err != nil {
+          		if errors.Is(err, syscall.ENOENT) { return nil, os.ErrNotExist }
+          		return nil, ErrLedgerIO
+          	}
+          	f := os.NewFile(uintptr(fd), path)
+          	st, err := f.Stat()
+          	if err != nil { f.Close(); return nil, ErrLedgerIO }
+          	sys, ok := st.Sys().(*syscall.Stat_t)
+          	if !ok || sys.Uid != uint32(os.Geteuid()) || sys.Nlink != 1 || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+          		f.Close(); return nil, ErrLedgerRefused
+          	}
+          	return f,nil
+          }
+          
+          func (l *Ledger) withLock(volume string, fn func(string) error) error {
+          	if l == nil || !opaqueID.MatchString(volume) { return ErrLedgerRefused }
+          	base := l.name(volume)
+          	f, err := openOwnerFile(base+".lock", syscall.O_RDWR|syscall.O_CREAT)
+          	if err != nil { return ErrLedgerIO }
+          	defer f.Close()
+          	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+          		if errors.Is(err,syscall.EWOULDBLOCK) || errors.Is(err,syscall.EAGAIN) { return ErrLedgerBusy }
+          		return ErrLedgerIO
+          	}
+          	defer syscall.Flock(int(f.Fd()),syscall.LOCK_UN)
+          	return fn(base+".json")
+          }
+          
+          func validateJournal(j *volumeJournal, volume string) bool {
+          	if j.Schema != ledgerSchema || j.Volume != volume || !opaqueID.MatchString(j.Incarnation) ||
+          		j.Revision == 0 || !digestID.MatchString(j.ObservationDigest) || j.Records == nil ||
+          		len(j.Records) == 0 || len(j.Records) > maxLedgerRecords { return false }
+          	active := ""
+          	for k,r := range j.Records {
+          		if !digestID.MatchString(k) || k != r.TokenDigest || !digestID.MatchString(r.PrincipalDigest) ||
+          			!validEffect(r.Operation,r.Effect) || r.ExpectedRevision == 0 ||
+          			r.ExpectedRevision > j.Revision || r.ReservedAt.IsZero() { return false }
+          		switch r.Status {
+          		case Reserved:
+          			if active != "" || r.Effect == NoOp || r.ObservedRevision != 0 || !r.CompletedAt.IsZero() ||
+          				r.ExpectedRevision != j.Revision { return false }
+          			active = k
+          		case ObservedNoOp:
+          			if r.Effect != NoOp || r.ObservedRevision != r.ExpectedRevision || r.CompletedAt.Before(r.ReservedAt) { return false }
+          		case ObservedComplete, ReconciledLocked:
+          			if r.Effect == NoOp || r.ObservedRevision <= r.ExpectedRevision ||
+          				r.ObservedRevision > j.Revision || !r.CompletedAt.After(r.ReservedAt) { return false }
+          		default: return false
+          		}
+          	}
+          	return active == j.Active
+          }
+          
+          func readJournal(path, volume string) (*volumeJournal,error) {
+          	f,err := openOwnerFile(path,syscall.O_RDONLY)
+          	if errors.Is(err,os.ErrNotExist) { return nil,nil }
+          	if err != nil { return nil,err }
+          	defer f.Close()
+          	b,err := io.ReadAll(io.LimitReader(f,maxLedgerBytes+1))
+          	if err != nil { return nil,ErrLedgerIO }
+          	if len(b)>maxLedgerBytes { return nil,ErrLedgerCorrupt }
+          	var j volumeJournal
+          	dec := json.NewDecoder(bytes.NewReader(b))
+          	dec.DisallowUnknownFields()
+          	if err=dec.Decode(&j); err!=nil { return nil,ErrLedgerCorrupt }
+          	var trailing any
+          	if err=dec.Decode(&trailing); err!=io.EOF || !validateJournal(&j,volume) { return nil,ErrLedgerCorrupt }
+          	canonical,err:=json.Marshal(&j)
+          	if err!=nil || !bytes.Equal(b,canonical) { return nil,ErrLedgerCorrupt }
+          	return &j,nil
+          }
+          
+          func (l *Ledger) persist(path string,j *volumeJournal) error {
+          	if !validateJournal(j,j.Volume) { return ErrLedgerCorrupt }
+          	b,err := json.Marshal(j)
+          	if err!=nil || len(b)>maxLedgerBytes { return ErrLedgerIO }
+          	f,err := os.CreateTemp(l.root,".ledger-")
+          	if err!=nil { return ErrLedgerIO }
+          	tmp:=f.Name()
+          	defer os.Remove(tmp)
+          	defer f.Close()
+          	if _,err=f.Write(b); err!=nil { return ErrLedgerIO }
+          	if err=f.Sync(); err!=nil { return ErrLedgerIO }
+          	if err=f.Close(); err!=nil { return ErrLedgerIO }
+          	if err=os.Rename(tmp,path); err!=nil { return ErrLedgerIO }
+          	d,err:=os.Open(l.root)
+          	if err!=nil { return ErrLedgerIO }
+          	defer d.Close()
+          	if err=d.Sync(); err!=nil { return ErrLedgerIO }
+          	return nil
+          }
+          
+          func freshOwned(o Observation,now time.Time) bool {
+          	return !now.IsZero() && o.Revision>0 && !o.ObservedAt.IsZero() &&
+          		!o.ObservedAt.After(now) && now.Sub(o.ObservedAt)<=MaxObservationAge &&
+          		o.Owned==Present
+          }
+          
+          func observationDigest(o Observation) string {
+          	o.ObservedAt=time.Time{}
+          	b,_:=json.Marshal(o)
+          	return digest(b)
+          }
+          
+          func (l *Ledger) Reserve(i Intent,g Grant,o Observation,now time.Time)(Reservation,error) {
+          	out:=Reservation{Disposition:"refused"}
+          	if !opaqueID.MatchString(i.Token) || !opaqueID.MatchString(i.Volume) ||
+          		!opaqueID.MatchString(i.Incarnation) || !opaqueID.MatchString(g.Principal) ||
+          		!validOp(i.Operation) || i.Volume!=o.Volume || i.Incarnation!=o.Incarnation ||
+          		!g.Verified || g.Volume!=i.Volume || g.Incarnation!=i.Incarnation ||
+          		g.Operation!=i.Operation || !now.Before(g.ExpiresAt) || !freshOwned(o,now) {
+          		return out,ErrLedgerRefused
+          	}
+          	token,principal:=digest([]byte(i.Token)),digest([]byte(g.Principal))
+          	err:=l.withLock(i.Volume,func(path string)error{
+          		j,err:=readJournal(path,i.Volume)
+          		if err!=nil { return err }
+          		if j!=nil {
+          			if j.Incarnation!=i.Incarnation { out.Disposition="incarnation-reconciliation-required"; return nil }
+          			if prior,ok:=j.Records[token];ok {
+          				if prior.PrincipalDigest!=principal || prior.Operation!=i.Operation || prior.ExpectedRevision!=i.Revision {
+          					return ErrLedgerRefused
+          				}
+          				out=Reservation{Disposition:"historical-replay",Receipt:&prior}
+          				return nil
+          			}
+          			if j.Active!="" { out.Disposition="unresolved-prior-effect"; return nil }
+          			if len(j.Records)>=maxLedgerRecords { out.Disposition="capacity-hold"; return nil }
+          			if o.Revision<j.Revision || (o.Revision==j.Revision && observationDigest(o)!=j.ObservationDigest) {
+          				out.Disposition="revision-conflict";return nil
+          			}
+          		}
+          		p:=Evaluate(i,g,o,now)
+          		if !p.Allowed || !validEffect(i.Operation,p.Effect) {
+          			out.Disposition="plan-denied";return nil
+          		}
+          		if j==nil { j=&volumeJournal{Schema:ledgerSchema,Volume:i.Volume,Incarnation:i.Incarnation,Records:map[string]StepReceipt{}} }
+          		rec:=StepReceipt{TokenDigest:token,PrincipalDigest:principal,Operation:i.Operation,Effect:p.Effect,ExpectedRevision:i.Revision,ReservedAt:now,Status:Reserved}
+          		j.Revision=o.Revision;j.ObservationDigest=observationDigest(o)
+          		if p.Effect==NoOp {
+          			rec.Status=ObservedNoOp;rec.CompletedAt=now;rec.ObservedRevision=o.Revision
+          		} else { j.Active=token }
+          		j.Records[token]=rec
+          		if err=l.persist(path,j);err!=nil { return err }
+          		if p.Effect==NoOp { out=Reservation{Disposition:"observed-no-op",Receipt:&rec} } else {
+          			out=Reservation{Dispatch:true,Disposition:"new-reservation",Receipt:&rec}
+          		}
+          		return nil
+          	})
+          	if err!=nil { return Reservation{Disposition:"refused"},err }
+          	return out,nil
+          }
+          
+          func (l *Ledger) CheckPending(i Intent, g Grant, o Observation, now time.Time) error {
+          	if !opaqueID.MatchString(i.Token) || !opaqueID.MatchString(i.Volume) ||
+          		!opaqueID.MatchString(i.Incarnation) || !opaqueID.MatchString(g.Principal) ||
+          		!validOp(i.Operation) || i.Volume != o.Volume || i.Incarnation != o.Incarnation ||
+          		!g.Verified || g.Volume != i.Volume || g.Incarnation != i.Incarnation ||
+          		g.Operation != i.Operation || !now.Before(g.ExpiresAt) || !freshOwned(o, now) {
+          		return ErrLedgerRefused
+          	}
+          	key := digest([]byte(i.Token))
+          	return l.withLock(i.Volume, func(path string) error {
+          		j, err := readJournal(path, i.Volume)
+          		if err != nil { return err }
+          		if j == nil || j.Incarnation != i.Incarnation || j.Active != key ||
+          			j.Revision != i.Revision || o.Revision != j.Revision ||
+          			observationDigest(o) != j.ObservationDigest {
+          			return ErrLedgerRefused
+          		}
+          		rec, ok := j.Records[key]
+          		if !ok || rec.Status != Reserved || rec.PrincipalDigest != digest([]byte(g.Principal)) ||
+          			rec.Operation != i.Operation || rec.ExpectedRevision != i.Revision ||
+          			!o.ObservedAt.After(rec.ReservedAt) || now.Before(rec.ReservedAt) {
+          			return ErrLedgerRefused
+          		}
+          		p := Evaluate(i, g, o, now)
+          		if !p.Allowed || p.Effect == NoOp || p.Effect != rec.Effect ||
+          			p.ExpectedRevision != rec.ExpectedRevision {
+          			return ErrLedgerRefused
+          		}
+          		return nil
+          	})
+          }
+          
+          func observedEffect(e Effect,o Observation) bool {
+          	s:=Classify(o)
+          	switch e {
+          	case OpenReadOnly:return s==Unlocked && o.Profile==LegacyProfile
+          	case MountReadOnly:return s==Mounted && o.Profile==LegacyProfile
+          	case ExposeReadOnly:return s==Published && o.Profile==LegacyProfile
+          	case Withdraw:return (s==Mounted || s==Draining) && o.Filesystem==Present && o.SMB==Absent && o.AccessFenced==Present
+          	case Unmount:return s==Unlocked
+          	case Close:return s==Locked
+          	}
+          	return false
+          }
+          
+          func (l *Ledger) Complete(volume,incarnation,token string,o Observation,workerRetired Evidence,reconcileLocked bool,now time.Time)(StepReceipt,error) {
+          	var out StepReceipt
+          	if !opaqueID.MatchString(volume) || !opaqueID.MatchString(incarnation) || !opaqueID.MatchString(token) ||
+          		o.Volume!=volume || o.Incarnation!=incarnation || workerRetired!=Present || !freshOwned(o,now) {
+          		return out,ErrLedgerRefused
+          	}
+          	key:=digest([]byte(token))
+          	err:=l.withLock(volume,func(path string)error{
+          		j,err:=readJournal(path,volume)
+          		if err!=nil { return err }
+          		if j==nil || j.Incarnation!=incarnation || j.Active!=key { return ErrLedgerRefused }
+          		rec,ok:=j.Records[key]
+          		if !ok || rec.Status!=Reserved || o.Revision<=j.Revision ||
+          			!o.ObservedAt.After(rec.ReservedAt) || !now.After(rec.ReservedAt) { return ErrLedgerRefused }
+          		if reconcileLocked {
+          			if Classify(o)!=Locked { return ErrLedgerRefused }
+          			rec.Status=ReconciledLocked
+          		} else {
+          			if !observedEffect(rec.Effect,o) { return ErrLedgerRefused }
+          			rec.Status=ObservedComplete
+          		}
+          		rec.ObservedRevision=o.Revision;rec.CompletedAt=now
+          		j.Records[key]=rec;j.Active="";j.Revision=o.Revision;j.ObservationDigest=observationDigest(o)
+          		if err=l.persist(path,j);err!=nil { return err }
+          		out=rec
+          		return nil
+          	})
+          	if err!=nil { return StepReceipt{},err }
+          	return out,nil
+          }
+          GENERIC_FIXTURE_SOURCE_4
+      - name: Materialize reviewed generic source 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/ledger_linux_test.go' <<'GENERIC_FIXTURE_SOURCE_5'
+          //go:build linux
+          
+          package fixture
+          
+          import (
+          	"errors"
+          	"os"
+          	"path/filepath"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"testing"
+          	"time"
+          )
+          
+          func ledgerFixture(t *testing.T)(*Ledger,Intent,Grant,Observation,time.Time) {
+          	t.Helper()
+          	root:=filepath.Join(t.TempDir(),"journal")
+          	if err:=os.Mkdir(root,0700);err!=nil {t.Fatal(err)}
+          	l,err:=OpenLedger(root);if err!=nil {t.Fatal(err)}
+          	now:=time.Unix(1000,0)
+          	i:=Intent{Token:"token-1",Volume:"v1",Incarnation:"boot-1",Revision:7,Operation:Unlock}
+          	g:=Grant{Principal:"user-1",Volume:i.Volume,Incarnation:i.Incarnation,Operation:i.Operation,Verified:true,ExpiresAt:now.Add(time.Hour)}
+          	o:=Observation{Volume:i.Volume,Incarnation:i.Incarnation,Profile:LegacyProfile,Revision:i.Revision,ObservedAt:now,Owned:Present,SourceReadOnly:Present,Mapping:Absent,Filesystem:Absent,SMB:Absent,ActiveIO:Absent,AccessFenced:Present,VolumeSessions:Absent,OpenHandles:Absent,ByteRangeLocks:Absent}
+          	return l,i,g,o,now
+          }
+          func mappedAfter(o Observation,now time.Time)Observation{
+          	o.Mapping=Present;o.MappingReadOnly=Present;o.Revision++;o.ObservedAt=now.Add(time.Second);return o
+          }
+          func mustReserve(t *testing.T,l *Ledger,i Intent,g Grant,o Observation,now time.Time)Reservation{
+          	t.Helper();r,err:=l.Reserve(i,g,o,now);if err!=nil||!r.Dispatch||r.Receipt==nil||r.Receipt.Status!=Reserved{t.Fatalf("reservation: %+v %v",r,err)};return r
+          }
+          func TestLedgerDurableReplayAndSibling(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t)
+          	mustReserve(t,l,i,g,o,now)
+          	l2,err:=OpenLedger(l.root);if err!=nil{t.Fatal(err)}
+          	r,err:=l2.Reserve(i,g,o,now)
+          	if err!=nil||r.Dispatch||r.Disposition!="historical-replay"||r.Receipt==nil||r.Receipt.Status!=Reserved{t.Fatalf("replay %+v %v",r,err)}
+          	i2:=i;i2.Token="token-2"
+          	r,err=l2.Reserve(i2,g,o,now);if err!=nil||r.Dispatch||r.Disposition!="unresolved-prior-effect"{t.Fatalf("unresolved %+v %v",r,err)}
+          	i2.Volume="v2";g.Volume="v2";o.Volume="v2"
+          	mustReserve(t,l2,i2,g,o,now)
+          }
+          func TestLedgerBindingRefusals(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t)
+          	mustReserve(t,l,i,g,o,now)
+          	tests:=[]struct{name string;change func(*Intent,*Grant,*Observation)}{
+          		{"principal",func(_ *Intent,g *Grant,_ *Observation){g.Principal="other"}},
+          		{"operation",func(i *Intent,g *Grant,_ *Observation){i.Operation=Lock;g.Operation=Lock}},
+          		{"revision",func(i *Intent,_ *Grant,_ *Observation){i.Revision++}},
+          		{"expired",func(_ *Intent,g *Grant,_ *Observation){g.ExpiresAt=now}},
+          		{"unverified",func(_ *Intent,g *Grant,_ *Observation){g.Verified=false}},
+          		{"path",func(i *Intent,_ *Grant,_ *Observation){i.Token="../unsafe"}},
+          		{"wrong-volume",func(_ *Intent,g *Grant,_ *Observation){g.Volume="v2"}},
+          		{"stale-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=now.Add(-time.Hour)}},
+          	}
+          	for _,tc:=range tests{t.Run(tc.name,func(t *testing.T){
+          		ii,gg,oo:=i,g,o;tc.change(&ii,&gg,&oo)
+          		r,err:=l.Reserve(ii,gg,oo,now)
+          		if !errors.Is(err,ErrLedgerRefused)||r.Dispatch||r.Receipt!=nil{t.Fatalf("unexpected disclosure/dispatch %+v %v",r,err)}
+          	})}
+          }
+          func TestLedgerCompletionAndRevision(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t);mustReserve(t,l,i,g,o,now)
+          	next:=mappedAfter(o,now);later:=next.ObservedAt
+          	for _,tc:=range []struct{name string;obs Observation;retired Evidence}{
+          		{"same-revision",func()Observation{x:=next;x.Revision=i.Revision;return x}(),Present},
+          		{"unretired",next,Unobserved},
+          		{"unproven-effect",func()Observation{x:=next;x.MappingReadOnly=Unobserved;return x}(),Present},
+          		{"wrong-incarnation",func()Observation{x:=next;x.Incarnation="foreign";return x}(),Present},
+          		{"old-observation",func()Observation{x:=next;x.ObservedAt=now.Add(-time.Second);return x}(),Present},
+          	}{t.Run(tc.name,func(t *testing.T){
+          		if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,tc.obs,tc.retired,false,later);!errors.Is(err,ErrLedgerRefused){t.Fatalf("unexpected completion %v",err)}
+          	})}
+          	rec,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,false,later)
+          	if err!=nil||rec.Status!=ObservedComplete||rec.ObservedRevision!=next.Revision{t.Fatalf("completion %+v %v",rec,err)}
+          	r,err:=l.Reserve(i,g,next,later);if err!=nil||r.Dispatch||r.Receipt.Status!=ObservedComplete{t.Fatalf("terminal replay %+v %v",r,err)}
+          	i.Token="token-2"
+          	r,err=l.Reserve(i,g,o,now);if err!=nil||r.Dispatch||r.Disposition!="revision-conflict"{t.Fatalf("old revision %+v %v",r,err)}
+          	i.Revision=next.Revision
+          	conflict:=next;conflict.AccessFenced=Absent
+          	r,err=l.Reserve(i,g,conflict,later);if err!=nil||r.Dispatch||r.Disposition!="revision-conflict"{t.Fatalf("same revision drift %+v %v",r,err)}
+          	r,err=l.Reserve(i,g,next,later)
+          	if err!=nil||r.Dispatch||r.Disposition!="observed-no-op"||r.Receipt.Status!=ObservedNoOp{t.Fatalf("noop %+v %v",r,err)}
+          }
+          func TestLedgerExplicitReconcileLocked(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t);mustReserve(t,l,i,g,o,now)
+          	next:=o;next.Revision++;next.ObservedAt=now.Add(time.Second)
+          	if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,false,next.ObservedAt);!errors.Is(err,ErrLedgerRefused){t.Fatal("unobserved effect accepted")}
+          	r,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,true,next.ObservedAt)
+          	if err!=nil||r.Status!=ReconciledLocked{t.Fatalf("locked reconciliation %+v %v",r,err)}
+          	rr,err:=l.Reserve(i,g,next,next.ObservedAt)
+          	if err!=nil||rr.Dispatch||rr.Receipt.Status!=ReconciledLocked{t.Fatalf("replay %+v %v",rr,err)}
+          	i.Token="fresh";i.Revision=next.Revision
+          	mustReserve(t,l,i,g,next,next.ObservedAt)
+          }
+          func TestLedgerIncarnationHold(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t);mustReserve(t,l,i,g,o,now)
+          	i.Token="other";i.Incarnation="boot-2";g.Incarnation=i.Incarnation;o.Incarnation=i.Incarnation
+          	r,err:=l.Reserve(i,g,o,now);if err!=nil||r.Dispatch||r.Disposition!="incarnation-reconciliation-required"{t.Fatalf("incarnation %+v %v",r,err)}
+          }
+          func TestLedgerConcurrentReservation(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t)
+          	var n atomic.Int32
+          	var wg sync.WaitGroup
+          	for j:=0;j<20;j++{wg.Add(1);go func(){defer wg.Done()
+          		other,err:=OpenLedger(l.root);if err!=nil{t.Error(err);return}
+          		r,err:=other.Reserve(i,g,o,now)
+          		if err!=nil&&!errors.Is(err,ErrLedgerBusy){t.Error(err)}
+          		if r.Dispatch{n.Add(1)}
+          	}()}
+          	wg.Wait();if n.Load()!=1{t.Fatalf("dispatches %d",n.Load())}
+          }
+          func TestLedgerCorruptionAndNoSecrets(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t);mustReserve(t,l,i,g,o,now)
+          	p:=l.name(i.Volume)+".json"
+          	b,err:=os.ReadFile(p);if err!=nil{t.Fatal(err)}
+          	if strings.Contains(string(b),i.Token)||strings.Contains(string(b),g.Principal){t.Fatal("raw token/principal persisted")}
+          	if err=os.WriteFile(p,[]byte("{broken"),0600);err!=nil{t.Fatal(err)}
+          	i.Token="fresh"
+          	r,err:=l.Reserve(i,g,o,now);if !errors.Is(err,ErrLedgerCorrupt)||r.Dispatch{t.Fatalf("corruption accepted %+v %v",r,err)}
+          }
+          func TestLedgerUnsafeDirectoryAndSymlink(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t)
+          	bad:=filepath.Join(t.TempDir(),"bad")
+          	if err:=os.Mkdir(bad,0755);err!=nil{t.Fatal(err)}
+          	if err:=os.Chmod(bad,0755);err!=nil{t.Fatal(err)}
+          	st,err:=os.Lstat(bad);if err!=nil||st.Mode().Perm()!=0755{t.Fatalf("unsafe fixture mode not established: %v %v",st,err)}
+          	t.Log("OBSERVED unsafe fixture mode 0755")
+          	if _,err:=OpenLedger(bad);!errors.Is(err,ErrLedgerRefused){t.Fatal("unsafe directory admitted")}
+          	p:=l.name(i.Volume)+".json"
+          	target:=filepath.Join(l.root,"foreign")
+          	if err:=os.WriteFile(target,[]byte("unchanged"),0600);err!=nil{t.Fatal(err)}
+          	if err:=os.Symlink(target,p);err!=nil{t.Fatal(err)}
+          	r,err:=l.Reserve(i,g,o,now)
+          	if err==nil||r.Dispatch{t.Fatalf("symlink accepted %+v %v",r,err)}
+          	b,err:=os.ReadFile(target);if err!=nil||string(b)!="unchanged"{t.Fatal("foreign file changed")}
+          }
+          func TestLedgerMountPublishWithdrawDrainClose(t *testing.T){
+          	l,i,g,o,now:=ledgerFixture(t)
+          	step:=func(op Operation,e Effect,next func(*Observation)){
+          		i.Operation=op;g.Operation=op;i.Revision=o.Revision
+          		r:=mustReserve(t,l,i,g,o,now)
+          		if r.Receipt.Effect!=e{t.Fatalf("effect %s expected %s",r.Receipt.Effect,e)}
+          		next(&o);now=now.Add(time.Second);o.Revision++;o.ObservedAt=now
+          		rec,err:=l.Complete(i.Volume,i.Incarnation,i.Token,o,Present,false,now)
+          		if err!=nil||rec.Status!=ObservedComplete{t.Fatalf("complete %+v %v",rec,err)}
+          		i.Token+="x"
+          	}
+          	step(Unlock,OpenReadOnly,func(o *Observation){o.Mapping=Present;o.MappingReadOnly=Present})
+          	step(Publish,MountReadOnly,func(o *Observation){o.Filesystem=Present;o.FilesystemReadOnly=Present})
+          	step(Publish,ExposeReadOnly,func(o *Observation){o.SMB=Present;o.ShareReadOnly=Present;o.AccessFenced=Absent})
+          	step(Lock,Withdraw,func(o *Observation){o.SMB=Absent;o.AccessFenced=Present;o.ActiveIO=Present})
+          	i.Revision=o.Revision
+          	r,err:=l.Reserve(i,g,o,now);if err!=nil||r.Dispatch||r.Disposition!="plan-denied"{t.Fatalf("busy teardown %+v %v",r,err)}
+          	o.ActiveIO=Absent;o.Revision++;now=now.Add(time.Second);o.ObservedAt=now
+          	step(Lock,Unmount,func(o *Observation){o.Filesystem=Absent})
+          	step(Lock,Close,func(o *Observation){o.Mapping=Absent})
+          	if Classify(o)!=Locked{t.Fatal("not locked")}
+          }
+          
+          func TestLedgerIndependentCensusGates(t *testing.T) {
+          	for _,tc:=range []struct{name string; mutate func(*Observation)}{
+          		{"unknown-sessions",func(o *Observation){o.VolumeSessions=Unobserved}},
+          		{"unknown-handles",func(o *Observation){o.OpenHandles=Unobserved}},
+          		{"unknown-locks",func(o *Observation){o.ByteRangeLocks=Unobserved}},
+          		{"positive-sessions",func(o *Observation){o.VolumeSessions=Present}},
+          		{"positive-handles",func(o *Observation){o.OpenHandles=Present}},
+          		{"positive-locks",func(o *Observation){o.ByteRangeLocks=Present}},
+          	}{t.Run(tc.name,func(t *testing.T){
+          		l,i,g,o,now:=ledgerFixture(t)
+          		i.Operation=Lock;g.Operation=Lock
+          		tc.mutate(&o)
+          		r,err:=l.Reserve(i,g,o,now)
+          		if err!=nil||r.Dispatch||r.Receipt!=nil||r.Disposition!="plan-denied"{t.Fatalf("unsafe locked no-op %+v %v",r,err)}
+          		o.Mapping=Present;o.MappingReadOnly=Present
+          		r,err=l.Reserve(i,g,o,now)
+          		if err!=nil||r.Dispatch||r.Receipt!=nil||r.Disposition!="plan-denied"{t.Fatalf("unsafe teardown %+v %v",r,err)}
+          	})}
+          }
+          
+          func TestLedgerCensusLossAfterDispatch(t *testing.T) {
+          	l,i,g,o,now:=ledgerFixture(t)
+          	o.Mapping=Present;o.MappingReadOnly=Present
+          	i.Operation=Lock;g.Operation=Lock
+          	mustReserve(t,l,i,g,o,now)
+          	next:=o;next.Mapping=Absent;next.Revision++;next.ObservedAt=now.Add(time.Second)
+          	for _,mutate:=range []func(*Observation){
+          		func(x *Observation){x.VolumeSessions=Unobserved},
+          		func(x *Observation){x.OpenHandles=Present},
+          		func(x *Observation){x.ByteRangeLocks=Unobserved},
+          	}{
+          		x:=next;mutate(&x)
+          		for _,reconcile:=range []bool{false,true}{
+          			if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,x,Present,reconcile,next.ObservedAt);!errors.Is(err,ErrLedgerRefused){t.Fatalf("unsafe completion %+v %v",x,err)}
+          		}
+          	}
+          	other:=i;other.Token="fresh";other.Revision=next.Revision
+          	r,err:=l.Reserve(other,g,next,next.ObservedAt)
+          	if err!=nil||r.Dispatch||r.Disposition!="unresolved-prior-effect"{t.Fatalf("lost hold %+v %v",r,err)}
+          	rec,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,false,next.ObservedAt)
+          	if err!=nil||rec.Status!=ObservedComplete{t.Fatalf("proven completion %+v %v",rec,err)}
+          }
+          
+          func TestLedgerRefusesNoncanonicalJournal(t *testing.T) {
+          	l,i,g,o,now:=ledgerFixture(t)
+          	mustReserve(t,l,i,g,o,now)
+          	p:=l.name(i.Volume)+".json"
+          	original,err:=os.ReadFile(p)
+          	if err!=nil {t.Fatal(err)}
+          	raw:=string(original)
+          	token:=digest([]byte(i.Token))
+          	for _,tc:=range []struct{name,from,to string}{
+          		{"duplicate-active",`"Active":"`+token+`"`,`"Active":"","Active":"`+token+`"`},
+          		{"case-alias-revision",`"Revision":7`,`"revision":6,"Revision":7`},
+          		{"duplicate-record-status",`"Status":"reserved-effect-unresolved"`,`"Status":"observed-complete","Status":"reserved-effect-unresolved"`},
+          		{"noncanonical-whitespace",`"Schema":`,`"Schema" : `},
+          	} {
+          		t.Run(tc.name,func(t *testing.T){
+          			if strings.Count(raw,tc.from)!=1 {t.Fatal("fixture anchor mismatch")}
+          			bad:=strings.Replace(raw,tc.from,tc.to,1)
+          			if err:=os.WriteFile(p,[]byte(bad),0600);err!=nil {t.Fatal(err)}
+          			r,err:=l.Reserve(i,g,o,now)
+          			if !errors.Is(err,ErrLedgerCorrupt)||r.Dispatch||r.Receipt!=nil {
+          				t.Fatalf("ambiguous replay accepted %+v %v",r,err)
+          			}
+          			fresh:=i;fresh.Token="new-token"
+          			r,err=l.Reserve(fresh,g,o,now)
+          			if !errors.Is(err,ErrLedgerCorrupt)||r.Dispatch||r.Receipt!=nil {
+          				t.Fatalf("ambiguous reserve accepted %+v %v",r,err)
+          			}
+          			next:=mappedAfter(o,now)
+          			if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,false,next.ObservedAt);!errors.Is(err,ErrLedgerCorrupt){
+          				t.Fatalf("ambiguous completion accepted %v",err)
+          			}
+          			after,err:=os.ReadFile(p)
+          			if err!=nil||string(after)!=bad {t.Fatal("corrupt journal modified")}
+          		})
+          	}
+          	if err:=os.WriteFile(p,original,0600);err!=nil {t.Fatal(err)}
+          	r,err:=l.Reserve(i,g,o,now)
+          	if err!=nil||r.Dispatch||r.Receipt==nil||r.Disposition!="historical-replay" {
+          		t.Fatalf("canonical record refused %+v %v",r,err)
+          	}
+          }
+          
+          func TestLedgerPendingRevalidation(t *testing.T) {
+          	l,i,g,o,now:=ledgerFixture(t)
+          	fresh:=o;fresh.ObservedAt=now.Add(time.Second)
+          	later:=fresh.ObservedAt
+          	if err:=l.CheckPending(i,g,fresh,later);!errors.Is(err,ErrLedgerRefused){
+          		t.Fatalf("unreserved accepted %v",err)
+          	}
+          	mustReserve(t,l,i,g,o,now)
+          	p:=l.name(i.Volume)+".json"
+          	before,err:=os.ReadFile(p);if err!=nil{t.Fatal(err)}
+          	for _,tc:=range []struct{name string;change func(*Intent,*Grant,*Observation)}{
+          		{"expired",func(_ *Intent,g *Grant,_ *Observation){g.ExpiresAt=later}},
+          		{"revoked",func(_ *Intent,g *Grant,_ *Observation){g.Verified=false}},
+          		{"other-principal",func(_ *Intent,g *Grant,_ *Observation){g.Principal="other"}},
+          		{"other-token",func(i *Intent,_ *Grant,_ *Observation){i.Token="other"}},
+          		{"other-operation",func(i *Intent,g *Grant,_ *Observation){i.Operation=Lock;g.Operation=Lock}},
+          		{"other-volume",func(i *Intent,g *Grant,o *Observation){i.Volume="v2";g.Volume=i.Volume;o.Volume=i.Volume}},
+          		{"other-incarnation",func(i *Intent,g *Grant,o *Observation){i.Incarnation="boot-2";g.Incarnation=i.Incarnation;o.Incarnation=i.Incarnation}},
+          		{"generation-change",func(i *Intent,_ *Grant,o *Observation){i.Revision++;o.Revision++}},
+          		{"ownership-lost",func(_ *Intent,_ *Grant,o *Observation){o.Owned=Unobserved}},
+          		{"fence-lost",func(_ *Intent,_ *Grant,o *Observation){o.AccessFenced=Absent}},
+          		{"lock-census-lost",func(_ *Intent,_ *Grant,o *Observation){o.ByteRangeLocks=Unobserved}},
+          		{"profile-change",func(_ *Intent,_ *Grant,o *Observation){o.Profile="other"}},
+          		{"already-mapped",func(_ *Intent,_ *Grant,o *Observation){o.Mapping=Present;o.MappingReadOnly=Present}},
+          		{"pre-reservation-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=now.Add(-time.Second)}},
+          		{"same-time-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=now}},
+          		{"future-observation",func(_ *Intent,_ *Grant,o *Observation){o.ObservedAt=later.Add(time.Second)}},
+          	}{t.Run(tc.name,func(t *testing.T){
+          		ii,gg,oo:=i,g,fresh;tc.change(&ii,&gg,&oo)
+          		if err:=l.CheckPending(ii,gg,oo,later);!errors.Is(err,ErrLedgerRefused){
+          			t.Fatalf("invalid pending step accepted %v",err)
+          		}
+          	})}
+          	if err:=l.CheckPending(i,g,fresh,later);err!=nil{t.Fatalf("fresh pending check refused %v",err)}
+          	after,err:=os.ReadFile(p);if err!=nil||string(before)!=string(after){t.Fatal("check mutated record")}
+          	replay,err:=l.Reserve(i,g,fresh,later)
+          	if err!=nil||replay.Dispatch||replay.Disposition!="historical-replay"{t.Fatalf("check enabled replay %+v %v",replay,err)}
+          	next:=mappedAfter(o,later)
+          	if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,false,next.ObservedAt);err!=nil{t.Fatal(err)}
+          	if err:=l.CheckPending(i,g,next,next.ObservedAt);!errors.Is(err,ErrLedgerRefused){t.Fatalf("completed step accepted %v",err)}
+          }
+          
+          func TestLedgerCompletionRequiresStrictlyPostReservationObservation(t *testing.T) {
+          	for _, reconcile := range []bool{false,true} {
+          		name := "effect"
+          		if reconcile { name = "reconcile-locked" }
+          		t.Run(name,func(t *testing.T){
+          			l,i,g,o,now:=ledgerFixture(t)
+          			mustReserve(t,l,i,g,o,now)
+          			path:=l.name(i.Volume)+".json"
+          			before,err:=os.ReadFile(path);if err!=nil{t.Fatal(err)}
+          			next:=mappedAfter(o,now)
+          			if reconcile { next=o;next.Revision++ }
+          			next.ObservedAt=now
+          			later:=now.Add(time.Second)
+          			for _,at:=range []time.Time{now,later}{
+          				if _,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,reconcile,at);!errors.Is(err,ErrLedgerRefused){
+          					t.Fatalf("same-time observation accepted: %v",err)
+          				}
+          				after,err:=os.ReadFile(path);if err!=nil||string(before)!=string(after){t.Fatal("refusal mutated journal")}
+          			}
+          			replay,err:=l.Reserve(i,g,o,later)
+          			if err!=nil||replay.Dispatch||replay.Receipt==nil||replay.Receipt.Status!=Reserved{t.Fatalf("reservation lost %+v %v",replay,err)}
+          			next.ObservedAt=later
+          			rec,err:=l.Complete(i.Volume,i.Incarnation,i.Token,next,Present,reconcile,later)
+          			want:=ObservedComplete
+          			if reconcile { want=ReconciledLocked }
+          			if err!=nil||rec.Status!=want||!rec.CompletedAt.After(rec.ReservedAt){t.Fatalf("fresh observation %+v %v",rec,err)}
+          		})
+          	}
+          }
+          GENERIC_FIXTURE_SOURCE_5
+      - name: Materialize generic integration source 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/coordinator_linux.go' <<'GENERIC_INTEGRATION_1'
+          //go:build linux
+          
+          package fixture
+          
+          import (
+           "context"
+           "errors"
+           "path/filepath"
+           "syscall"
+           "time"
+          )
+          
+          // Trusted internal seams; never accept Grant or Observation from request JSON.
+          type CurrentAuthority interface { Current(context.Context,Intent)(Grant,error) }
+          type StorageObserver interface { Observe(context.Context)(Observation,error) }
+          type StorageWorker interface {
+           Apply(context.Context,Effect) error
+           Retired() Evidence
+          }
+          type Coordinator struct {
+           Ledger *Ledger
+           Authority CurrentAuthority
+           Observer StorageObserver
+           Worker StorageWorker
+           LeaseRoot string
+          }
+          
+          var ErrEffectUnknown=errors.New("effect-unknown; reconcile before dispatch")
+          
+          func (c *Coordinator) withLease(i Intent, fn func() error) error {
+           if !opaqueID.MatchString(i.Volume) {return ErrLedgerRefused}
+           f,err:=openOwnerFile(filepath.Join(c.LeaseRoot,"effect-"+digest([]byte(i.Volume))+".lock"),syscall.O_RDWR|syscall.O_CREAT)
+           if err!=nil{return err}
+           defer f.Close()
+           if err=syscall.Flock(int(f.Fd()),syscall.LOCK_EX|syscall.LOCK_NB);err!=nil{return ErrLedgerBusy}
+           defer syscall.Flock(int(f.Fd()),syscall.LOCK_UN)
+           return fn()
+          }
+          
+          func (c *Coordinator) Execute(ctx context.Context,i Intent)(Reservation,error) {
+           var result Reservation
+           err:=c.withLease(i,func() error {
+            g,err:=c.Authority.Current(ctx,i);if err!=nil{return err}
+            o,err:=c.Observer.Observe(ctx);if err!=nil{return err}
+            result,err=c.Ledger.Reserve(i,g,o,time.Now().UTC());if err!=nil||!result.Dispatch{return err}
+            // Do not recover launch authority from CheckPending or a historical receipt.
+            fresh,err:=c.Observer.Observe(ctx);if err!=nil{return ErrEffectUnknown}
+            g,err=c.Authority.Current(ctx,i);if err!=nil{return ErrEffectUnknown}
+            if err=c.Ledger.CheckPending(i,g,fresh,time.Now().UTC());err!=nil{return ErrEffectUnknown}
+            if err=ctx.Err();err!=nil{return ErrEffectUnknown}
+            if err=c.Worker.Apply(ctx,result.Receipt.Effect);err!=nil{return ErrEffectUnknown}
+            after,err:=c.Observer.Observe(ctx);if err!=nil{return ErrEffectUnknown}
+            rec,err:=c.Ledger.Complete(i.Volume,i.Incarnation,i.Token,after,c.Worker.Retired(),false,time.Now().UTC())
+            if err!=nil{return ErrEffectUnknown}
+            result=Reservation{Disposition:"observed-complete",Receipt:&rec}
+            return nil
+           })
+           // Internal reservation is not a new transferable dispatch capability.
+           if err!=nil{return Reservation{Disposition:"fenced-or-refused"},err}
+           result.Dispatch=false
+           return result,nil
+          }
+          
+          // Reconciliation has no effect callback; the operator must first establish
+          // independently observed locked state and retirement under an admitted recovery.
+          func (c *Coordinator) ReconcileLocked(ctx context.Context,original Intent,recovery Intent)(StepReceipt,error) {
+           var rec StepReceipt
+           if recovery.Operation!=Lock||recovery.Volume!=original.Volume||recovery.Incarnation!=original.Incarnation{return rec,ErrLedgerRefused}
+           err:=c.withLease(original,func() error {
+            g,err:=c.Authority.Current(ctx,recovery);if err!=nil{return err}
+            o,err:=c.Observer.Observe(ctx);if err!=nil{return err}
+            p:=Evaluate(recovery,g,o,time.Now().UTC())
+            if !p.Allowed||p.Effect!=NoOp{return ErrLedgerRefused}
+            rec,err=c.Ledger.Complete(original.Volume,original.Incarnation,original.Token,o,c.Worker.Retired(),true,time.Now().UTC())
+            return err
+           })
+           return rec,err
+          }
+          GENERIC_INTEGRATION_1
+      - name: Materialize generic integration source 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/storage_linux_test.go' <<'GENERIC_INTEGRATION_2'
+          //go:build linux
+          
+          package fixture
+          
+          import (
+           "bytes"
+           "context"
+           "crypto/rand"
+           "crypto/sha256"
+           "encoding/hex"
+           "encoding/json"
+           "errors"
+           "fmt"
+           "io"
+           "os"
+           "os/exec"
+           "path/filepath"
+           "strconv"
+           "strings"
+           "syscall"
+           "testing"
+           "time"
+          )
+          
+          type syntheticAuthority struct { calls int; refuseAt int; denied bool }
+          func (a *syntheticAuthority) Current(ctx context.Context,i Intent)(Grant,error){
+           a.calls++
+           if a.denied||a.calls==a.refuseAt||ctx.Err()!=nil{return Grant{},ErrLedgerRefused}
+           return Grant{Principal:"fixture-actor",Volume:i.Volume,Incarnation:i.Incarnation,Operation:i.Operation,Verified:true,ExpiresAt:time.Now().UTC().Add(time.Minute)},nil
+          }
+          
+          type loopRow struct { Name string; Back string; RO bool }
+          type loopList struct { Loopdevices []struct{Name string; Back string `json:"back-file"`; RO bool} }
+          func command(ctx context.Context,key []byte,name string,args ...string)(string,error){
+           cctx,cancel:=context.WithTimeout(ctx,20*time.Second);defer cancel()
+           cmd:=exec.CommandContext(cctx,name,args...)
+           if key!=nil{cmd.Stdin=bytes.NewReader(key)}
+           var output bytes.Buffer; cmd.Stdout=&output
+           err:=cmd.Run()
+           if cctx.Err()!=nil{return "",cctx.Err()}
+           return strings.TrimSpace(output.String()),err
+          }
+          func mustCommand(t *testing.T,key []byte,name string,args ...string)string{
+           t.Helper(); s,err:=command(context.Background(),key,name,args...);if err!=nil{t.Fatalf("%s %s: %v",name,args[0],err)};return s
+          }
+          
+          type blockFixture struct{
+           image,loop,name,uuid string
+           dev,ino uint64
+           key []byte
+           revision uint64
+           previous string
+           retired Evidence
+           failAfter bool
+           calls int
+          }
+          func (b *blockFixture) mapper()string{return "/dev/mapper/"+b.name}
+          
+          func (b *blockFixture) inspect(ctx context.Context)(bool,int,error){
+           st,err:=os.Stat(b.image);if err!=nil{return false,0,err}
+           sys,ok:=st.Sys().(*syscall.Stat_t);if !ok||uint64(sys.Dev)!=b.dev||sys.Ino!=b.ino||st.Size()!=64<<20{return false,0,ErrLedgerRefused}
+           raw,err:=command(ctx,nil,"losetup","--list","--json","--output","NAME,BACK-FILE,RO");if err!=nil{return false,0,err}
+           var ls loopList;if json.Unmarshal([]byte(raw),&ls)!=nil{return false,0,ErrLedgerRefused}
+           n:=0
+           for _,r:=range ls.Loopdevices {
+            if r.Name==b.loop||r.Back==b.image{
+             if r.Name!=b.loop||r.Back!=b.image||!r.RO{return false,0,ErrLedgerRefused}
+             n++
+            }
+           }
+           if n!=1{return false,0,ErrLedgerRefused}
+           ro,err:=command(ctx,nil,"blockdev","--getro",b.loop);if err!=nil||ro!="1"{return false,0,ErrLedgerRefused}
+           u,err:=command(ctx,nil,"cryptsetup","luksUUID",b.loop);if err!=nil||u!=b.uuid{return false,0,ErrLedgerRefused}
+           census,err:=command(ctx,nil,"dmsetup","info","-c","--noheadings","--separator","|","-o","name,major,minor,open")
+           if err!=nil{return false,0,err}
+           matches:=0; opened:=0
+           if census!=""&&census!="No devices found"{
+            for _,line:=range strings.Split(census,"\n"){
+             p:=strings.Split(strings.TrimSpace(line),"|")
+             if len(p)!=4{return false,0,ErrLedgerRefused}
+             if strings.TrimSpace(p[0])==b.name{
+              matches++
+              opened,err=strconv.Atoi(strings.TrimSpace(p[3]));if err!=nil||opened<0{return false,0,ErrLedgerRefused}
+             }
+            }
+           }
+           status,e:=command(ctx,nil,"cryptsetup","status",b.name)
+           if matches==0{
+            var ex *exec.ExitError
+            if !errors.As(e,&ex)||ex.ExitCode()!=4{return false,0,ErrLedgerRefused}
+            if _,err=os.Lstat(b.mapper());!os.IsNotExist(err){return false,0,ErrLedgerRefused}
+            return false,0,nil
+           }
+           if matches!=1||e!=nil{return false,0,ErrLedgerRefused}
+           device:=""
+           for _,line:=range strings.Split(status,"\n"){p:=strings.SplitN(strings.TrimSpace(line),":",2);if len(p)==2&&p[0]=="device"{device=strings.TrimSpace(p[1])}}
+           if device!=b.loop{return false,0,ErrLedgerRefused}
+           st,err=os.Stat(b.mapper());if err!=nil||st.Mode()&os.ModeDevice==0||st.Mode()&os.ModeCharDevice!=0{return false,0,ErrLedgerRefused}
+           ro,err=command(ctx,nil,"blockdev","--getro",b.mapper());if err!=nil||ro!="1"{return false,0,ErrLedgerRefused}
+           return true,opened,nil
+          }
+          func (b *blockFixture) Observe(ctx context.Context)(Observation,error){
+           mapped,opened,err:=b.inspect(ctx);if err!=nil{return Observation{},err}
+           // This fixture never mounts or publishes; absence of SMB sessions etc. is
+           // a closed fixture assumption, not a general runtime census.
+           o:=Observation{Volume:"fixture-volume",Incarnation:"fixture-boot",Profile:LegacyProfile,Revision:b.revision,Owned:Present,SourceReadOnly:Present,Mapping:Absent,Filesystem:Absent,SMB:Absent,ActiveIO:Absent,AccessFenced:Present,VolumeSessions:Absent,OpenHandles:Absent,ByteRangeLocks:Absent}
+           if mapped{o.Mapping=Present;o.MappingReadOnly=Present}
+           if opened>0{o.OpenHandles=Present}
+           // Exclude the revision itself when identifying semantic changes.
+           o.Revision=0;d:=observationDigest(o)
+           if b.previous!=""&&b.previous!=d{b.revision++}
+           b.previous=d;o.Revision=b.revision;o.ObservedAt=time.Now().UTC()
+           return o,nil
+          }
+          func (b *blockFixture) Retired()Evidence{return b.retired}
+          func (b *blockFixture) Apply(ctx context.Context,e Effect)error{
+           mapped,opened,err:=b.inspect(ctx);if err!=nil||opened!=0{return ErrLedgerRefused}
+           b.calls++;b.retired=Unobserved
+           switch e {
+           case OpenReadOnly:
+            if mapped{return ErrLedgerRefused}
+            _,err=command(ctx,b.key,"cryptsetup","open","--readonly","--key-file","-",b.loop,b.name)
+           case Close:
+            if !mapped{return ErrLedgerRefused}
+            _,err=command(ctx,nil,"cryptsetup","close",b.name)
+           default:return ErrLedgerRefused
+           }
+           if err!=nil{return err} // uncertain timeout/error stays fenced, no assumed retirement
+           b.retired=Present
+           if b.failAfter {b.failAfter=false;return ErrEffectUnknown}
+           return nil
+          }
+          func hashFile(t *testing.T,p string)string{
+           t.Helper();f,err:=os.Open(p);if err!=nil{t.Fatal(err)};defer f.Close()
+           h:=sha256.New();buf:=make([]byte,1024*1024)
+           for {n,e:=f.Read(buf);if n>0{h.Write(buf[:n])};if e!=nil{if e!=io.EOF{t.Fatal(e)};break}}
+           return hex.EncodeToString(h.Sum(nil))
+          }
+          func TestCoordinatorActual(t *testing.T){
+           if os.Geteuid()!=0{t.Fatal("requires disposable root runner")}
+           ctx:=context.Background()
+           root,err:=os.MkdirTemp("","generic-coordinator-");if err!=nil{t.Fatal(err)}
+           defer func(){if t.Failed(){t.Log("failure: owned fixture preserved on disposable runner")} }()
+           journal:=filepath.Join(root,"journal");if err=os.Mkdir(journal,0700);err!=nil{t.Fatal(err)}
+           l,err:=OpenLedger(journal);if err!=nil{t.Fatal(err)}
+           image:=filepath.Join(root,"disk");f,err:=os.OpenFile(image,os.O_CREATE|os.O_EXCL|os.O_RDWR,0600);if err!=nil{t.Fatal(err)}
+           if err=f.Truncate(64<<20);err!=nil{t.Fatal(err)};f.Close()
+           key:=make([]byte,32);payload:=make([]byte,4096);nameBytes:=make([]byte,8)
+           for _,p:=range [][]byte{key,payload,nameBytes}{if _,err=rand.Read(p);err!=nil{t.Fatal(err)}}
+           defer clear(key)
+           name:="fixture-"+hex.EncodeToString(nameBytes)
+           mustCommand(t,key,"cryptsetup","luksFormat","--type","luks2","--batch-mode","--pbkdf","pbkdf2","--pbkdf-force-iterations","1000","--key-file","-",image)
+           loop:=mustCommand(t,nil,"losetup","--find","--show",image)
+           mustCommand(t,key,"cryptsetup","open","--key-file","-",loop,name)
+           f,err=os.OpenFile("/dev/mapper/"+name,os.O_WRONLY,0);if err!=nil{t.Fatal(err)}
+           if n,e:=f.Write(payload);e!=nil||n!=len(payload){t.Fatal("fixture write")};if err=f.Sync();err!=nil{t.Fatal(err)};f.Close()
+           mustCommand(t,nil,"cryptsetup","close",name);mustCommand(t,nil,"losetup","-d",loop)
+           baseline:=hashFile(t,image)
+           loop=mustCommand(t,nil,"losetup","--find","--show","--read-only",image)
+           st,err:=os.Stat(image);if err!=nil{t.Fatal(err)};sys:=st.Sys().(*syscall.Stat_t)
+           b:=&blockFixture{image:image,loop:loop,name:name,uuid:mustCommand(t,nil,"cryptsetup","luksUUID",loop),dev:uint64(sys.Dev),ino:sys.Ino,key:key,revision:1,retired:Present}
+           a:=&syntheticAuthority{}
+           c:=&Coordinator{Ledger:l,Authority:a,Observer:b,Worker:b,LeaseRoot:journal}
+           intent:=func(token string,op Operation)Intent{
+            t.Helper();o,e:=b.Observe(ctx);if e!=nil{t.Fatal(e)}
+            return Intent{Token:token,Volume:o.Volume,Incarnation:o.Incarnation,Revision:o.Revision,Operation:op}
+           }
+           locked:=func(){t.Helper();o,e:=b.Observe(ctx);if e!=nil||Classify(o)!=Locked{t.Fatalf("expected locked: %v",e)};if hashFile(t,image)!=baseline{t.Fatal("ciphertext changed")}}
+           execute:=func(i Intent,status ReceiptStatus){
+            t.Helper();r,e:=c.Execute(ctx,i);if e!=nil||r.Dispatch||r.Receipt==nil||r.Receipt.Status!=status{t.Fatalf("unexpected result %+v %v",r,e)}
+           }
+           read:=func(){t.Helper();f,e:=os.Open(b.mapper());if e!=nil{t.Fatal(e)};got:=make([]byte,len(payload));n,e:=f.ReadAt(got,0);f.Close();if e!=nil||n!=len(payload)||!bytes.Equal(got,payload){t.Fatal("wrong payload")}}
+           first:=intent("open-1",Unlock);execute(first,ObservedComplete);read()
+           // Actual write must fail, not merely open(O_WRONLY).
+           if f,e:=os.OpenFile(b.mapper(),os.O_WRONLY,0);e==nil{n,werr:=f.WriteAt(bytes.Repeat([]byte{0x42},4096),0);f.Close();if n!=0||werr==nil{t.Fatal("write succeeded")}}
+           read();execute(intent("lock-1",Lock),ObservedComplete);locked()
+           before:=b.calls;execute(first,ObservedComplete);if b.calls!=before{t.Fatal("replay dispatched")}
+           t.Log("PASS actual coordinator open/read/write refusal/close and historical replay without effect")
+           // Current authorization becomes unavailable at final pre-dispatch check.
+           blocked:=intent("blocked",Unlock);a.refuseAt=a.calls+2
+           if _,e:=c.Execute(ctx,blocked);!errors.Is(e,ErrEffectUnknown){t.Fatalf("pending revocation %v",e)}
+           if b.calls!=before{t.Fatal("denied effect executed")};locked()
+           a.refuseAt=0
+           other:=intent("new-blocked",Unlock);r,e:=c.Execute(ctx,other)
+           if e!=nil||r.Disposition!="unresolved-prior-effect"||b.calls!=before{t.Fatalf("durable hold %+v %v",r,e)}
+           // Explicit new independently sampled generation; trusted fixture recovery.
+           b.revision++
+           rec,e:=c.ReconcileLocked(ctx,blocked,intent("recover-1",Lock));if e!=nil||rec.Status!=ReconciledLocked{t.Fatalf("reconcile %v %v",rec,e)}
+           t.Log("PASS authority loss before effect retains durable hold, explicit locked reconciliation")
+           // Fault after actual effect but before observed-completion acknowledgement.
+           uncertain:=intent("fault-open",Unlock);b.failAfter=true
+           if _,e=c.Execute(ctx,uncertain);!errors.Is(e,ErrEffectUnknown){t.Fatalf("post effect uncertainty %v",e)}
+           read()
+           reopened,err:=OpenLedger(journal);if err!=nil{t.Fatal(err)};c.Ledger=reopened
+           r,e=c.Execute(ctx,intent("blocked-after-effect",Lock));if e!=nil||r.Disposition!="unresolved-prior-effect"{t.Fatalf("missing restart fence %+v %v",r,e)}
+           // Explicit controlled recovery under the same exclusive operation lease.
+           recovery:=intent("recovery-close",Lock)
+           if e=c.withLease(recovery,func()error{
+            g,e:=a.Current(ctx,recovery);if e!=nil{return e}
+            o,e:=b.Observe(ctx);if e!=nil{return e}
+            if p:=Evaluate(recovery,g,o,time.Now().UTC());!p.Allowed||p.Effect!=Close{return ErrLedgerRefused}
+            return b.Apply(ctx,Close)
+           });e!=nil{t.Fatal(e)}
+           locked()
+           rec,e=c.ReconcileLocked(ctx,uncertain,intent("reconcile-2",Lock));if e!=nil||rec.Status!=ReconciledLocked{t.Fatalf("recovery receipt %v %v",rec,e)}
+           before=b.calls;execute(uncertain,ReconciledLocked);if b.calls!=before{t.Fatal("reconciled token dispatched")}
+           execute(intent("final-open",Unlock),ObservedComplete);read();execute(intent("final-close",Lock),ObservedComplete);locked()
+           t.Log("PASS actual post-effect failure/reopen journal/fence/explicit close/reconcile/fresh operation")
+           // Retire only exact owned loop after independently observed closed mapping.
+           if _,_,e=b.inspect(ctx);e!=nil{t.Fatal(e)}
+           mustCommand(t,nil,"losetup","-d",loop)
+           raw:=mustCommand(t,nil,"losetup","--list","--json","--output","NAME,BACK-FILE,RO")
+           var ls loopList;if json.Unmarshal([]byte(raw),&ls)!=nil{t.Fatal("loop census")}
+           for _,row:=range ls.Loopdevices{if row.Name==loop||row.Back==image{t.Fatal("loop remains")}}
+           if _,e=os.Lstat(b.mapper());!os.IsNotExist(e){t.Fatal("mapper remains")}
+           if hashFile(t,image)!=baseline{t.Fatal("ciphertext changed")}
+           if e=os.RemoveAll(root);e!=nil{t.Fatal(e)}
+           t.Log("PASS final owned loop and mapper retired, complete ciphertext unchanged")
+           fmt.Println("LIMITATION: fixture-only synthetic authority, local trusted coordinator and raw LUKS2; no actual filesystem/SMB, malicious host, power-loss, or production authentication claim")
+          }
+          GENERIC_INTEGRATION_2
+      - name: Materialize generic integration source 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/authority.go' <<'GENERIC_INTEGRATION_3'
+          package fixture
+          
+          import (
+           "bytes"
+           "context"
+           "crypto/tls"
+           "encoding/json"
+           "io"
+           "net/http"
+           "time"
+          )
+          
+          type IdentityContext struct {
+           Actor string
+           Owner string
+           Delegation string
+           Audience string
+           Revision uint64
+           Resources []string
+           Scopes []string
+           ExpiresAt time.Time
+           Active bool
+          }
+          type LocalRule struct {
+           Actor,Owner,Delegation,Audience,Resource,Incarnation string
+           Revision uint64
+           Operation Operation
+           ExpiresAt time.Time
+          }
+          type ContextAdapter struct {
+           Client *http.Client
+           Endpoint string
+           Rule LocalRule
+          }
+          func containsFixture(xs []string,x string)bool{
+           n:=0;for _,v:=range xs{if v==x{n++}}
+           return n==1
+          }
+          func (a *ContextAdapter) Current(ctx context.Context,i Intent)(Grant,error){
+           rule:=a.Rule; now:=time.Now().UTC()
+           if a.Client==nil||!opaqueID.MatchString(rule.Actor)||!opaqueID.MatchString(rule.Owner)||!opaqueID.MatchString(rule.Delegation)||rule.Audience!="fixture-storage"||rule.Revision==0||rule.Resource!=i.Volume||rule.Incarnation!=i.Incarnation||rule.Operation!=i.Operation||!validOp(i.Operation)||!now.Before(rule.ExpiresAt){return Grant{},ErrLedgerRefused}
+           req,err:=http.NewRequestWithContext(ctx,http.MethodGet,a.Endpoint+"/context",nil);if err!=nil{return Grant{},ErrLedgerRefused}
+           res,err:=a.Client.Do(req);if err!=nil{return Grant{},ErrLedgerRefused};defer res.Body.Close()
+           if res.StatusCode!=200||res.TLS==nil||len(res.TLS.VerifiedChains)==0||res.TLS.Version<tls.VersionTLS13{return Grant{},ErrLedgerRefused}
+           raw,err:=io.ReadAll(io.LimitReader(res.Body,8193));if err!=nil||len(raw)>8192{return Grant{},ErrLedgerRefused}
+           var v IdentityContext
+           if json.Unmarshal(raw,&v)!=nil{return Grant{},ErrLedgerRefused}
+           canonical,err:=json.Marshal(v);if err!=nil||!bytes.Equal(canonical,raw){return Grant{},ErrLedgerRefused}
+           if !v.Active||v.Actor!=rule.Actor||v.Owner!=rule.Owner||v.Delegation!=rule.Delegation||v.Audience!=rule.Audience||v.Revision!=rule.Revision||!containsFixture(v.Resources,rule.Resource)||!containsFixture(v.Scopes,"read")||!time.Now().UTC().Before(v.ExpiresAt){return Grant{},ErrLedgerRefused}
+           expiry:=v.ExpiresAt;if rule.ExpiresAt.Before(expiry){expiry=rule.ExpiresAt}
+           if !time.Now().UTC().Before(expiry){return Grant{},ErrLedgerRefused}
+           return Grant{Principal:v.Actor,Volume:i.Volume,Incarnation:i.Incarnation,Operation:i.Operation,ExpiresAt:expiry,Verified:true},nil
+          }
+          GENERIC_INTEGRATION_3
+      - name: Materialize generic integration source 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/volume-fixture/src"
+          cat > 'internal/fixture/authority_test.go' <<'GENERIC_INTEGRATION_4'
+          package fixture
+          
+          import (
+           "context"
+           "crypto/ed25519"
+           "crypto/rand"
+           "crypto/tls"
+           "crypto/x509"
+           "crypto/x509/pkix"
+           "encoding/json"
+           "errors"
+           "math/big"
+           "net"
+           "net/http"
+           "net/http/httptest"
+           "sync"
+           "testing"
+           "time"
+          )
+          func TestContextAuthorityMTLS(t *testing.T){
+           now:=time.Now().UTC()
+           caPub,caKey,err:=ed25519.GenerateKey(rand.Reader);if err!=nil{t.Fatal(err)}
+           caT:=&x509.Certificate{SerialNumber:big.NewInt(1),Subject:pkix.Name{CommonName:"fixture-ca"},NotBefore:now.Add(-time.Hour),NotAfter:now.Add(time.Hour),IsCA:true,BasicConstraintsValid:true,KeyUsage:x509.KeyUsageCertSign}
+           caDER,err:=x509.CreateCertificate(rand.Reader,caT,caT,caPub,caKey);if err!=nil{t.Fatal(err)}
+           ca,err:=x509.ParseCertificate(caDER);if err!=nil{t.Fatal(err)}
+           pool:=x509.NewCertPool();pool.AddCert(ca)
+           issue:=func(serial int64,name string,usage x509.ExtKeyUsage)tls.Certificate{
+            pub,key,e:=ed25519.GenerateKey(rand.Reader);if e!=nil{t.Fatal(e)}
+            cert:=&x509.Certificate{SerialNumber:big.NewInt(serial),Subject:pkix.Name{CommonName:name},NotBefore:now.Add(-time.Hour),NotAfter:now.Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{usage}}
+            if usage==x509.ExtKeyUsageServerAuth{cert.IPAddresses=[]net.IP{net.ParseIP("127.0.0.1")}}
+            der,e:=x509.CreateCertificate(rand.Reader,cert,ca,pub,caKey);if e!=nil{t.Fatal(e)}
+            return tls.Certificate{Certificate:[][]byte{der,caDER},PrivateKey:key}
+           }
+           serverCert:=issue(2,"fixture-server",x509.ExtKeyUsageServerAuth)
+           clientCert:=issue(3,"fixture-adapter",x509.ExtKeyUsageClientAuth)
+           foreign:=issue(4,"fixture-other",x509.ExtKeyUsageClientAuth)
+           valid:=IdentityContext{Actor:"fixture-actor",Owner:"fixture-owner",Delegation:"fixture-grant",Audience:"fixture-storage",Revision:7,Resources:[]string{"fixture-volume"},Scopes:[]string{"read"},ExpiresAt:now.Add(time.Minute),Active:true}
+           var mu sync.Mutex
+           response:=valid;mode:=""
+           srv:=httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+            if r.TLS==nil||len(r.TLS.VerifiedChains)==0||len(r.TLS.PeerCertificates)==0||r.TLS.PeerCertificates[0].Subject.CommonName!="fixture-adapter"||r.URL.Path!="/context"{w.WriteHeader(403);return}
+            mu.Lock();v,m:=response,mode;mu.Unlock()
+            b,_:=json.Marshal(v)
+            switch m{
+            case "unknown": b=append(b[:len(b)-1],[]byte(",\"Verified\":true}")...)
+            case "duplicate": b=append(b[:len(b)-1],[]byte(",\"Active\":true}")...)
+            case "oversize": b=make([]byte,9000)
+            case "unavailable":w.WriteHeader(503);return
+            case "redirect":http.Redirect(w,r,"https://127.0.0.1:1/context",302);return
+            }
+            w.Write(b)
+           }))
+           srv.TLS=&tls.Config{Certificates:[]tls.Certificate{serverCert},ClientAuth:tls.RequireAndVerifyClientCert,ClientCAs:pool,MinVersion:tls.VersionTLS13}
+           srv.StartTLS();defer srv.Close()
+           mkClient:=func(certs []tls.Certificate,roots *x509.CertPool)*http.Client{
+            return &http.Client{Timeout:2*time.Second,Transport:&http.Transport{TLSClientConfig:&tls.Config{Certificates:certs,RootCAs:roots,MinVersion:tls.VersionTLS13}},CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
+           }
+           client:=mkClient([]tls.Certificate{clientCert},pool);defer client.CloseIdleConnections()
+           rule:=LocalRule{Actor:valid.Actor,Owner:valid.Owner,Delegation:valid.Delegation,Audience:valid.Audience,Resource:"fixture-volume",Incarnation:"fixture-boot",Revision:7,Operation:Unlock,ExpiresAt:now.Add(30*time.Second)}
+           a:=ContextAdapter{Client:client,Endpoint:srv.URL,Rule:rule}
+           i:=Intent{Token:"fixture-request",Volume:rule.Resource,Incarnation:rule.Incarnation,Revision:1,Operation:Unlock}
+           ctx:=context.Background()
+           g,e:=a.Current(ctx,i);if e!=nil||!g.Verified||g.Principal!=rule.Actor||g.Volume!=i.Volume||g.ExpiresAt!=rule.ExpiresAt{t.Fatalf("valid context %v",e)}
+           deny:=func(adapter ContextAdapter,in Intent){
+            t.Helper();g,e:=adapter.Current(ctx,in);if !errors.Is(e,ErrLedgerRefused)||g.Verified{t.Fatalf("unexpected grant %v",e)}
+           }
+           cases:=[]struct{name string;change func(*IdentityContext)}{
+            {"actor",func(v *IdentityContext){v.Actor="other"}},
+            {"owner",func(v *IdentityContext){v.Owner="other"}},
+            {"delegation",func(v *IdentityContext){v.Delegation="other"}},
+            {"audience",func(v *IdentityContext){v.Audience="other"}},
+            {"revision",func(v *IdentityContext){v.Revision++}},
+            {"resource",func(v *IdentityContext){v.Resources=[]string{"other"}}},
+            {"scope",func(v *IdentityContext){v.Scopes=[]string{"other"}}},
+            {"duplicate-resource",func(v *IdentityContext){v.Resources=[]string{"fixture-volume","fixture-volume"}}},
+            {"expiry",func(v *IdentityContext){v.ExpiresAt=now.Add(-time.Second)}},
+            {"revoked",func(v *IdentityContext){v.Active=false}},
+           }
+           for _,tc:=range cases{t.Run(tc.name,func(t *testing.T){
+            v:=valid;tc.change(&v);mu.Lock();response=v;mu.Unlock()
+            deny(a,i)
+           })}
+           mu.Lock();response=valid;mu.Unlock()
+           for _,m:=range []string{"unknown","duplicate","oversize","unavailable","redirect"}{t.Run(m,func(t *testing.T){mu.Lock();mode=m;mu.Unlock();deny(a,i)})}
+           mu.Lock();mode="";mu.Unlock()
+           for _,tc:=range []struct{name string;certs []tls.Certificate;roots *x509.CertPool}{
+            {"no-client-cert",nil,pool},{"foreign-client",[]tls.Certificate{foreign},pool},{"wrong-root",[]tls.Certificate{clientCert},x509.NewCertPool()},
+           }{t.Run(tc.name,func(t *testing.T){b:=a;b.Client=mkClient(tc.certs,tc.roots);defer b.Client.CloseIdleConnections();deny(b,i)})}
+           bad:=i;bad.Operation=Lock;deny(a,bad);bad=i;bad.Incarnation="other";deny(a,bad)
+           // Upstream read scope never implies an independent local storage permission.
+           b:=a;b.Rule.Operation=Lock;deny(b,i)
+           b=a;b.Rule.ExpiresAt=now.Add(-time.Second);deny(b,i)
+           // Recheck actual authority after a prior valid grant; stale result cannot be reused.
+           mu.Lock();response=valid;response.Revision=8;mu.Unlock();deny(a,i)
+           mu.Lock();response=valid;response.Active=false;mu.Unlock();deny(a,i)
+           mu.Lock();response=valid;mu.Unlock()
+           if g,e=a.Current(ctx,i);e!=nil||!g.Verified{t.Fatal("fresh valid context refused")}
+           srv.Close()
+           deny(a,i)
+           t.Log("PASS actual TLS1.3 mutual authentication, closed context, explicit local policy, revision and expiry recheck, authority failure denial")
+           t.Log("LIMITATION: synthetic protocol and trusted configured endpoint/local rules; not production upstream protocol, effect lease or hardware MFA")
+          }
+          GENERIC_INTEGRATION_4
+      - name: Install stock storage tools
+        if: matrix.lane == 'storage'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cryptsetup dmsetup
+          cryptsetup --version
+      - name: Execute isolated integration lane
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/volume-fixture"
+          mkdir -p "$root/cache" "$root/modcache" "$root/gopath" "$root/tmp" "$root/config"
+          export GOCACHE="$root/cache" GOMODCACHE="$root/modcache" GOPATH="$root/gopath" GOTMPDIR="$root/tmp" XDG_CONFIG_HOME="$root/config"
+          cd "$root/src"
+          go telemetry off
+          test "$(go env GOTELEMETRY)" = off
+          go version
+          find . -type f -print0 | sort -z | xargs -0 sha256sum
+          go vet ./...
+          go build ./...
+          go test -c -race -o "$root/fixture.test" ./internal/fixture
+          case "$FIXTURE_LANE" in
+            storage) sudo -n "$root/fixture.test" -test.v -test.run '^TestCoordinatorActual$' ;;
+            authority) "$root/fixture.test" -test.v -test.run '^TestContextAuthorityMTLS$' ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          rm -rf -- "$root"
+          test ! -e "$root"
+          echo "PASS compilation, vet and owned build cleanup"
