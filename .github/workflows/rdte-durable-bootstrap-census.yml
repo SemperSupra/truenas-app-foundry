@@ -1,0 +1,198 @@
+name: RDTE generic durable revision and metadata boundaries
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-durable-bootstrap-census.yml'
+permissions:
+  contents: read
+jobs:
+  revision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Persistent revision transaction and process restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          uname -sm
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/witness.py" <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import sqlite3
+          import subprocess
+          import sys
+          import tempfile
+
+          def digest(label):
+              return hashlib.sha256(label.encode()).hexdigest()
+
+          def transition(path, revision, value, fault):
+              # Normal opens never create an absent witness.
+              try:
+                  with sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw",
+                                       uri=True, timeout=5) as db:
+                      db.execute("PRAGMA synchronous=FULL")
+                      db.execute("BEGIN IMMEDIATE")
+                      row = db.execute("SELECT rev, digest FROM witness WHERE id=1").fetchone()
+                      if row is None:
+                          return "REFUSED"
+                      previous, old = row
+                      if revision == previous:
+                          return "NOOP" if value == old else "REFUSED"
+                      if revision != previous + 1:
+                          return "REFUSED"
+                      db.execute("UPDATE witness SET rev=?, digest=? WHERE id=1", (revision, value))
+                      if fault == "before":
+                          os._exit(79)
+                      db.commit()
+                      if fault == "after":
+                          os._exit(80)
+                      return "APPLIED"
+              except (sqlite3.DatabaseError, OSError):
+                  return "REFUSED"
+
+          if len(sys.argv) > 1:
+              print(transition(sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]))
+              sys.exit(0)
+
+          def cmd(path, rev, value, fault="none"):
+              return [sys.executable, __file__, str(path), str(rev), digest(value), fault]
+
+          def expect(path, rev, value, expected, fault="none"):
+              p = subprocess.run(cmd(path, rev, value, fault), capture_output=True, text=True, timeout=10)
+              assert (p.returncode, p.stdout.strip()) == expected, (p.returncode, p.stdout.strip(), expected)
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              witness = root / "witness.db"
+              with sqlite3.connect(witness) as db:
+                  db.execute("PRAGMA synchronous=FULL")
+                  db.execute("CREATE TABLE witness(id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL, digest TEXT NOT NULL)")
+                  db.execute("INSERT INTO witness VALUES(1,1,?)", (digest("alpha"),))
+              old = root / "old.db"
+              shutil.copyfile(witness, old)
+              expect(witness, 1, "alpha", (0, "NOOP"))
+              expect(witness, 2, "beta", (79, ""), "before")
+              expect(witness, 1, "alpha", (0, "NOOP"))
+              expect(witness, 2, "beta", (80, ""), "after")
+              expect(witness, 2, "beta", (0, "NOOP"))
+              expect(witness, 1, "alpha", (0, "REFUSED"))
+              expect(witness, 2, "conflict", (0, "REFUSED"))
+              expect(witness, 4, "skip", (0, "REFUSED"))
+              print("PASS restart, interrupted transaction, committed-but-unacknowledged, replay, conflict, gap")
+              ps = [subprocess.Popen(cmd(witness, 3, label), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True) for label in ("gamma", "delta")]
+              outcomes = []
+              for p in ps:
+                  out, err = p.communicate(timeout=10)
+                  assert p.returncode == 0 and not err
+                  outcomes.append(out.strip())
+              assert sorted(outcomes) == ["APPLIED", "REFUSED"], outcomes
+              with sqlite3.connect(witness) as db:
+                  assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                  rev, value = db.execute("SELECT rev,digest FROM witness WHERE id=1").fetchone()
+                  assert rev == 3 and value in [digest("gamma"), digest("delta")]
+              print("PASS concurrent conflicting update, one durable winner and database integrity")
+              missing = root / "absent.db"
+              expect(missing, 1, "alpha", (0, "REFUSED"))
+              assert not missing.exists()
+              bad = root / "corrupt.db"
+              bad.write_bytes(b"synthetic corrupt database")
+              expect(bad, 1, "alpha", (0, "REFUSED"))
+              print("PASS missing witness refusal without recreation, corrupt witness refusal")
+              # Deliberate counterfactual: restore both descriptor generation and witness.
+              restored = root / "restored.db"
+              shutil.copyfile(old, restored)
+              expect(restored, 1, "alpha", (0, "NOOP"))
+              print("LIMITATION reproduced: joint rollback cannot be detected by this local witness alone")
+          PY
+          python3 "$work/witness.py"
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Synthetic process and bootstrap metadata census
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          uname -sm
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/census.py" <<'PY'
+          import os
+          from pathlib import Path
+          import secrets
+          import subprocess
+          import sys
+          import tempfile
+
+          CHILD = r"""
+          import sys
+          value = sys.stdin.buffer.readline().strip()
+          assert value
+          print("READY", flush=True)
+          sys.stdin.buffer.read()
+          if sys.argv[1] == "unsafe":
+              sys.stdout.buffer.write(value + b"\n")
+              sys.stderr.buffer.write(value + b"\n")
+          else:
+              print("RESULT=OK")
+              print("STATUS=COMPLETE", file=sys.stderr)
+          """
+          def observe(root, unsafe):
+              marker = ("SYNTHETIC-" + secrets.token_hex(24)).encode()
+              mode = "unsafe" if unsafe else "safe"
+              seed = root / "bootstrap.json"
+              seed.write_bytes(b'{"protocol":1,"instance":"synthetic"}' if not unsafe else marker)
+              env = {"PATH": os.defpath, "LANG": "C"}
+              argv = [sys.executable, "-c", CHILD, mode]
+              if unsafe:
+                  argv.append(marker.decode())
+                  env["SYNTHETIC_METADATA"] = marker.decode()
+              p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              try:
+                  p.stdin.write(marker + b"\n")
+                  p.stdin.flush()
+                  ready = p.stdout.readline()
+                  assert ready == b"READY\n"
+                  proc = Path("/proc") / str(p.pid)
+                  observed = {
+                      "bootstrap": seed.read_bytes(),
+                      "argv": (proc / "cmdline").read_bytes(),
+                      "environment": (proc / "environ").read_bytes(),
+                  }
+                  out, err = p.communicate(timeout=5)
+                  assert p.returncode == 0
+                  observed.update(stdout=ready + out, stderr=err)
+                  if not unsafe:
+                      assert out == b"RESULT=OK\n" and err == b"STATUS=COMPLETE\n"
+                  result = {key: marker in value for key, value in observed.items()}
+                  assert all(found == unsafe for found in result.values()), result
+                  return result
+              finally:
+                  if p.poll() is None:
+                      p.kill()
+                      p.communicate(timeout=5)
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              negative = observe(root, True)
+              safe = observe(root, False)
+              print("PASS intentional exposure positive controls:", sum(negative.values()), "/", len(negative))
+              print("PASS reduced public-channel projection, no marker found:", sum(not v for v in safe.values()), "/", len(safe))
+              print("SCOPE: exact marker in bootstrap, argv, env, stdout, stderr only; private pipe recipient receives plaintext. No memory, swap, snapshot, network or privileged-host isolation claim.")
+          PY
+          python3 "$work/census.py"
