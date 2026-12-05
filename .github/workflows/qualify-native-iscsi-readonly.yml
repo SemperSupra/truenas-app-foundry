@@ -1,4 +1,4 @@
-name: Public native TrueNAS direct SCSI write protection
+name: Public native TrueNAS bounded SCSI sense observation
 on:
   pull_request:
     paths:
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-iscsi:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-iscsi-direct-write-protection-20261205'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-iscsi-sense-observation-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     steps:
@@ -46,12 +46,16 @@ jobs:
           export FOUNDRY_FIXTURE_RECEIPT="$RUNNER_TEMP/iscsi-receipt.json"
           export FOUNDRY_FIXTURE_DIRECT_WRITE="$RUNNER_TEMP/fdy-direct-write10"
           export FOUNDRY_FIXTURE_DIRECT_WRITE_SHA256="$(sha256sum "$FOUNDRY_FIXTURE_DIRECT_WRITE" | cut -d' ' -f1)"
-          bash "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh" --target-version 25.10.7 --rung t3 --out "$RUNNER_TEMP/native-outer.json" --state-dir "$RUNNER_TEMP/native-state"
+          result=0
+          bash "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh" --target-version 25.10.7 --rung t3 --out "$RUNNER_TEMP/native-outer.json" --state-dir "$RUNNER_TEMP/native-state" || result=$?
+          export FOUNDRY_LAB_EXIT="$result"
           python3 - "$RUNNER_TEMP" <<'PY'
-          import json,pathlib,sys
+          import json,pathlib,sys,os
           p=pathlib.Path(sys.argv[1])
           r=json.loads((p/"iscsi-receipt.json").read_text())
           outer=json.loads((p/"native-outer.json").read_text())
+          print(json.dumps(r,sort_keys=True),flush=True)
+          assert os.environ["FOUNDRY_LAB_EXIT"]=="0"
           assert outer["classification"]=="SUPPORTED" and outer["oracleSatisfied"] and outer["target"]["version"]=="25.10.7"
           assert r["classification"]=="EXECUTED_PASSED" and r["oracleSatisfied"] and r["cleanup"]
           assert r["checks"]==["isolated_empty_native_target","seed_exact_owned_disks","readonly_extent_and_separate_writable_control","native_service_started","both_native_luns_readable_exact_bytes","native_readonly_lun_refuses_write_and_preserves_bytes","native_writable_control_exact_changed_bytes","source_isolated_after_sibling_write","owned_retirement_cleanup"]
@@ -62,7 +66,7 @@ jobs:
               x=r["slots"][k]["direct_write"]
               assert x["connected"] and x["write_dispatches"]==1 and x["task_present"] and x["exact_write10_cdb"] and x["logout"]
           ro=r["slots"]["dataa"]["direct_write"];rw=r["slots"]["datab"]["direct_write"]
-          assert ro["status"]==2 and ro["sense_key"]==7 and (ro["ascq"]>>8)==0x27 and rw["status"]==0
+          assert ro["status"]==2 and ro["sense_key"]==7 and ro["raw_sense_valid"] and ro["raw_sense_matches_library"] and (ro["ascq"]>>8)==0x27 and rw["status"]==0
           assert not (p/"native-state").exists()
           print(json.dumps(r,sort_keys=True))
           PY
