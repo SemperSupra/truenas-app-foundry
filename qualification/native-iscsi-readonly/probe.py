@@ -185,15 +185,22 @@ def main():
             r["slots"][k]["direct_write"]=obs
             check(rc==0 and obs["connected"] and obs["write_dispatches"]==1 and obs["task_present"] and obs["exact_write10_cdb"] and obs["logout"],"bounded direct write oracle")
             if want:
-                check(obs["status"]==2 and obs["sense_key"]==7 and (obs["ascq"]>>8)==0x27,"target data-protect response not observed")
+                check(obs["status"]==2 and obs["sense_key"]==7 and obs["raw_sense_valid"] and obs["raw_sense_matches_library"],"complete consistent target data-protect response not observed")
             else:
                 check(obs["status"]==0,"writable direct positive control")
-        direct_write("dataa",True)
-        r["slots"]["dataa"]["write_denial"]="SCSI_CHECK_CONDITION_DATA_PROTECT_WRITE_PROTECTED"
-        check(hashlib.sha256(fetch("dataa","after")).hexdigest()==original["dataa"],"protected bytes changed")
+            return obs
+        ro=direct_write("dataa",True)
+        strict_sense=(ro["ascq"]>>8)==0x27
+        r["strict_write_protected_sense"]=strict_sense
+        r["slots"]["dataa"]["write_denial"]="SCSI_CHECK_CONDITION_DATA_PROTECT_WRITE_PROTECTED" if strict_sense else "DATA_PROTECT_OTHER_ASC_UNQUALIFIED"
+        observed_ro=hashlib.sha256(fetch("dataa","after")).hexdigest()
+        r["slots"]["dataa"]["source_after_sha256"]=observed_ro
+        check(observed_ro==original["dataa"],"protected bytes changed")
         ds(vol["dataa"],True)
-        r["slots"]["dataa"]["source_after_sha256"]=original["dataa"]
-        r["checks"].append("native_readonly_lun_refuses_write_and_preserves_bytes")
+        r["checks"].append("native_readonly_lun_refuses_write_and_preserves_bytes" if strict_sense else "native_data_protect_other_asc_bytes_preserved")
+        # A known target refusal plus independently unchanged bytes allows the
+        # separate owned writable control and cleanup to run, not acceptance.
+        # Unknown response, unexpected GOOD, or any byte drift stops here.
         direct_write("datab",False)
         expected=b"Z"*512+(d/"datab.raw").read_bytes()[512:]
         observed=fetch("datab","after")
@@ -229,7 +236,7 @@ def main():
             c.call("pool.dataset.delete",[path,{"recursive":False,"force":False}])
             check(not c.dataset(path),"owned dataset residue")
         r["checks"].append("owned_retirement_cleanup")
-        r.update(classification="EXECUTED_PASSED",oracleSatisfied=True,cleanup=True)
+        r.update(classification="EXECUTED_PASSED" if strict_sense else "OBSERVED_UNQUALIFIED",oracleSatisfied=strict_sense,cleanup=True)
     except Exception as e:
         r["failure"]={"class":type(e).__name__,"phase":phase,"method":c.method if c else "connect"}
         if type(e) in (ValueError,TimeoutError):r["failure"]["label"]=str(e)[:160]
