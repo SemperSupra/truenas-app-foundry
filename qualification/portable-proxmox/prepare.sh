@@ -9,17 +9,32 @@ test "$RUNNER_ENVIRONMENT" = github-hosted
 [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
 w="$RUNNER_TEMP/proxmox-fixture"
 test ! -e "$w"; mkdir -m 700 "$w"
+phase=vendor_iso_download
+receipt="$RUNNER_TEMP/proxmox-prepare.json"
+test ! -e "$receipt"
+trap 'rc=$?; python3 -c "import json,sys; print(json.dumps({\"phase\":sys.argv[1],\"exit_code\":int(sys.argv[2])}))" "$phase" "$rc" >"$receipt"; exit "$rc"' EXIT
 src="$RUNNER_TEMP/native-image"
 here="$(cd "$(dirname "$0")" && pwd)"
 iso=proxmox-ve_9.3-1.iso
 base=https://enterprise.proxmox.com/iso
 curl -fsSL --max-time 600 "$base/$iso" -o "$w/$iso"
 printf '%s  %s\n' cc4fc97b9ac3a5712ad5b665195753571923a18e11f5c2ebb113fdc29a50bd36 "$w/$iso" | sha256sum -c
+phase=vendor_iso_dual_signature
 curl -fsSL --max-time 60 "$base/$iso.asc" -o "$w/$iso.asc"
 curl -fsSL --max-time 60 https://enterprise.proxmox.com/debian/proxmox-release-trixie.gpg -o "$w/release.gpg"
 test "$(gpg --batch --show-keys --with-colons "$w/release.gpg" | awk -F: '$1=="fpr"{print $10;exit}')" = 24B30F06ECC1836A4E5EFECBA7BCD1420BFE778E
-gpgv --keyring "$w/release.gpg" "$w/$iso.asc" "$w/$iso"
-echo VENDOR_ISO_HASH_AND_SIGNATURE_VERIFIED
+curl -fsSL --max-time 60 https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg -o "$w/previous.gpg"
+test "$(gpg --batch --show-keys --with-colons "$w/previous.gpg" | awk -F: '$1=="fpr"{print $10;exit}')" = F4E136C67CDCE41AE6DE6FC81140AF8F639E0C39
+gpgv --status-fd 1 --keyring "$w/release.gpg" --keyring "$w/previous.gpg" "$w/$iso.asc" "$w/$iso" >"$w/signatures.status"
+python3 - "$w/signatures.status" <<'PY'
+import pathlib,sys
+rows=pathlib.Path(sys.argv[1]).read_text().splitlines()
+valid=[x.split()[2] for x in rows if x.startswith("[GNUPG:] VALIDSIG ")]
+assert len(valid)==2 and set(valid)=={"24B30F06ECC1836A4E5EFECBA7BCD1420BFE778E","F4E136C67CDCE41AE6DE6FC81140AF8F639E0C39"}
+assert not any(x.startswith(("[GNUPG:] BADSIG ","[GNUPG:] ERRSIG ","[GNUPG:] REVKEYSIG ","[GNUPG:] EXPKEYSIG ")) for x in rows)
+print("VENDOR_ISO_BOTH_PINNED_SIGNATURES_VERIFIED")
+PY
+phase=public_payload_preparation
 mkdir "$w/payload"
 cp "$src/v1/system.qcow2" "$w/payload/system.qcow2"
 for slot in config dataa datab; do cp "$src/$slot.raw" "$w/payload/$slot.raw"; done
@@ -62,11 +77,15 @@ EOF
 unset pw_hash
 install -m 0700 "$here/firstboot.py" "$w/firstboot.py"
 image="fdy-pve-assistant:$GITHUB_RUN_ID"
+phase=assistant_build
 docker build --tag "$image" -f "$here/Dockerfile.assistant" "$here"
+phase=answer_validation
 docker run --rm --network none --mount "type=bind,src=$w,dst=/work" "$image" validate-answer /work/answer.toml >"$w/validate.log" 2>&1 || { echo ANSWER_VALIDATION_FAILED; exit 1; }
+phase=automated_iso_preparation
 docker run --rm --network none --mount "type=bind,src=$w,dst=/work" "$image" prepare-iso --fetch-from iso --answer-file /work/answer.toml --on-first-boot /work/firstboot.py --output /work/auto.iso /work/"$iso" >"$w/prepare.log" 2>&1 || { echo ISO_PREPARATION_FAILED; exit 1; }
 test -s "$w/auto.iso"
-rm -- "$w/answer.toml" "$w/$iso" "$w/$iso.asc" "$w/release.gpg" "$w/validate.log" "$w/prepare.log"
+rm -- "$w/answer.toml" "$w/$iso" "$w/$iso.asc" "$w/release.gpg" "$w/previous.gpg" "$w/signatures.status" "$w/validate.log" "$w/prepare.log"
 # The derived ISO contains only a disposable synthetic root credential hash.
 # It remains private to this runner and is never uploaded.
+phase=automated_iso_prepared
 echo AUTOMATED_ISO_PREPARED
