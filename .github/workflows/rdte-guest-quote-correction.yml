@@ -1,0 +1,293 @@
+name: RDTE generic guest TPM quote diagnostic
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-guest-quote-correction.yml'
+permissions:
+  contents: read
+jobs:
+  guest-quote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install stock firmware, emulator and EFI compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm gnu-efi tpm2-tools
+          dpkg-query -W qemu-system-x86 ovmf swtpm gnu-efi
+      - name: In-guest nonce-bound quote plus independent firmware log replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cd "$work"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            cd /; rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          cat > observer.c <<'C'
+          #include <efi.h>
+          #include <efilib.h>
+          typedef struct tcg2 tcg2;
+          typedef EFI_STATUS (EFIAPI *getlog)(tcg2 *,UINT32,EFI_PHYSICAL_ADDRESS *,EFI_PHYSICAL_ADDRESS *,BOOLEAN *);
+          typedef EFI_STATUS (EFIAPI *submit)(tcg2 *,UINT32,UINT8 *,UINT32,UINT8 *);
+          struct tcg2 { void *cap; getlog log; void *extend; submit cmd; };
+          static void outb(UINT16 p,UINT8 v) { __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
+          static UINT8 inb(UINT16 p) { UINT8 v; __asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p));return v; }
+          static void serial(UINT8 c) {
+            while(!(inb(0x3fd)&0x20)) {}
+            outb(0x3f8,c);
+          }
+          static void line(const char *s) { while(*s)serial(*s++);serial('\n'); }
+          static void hex(const char *prefix,const UINT8 *p,UINTN n) {
+            const char *d="0123456789abcdef";
+            while(*prefix)serial(*prefix++);
+            for(UINTN i=0;i<n;i++){serial(d[p[i]>>4]);serial(d[p[i]&15]);}
+            serial('\n');
+          }
+          static UINT16 le16(const UINT8 *p) {return (UINT16)p[0]|((UINT16)p[1]<<8);}
+          static UINT32 le32(const UINT8 *p) {return (UINT32)p[0]|((UINT32)p[1]<<8)|((UINT32)p[2]<<16)|((UINT32)p[3]<<24);}
+          static UINT32 be32(const UINT8 *p) {return ((UINT32)p[0]<<24)|((UINT32)p[1]<<16)|((UINT32)p[2]<<8)|p[3];}
+          static void finish(UINT32 code) {
+            __asm__ volatile("outl %0,%1"::"a"(code),"Nd"((UINT16)0xf4));
+            for(;;) {}
+          }
+          static void need(int yes,const char *label) {if(!yes){line(label);finish(0x11);}}
+          static UINTN digest_size(UINT16 a) {
+            switch(a){case 4:return 20;case 11:return 32;case 12:return 48;case 13:return 64;case 18:return 32;default:return 0;}
+          }
+          EFI_STATUS efi_main(EFI_HANDLE image,EFI_SYSTEM_TABLE *st) {
+            InitializeLib(image,st);
+            outb(0x3f9,0);outb(0x3fb,0x80);outb(0x3f8,1);outb(0x3f9,0);outb(0x3fb,3);outb(0x3fa,0xc7);outb(0x3fc,3);
+            line("OBS_START");
+          #if VARIANT == 1
+            line("PAYLOAD_A");
+          #else
+            line("PAYLOAD_B");
+          #endif
+            EFI_GUID guid={0x607f766c,0x7455,0x42be,{0x93,0x0b,0xe4,0xd7,0x6d,0xb2,0x72,0x0f}};
+            tcg2 *t=NULL;
+            EFI_STATUS rc=uefi_call_wrapper(BS->LocateProtocol,3,&guid,NULL,(void**)&t);
+            need(!EFI_ERROR(rc)&&t!=NULL,"FAIL_TCG2");
+            EFI_PHYSICAL_ADDRESS first=0,last=0;
+            BOOLEAN truncated=FALSE;
+            rc=uefi_call_wrapper(t->log,5,t,2,&first,&last,&truncated);
+            need(!EFI_ERROR(rc)&&!truncated&&first&&last>first&&last-first<1024*1024,"FAIL_LOG");
+            const UINT8 *end=(const UINT8*)(UINTN)last;
+            UINT32 count=le32(end+8);
+            need(count>0&&count<=8,"FAIL_LAST_COUNT");
+            UINTN offset=12;
+            for(UINT32 i=0;i<count;i++){
+              UINTN ds=digest_size(le16(end+offset));
+              need(ds>0,"FAIL_ALG");offset+=2+ds;
+            }
+            UINT32 bytes=le32(end+offset);
+            need(bytes<1024*1024,"FAIL_EVENT_SIZE");
+            offset+=4+bytes;
+            UINT8 command[]={0x80,1,0,0,0,20,0,0,1,0x7e,0,0,0,1,0,11,3,0x10,0,0};
+            UINT8 reply[256]={0};
+            rc=uefi_call_wrapper(t->cmd,5,t,(UINT32)sizeof(command),command,(UINT32)sizeof(reply),reply);
+            need(!EFI_ERROR(rc)&&be32(reply+6)==0&&be32(reply+2)==62,"FAIL_PCR_READ");
+            need(be32(reply+14)==1&&reply[18]==0&&reply[19]==11&&reply[20]==3&&reply[21]==0x10&&be32(reply+24)==1&&reply[28]==0&&reply[29]==32,"FAIL_PCR_FORMAT");
+            hex("PCR4=",reply+30,32);
+            /* The verifier challenge is data on the disposable ESP, not compiled into the measured application. */
+            EFI_LOADED_IMAGE *loaded=NULL;
+            rc=uefi_call_wrapper(BS->HandleProtocol,3,image,&LoadedImageProtocol,(void**)&loaded);
+            need(!EFI_ERROR(rc)&&loaded,"FAIL_LOADED_IMAGE");
+            EFI_FILE_HANDLE root=LibOpenRoot(loaded->DeviceHandle),file=NULL;
+            need(root!=NULL,"FAIL_ROOT");
+            rc=uefi_call_wrapper(root->Open,5,root,&file,L"\\NONCE.BIN",EFI_FILE_MODE_READ,0);
+            need(!EFI_ERROR(rc)&&file,"FAIL_NONCE_OPEN");
+            UINT8 nonce[32];UINTN n=sizeof(nonce);
+            rc=uefi_call_wrapper(file->Read,3,file,&n,nonce);
+            need(!EFI_ERROR(rc)&&n==sizeof(nonce),"FAIL_NONCE_READ");
+            uefi_call_wrapper(file->Close,1,file);
+            uefi_call_wrapper(root->Close,1,root);
+            /* TPM2_Quote with password session, pre-enrolled persistent test AK and PCR4 SHA256. */
+            UINT8 quote[]={0x80,2,0,0,0,75,0,0,1,0x58,0x81,0,0,2,
+              0,0,0,9,0x40,0,0,9,0,0,0,0,0,0,32,
+              0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+              0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+              0,0x14,0,11,0,0,0,1,0,11,3,0x10,0,0};
+            need(sizeof(quote)==75,"FAIL_QUOTE_LENGTH");
+            for(UINTN i=0;i<32;i++)quote[29+i]=nonce[i];
+            UINT8 publiccmd[]={0x80,1,0,0,0,14,0,0,1,0x73,0x81,0,0,2};
+            UINT8 qr[1024]={0};
+            rc=uefi_call_wrapper(t->cmd,5,t,(UINT32)sizeof(publiccmd),publiccmd,(UINT32)sizeof(qr),qr);
+            hex("DIAG_READPUBLIC_EFI=",(UINT8*)&rc,sizeof(rc));
+            hex("DIAG_READPUBLIC_TPM=",qr,10);
+            need(!EFI_ERROR(rc)&&be32(qr+6)==0,"FAIL_READPUBLIC");
+            for(UINTN attempt=0;attempt<5;attempt++){
+              SetMem(qr,sizeof(qr),0);
+              rc=uefi_call_wrapper(t->cmd,5,t,(UINT32)sizeof(quote),quote,(UINT32)sizeof(qr),qr);
+              hex("DIAG_QUOTE_EFI=",(UINT8*)&rc,sizeof(rc));
+              hex("DIAG_QUOTE_TPM=",qr,10);
+              if(EFI_ERROR(rc)||(be32(qr+6)!=0x922&&be32(qr+6)!=0x908&&be32(qr+6)!=0x90a))break;
+              uefi_call_wrapper(BS->Stall,1,50000);
+            }
+            need(!EFI_ERROR(rc)&&be32(qr+6)==0&&be32(qr+2)<=sizeof(qr),"FAIL_QUOTE_COMMAND");
+            UINT32 params=be32(qr+10);
+            UINTN attest=((UINTN)qr[14]<<8)|qr[15];
+            need(attest>0&&params>attest+2&&14+params<=sizeof(qr),"FAIL_QUOTE_FORMAT");
+            hex("QUOTE=",qr+16,attest);
+            hex("SIG=",qr+16+attest,params-2-attest);
+            hex("EVENTLOG=",(const UINT8*)(UINTN)first,(UINTN)(last-first)+offset);
+            line("OBS_DONE");
+            finish(0x10);
+            return EFI_SUCCESS;
+          }
+          C
+          mkdir -p esp/EFI/BOOT
+          for variant in 1 2; do
+            gcc -DVARIANT="$variant" -DEFI_FUNCTION_WRAPPER -I/usr/include/efi -I/usr/include/efi/x86_64 -fpic -ffreestanding -fno-stack-protector -fshort-wchar -mno-red-zone -c observer.c -o observer.o
+            ld -nostdlib -znocombreloc -T /usr/lib/elf_x86_64_efi.lds -shared -Bsymbolic /usr/lib/crt0-efi-x86_64.o observer.o -L/usr/lib -lefi -lgnuefi -o observer.so
+            objcopy -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64 observer.so "variant$variant.efi"
+          done
+          sha256sum variant1.efi variant2.efi /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
+          ! cmp -s variant1.efi variant2.efi
+          boot() {
+            local label="$1" variant="$2"
+            mkdir "state-$label"
+            cp "/usr/share/OVMF/OVMF_VARS_4M.fd" "vars-$label.fd"
+            cp "variant$variant.efi" esp/EFI/BOOT/BOOTX64.EFI
+            # Enroll an owned synthetic AK independently before firmware boot.
+            swtpm socket --tpm2 --tpmstate "dir=$work/state-$label" --server "type=unixio,path=$work/provision.sock" --ctrl "type=unixio,path=$work/provision.sock.ctrl" --flags not-need-init,startup-clear >"provision-$label.log" 2>&1 &
+            pid=$!
+            export TPM2TOOLS_TCTI="swtpm:path=$work/provision.sock"
+            for i in {1..50}; do
+              if tpm2_getcap properties-fixed >/dev/null 2>&1; then break; fi
+              kill -0 "$pid"; sleep .1
+            done
+            tpm2_getcap properties-fixed >/dev/null
+            tpm2_createek -G rsa -c ek.ctx >/dev/null
+            tpm2_flushcontext -t
+            tpm2_createak -C ek.ctx -G rsa -g sha256 -s rsassa -c ak.ctx -u "$label.ak" -n ak.name >/dev/null
+            tpm2_flushcontext -t
+            tpm2_evictcontrol -C o -c ak.ctx 0x81000002 >/dev/null
+            tpm2_flushcontext -t
+            tpm2_readpublic -c 0x81000002 -o "$label.public" >/dev/null
+            cmp "$label.ak" "$label.public"
+            # Positive pre-boot host control for identical raw command format.
+            python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          nonce=bytes(range(32))
+          command=struct.pack(">HIII",0x8002,75,0x158,0x81000002)
+          command+=struct.pack(">IIHBHH",9,0x40000009,0,0,0,32)+nonce
+          command+=struct.pack(">HHIHB",0x14,11,1,11,3)+bytes([0x10,0,0])
+          assert len(command)==75
+          Path("raw.cmd").write_bytes(command)
+          PY
+            python3 - <<'PY'
+          from pathlib import Path
+          import struct,subprocess,time
+          command=Path("raw.cmd").read_bytes()
+          for attempt in range(5):
+              subprocess.run(["tpm2_send","-o","raw.rsp"],input=command,check=True)
+              r=Path("raw.rsp").read_bytes()
+              tag,size,rc=struct.unpack_from(">HII",r)
+              print("Preboot identical raw quote attempt %d: tag=%04x size=%d rc=%08x"%(attempt+1,tag,size,rc),flush=True)
+              assert size==len(r)
+              if rc==0:break
+              assert rc in (0x922,0x908,0x90a),hex(rc)
+              time.sleep(.05)
+          else:raise AssertionError("bounded transient retries exhausted")
+          PY
+            tpm2_shutdown -c
+            kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""
+            rm -f provision.sock provision.sock.ctrl
+            openssl rand 32 > "$label.nonce"
+            cp "$label.nonce" esp/NONCE.BIN
+            swtpm socket --tpm2 --tpmstate "dir=$work/state-$label" --ctrl "type=unixio,path=$work/tpm-$label.sock" --flags not-need-init >"emu-$label.log" 2>&1 &
+            pid=$!
+            for i in {1..50}; do
+              [[ -S "tpm-$label.sock" ]] && break
+              kill -0 "$pid"; sleep .1
+            done
+            test -S "tpm-$label.sock"
+            set +e
+            timeout 90 qemu-system-x86_64 -machine q35,accel=tcg -m 256 -no-reboot -display none -monitor none -serial "file:$work/$label.log" -nic none \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+              -drive "if=pflash,format=raw,file=$work/vars-$label.fd" \
+              -drive "if=virtio,format=raw,file=fat:rw:$work/esp" \
+              -chardev "socket,id=chrtpm,path=$work/tpm-$label.sock" \
+              -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 \
+              -device isa-debug-exit,iobase=0xf4,iosize=0x04 >"qemu-$label.log" 2>&1
+            rc=$?
+            set -e
+            if [[ "$rc" != 33 ]]; then
+              echo "QEMU unexpected exit $rc for $label"
+              cat "qemu-$label.log" "emu-$label.log"
+              grep -aE 'OBS_|FAIL_|PAYLOAD_|DIAG_' "$label.log" || true
+              exit 1
+            fi
+            grep -aE "DIAG_(READPUBLIC|QUOTE)_" "$label.log"
+            kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""
+          }
+          boot a1 1
+          boot a2 1
+          boot b1 2
+          python3 - <<'PY'
+          import hashlib,re,struct,subprocess
+          from pathlib import Path
+          def u32(b,p): return struct.unpack_from("<I",b,p)[0]
+          def u16(b,p): return struct.unpack_from("<H",b,p)[0]
+          def replay(label,variant):
+              raw=Path(label+".log").read_bytes()
+              assert b"OBS_DONE" in raw and b"PAYLOAD_"+variant in raw
+              expected=bytes.fromhex(re.search(rb"PCR4=([0-9a-f]{64})",raw).group(1).decode())
+              data=bytes.fromhex(re.search(rb"EVENTLOG=([0-9a-f]+)",raw).group(1).decode())
+              n=u32(data,28); spec=data[32:32+n]
+              assert spec.startswith(b"Spec ID Event03")
+              alg_count=u32(spec,24)
+              assert 1<=alg_count<=8
+              sizes={u16(spec,28+4*i):u16(spec,30+4*i) for i in range(alg_count)}
+              assert sizes[11]==32
+              pos=32+n; pcr=b"\0"*32; events=0; applications=0; app_digests=[]
+              while pos<len(data):
+                  assert pos+12<=len(data)
+                  index,kind,count=struct.unpack_from("<III",data,pos);pos+=12
+                  assert 1<=count<=8
+                  digest={}
+                  for _ in range(count):
+                      alg=u16(data,pos);pos+=2
+                      size=sizes[alg];assert pos+size<=len(data)
+                      digest[alg]=data[pos:pos+size];pos+=size
+                  size=u32(data,pos);pos+=4
+                  assert pos+size<=len(data)
+                  pos+=size
+                  if index==4 and kind!=3:
+                      assert 11 in digest
+                      pcr=hashlib.sha256(pcr+digest[11]).digest();events+=1
+                      if kind==0x80000003:
+                          applications+=1;app_digests.append(digest[11])
+              assert pos==len(data) and events>=1 and applications>=1 and pcr==expected,(label,events,applications,pcr.hex(),expected.hex())
+              for marker,suffix in ((b"QUOTE", "quote"),(b"SIG","sig")):
+                  Path(label+"."+suffix).write_bytes(bytes.fromhex(re.search(marker+rb"=([0-9a-f]+)",raw).group(1).decode()))
+              Path(label+".pcr").write_bytes(pcr)
+              def verify(key,nonce):
+                  return subprocess.run(["tpm2_checkquote","-u",key,"-m",label+".quote","-s",label+".sig","-f",label+".pcr","-l","sha256:4","-g","sha256","-q",nonce.hex()],capture_output=True)
+              nonce=Path(label+".nonce").read_bytes()
+              good=verify(label+".ak",nonce)
+              assert good.returncode==0,good.stderr.decode()
+              assert verify(label+".ak",bytes([nonce[0]^1])+nonce[1:]).returncode!=0
+              other="a2" if label=="a1" else "a1"
+              assert verify(other+".ak",nonce).returncode!=0
+              print(f"PASS {label}: actual firmware PCR4 equals replay, fresh in-guest TPM quote verifies; wrong nonce and AK refused")
+              return pcr,app_digests
+          a1,da1=replay("a1",b"A")
+          a2,da2=replay("a2",b"A")
+          b1,db1=replay("b1",b"B")
+          assert a1==a2 and da1==da2,"same-payload instability"
+          assert a1!=b1 and da1!=db1,"changed EFI payload not distinguished"
+          print("PASS stable same-payload PCR4, changed EFI payload differs")
+          print("PASS changed payload quote is cryptographically valid but differs from enrolled baseline and must be denied")
+          print("LIMITATION: pre-OS guest, same-host synthetic AK provisioning; no Secure Boot enforcement, Linux chain, EK trust or physical isolation")
+          PY
