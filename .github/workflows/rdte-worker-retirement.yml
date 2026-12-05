@@ -83,11 +83,11 @@ jobs:
               return {key: row[key] for key in ("pid", "pgid", "sid", "start")}
           
           
-          def send_ready(fd, event, **extra):
+          def send_ready(report_fd, event, **extra):
               data = {"event": event, **record(os.getpid()), **extra}
               wire = (json.dumps(data, sort_keys=True) + "\n").encode()
-              require(len(wire) < 4096 and os.write(fd, wire) == len(wire), "readiness write")
-              os.close(fd)
+              require(len(wire) < 4096 and os.write(report_fd, wire) == len(wire), "readiness write")
+              os.close(report_fd)
           
           
           def holder(mapper, mode, ready, control):
