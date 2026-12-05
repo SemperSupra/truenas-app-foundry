@@ -18,7 +18,7 @@ import time
 import uuid
 from importlib.metadata import version
 from smbprotocol.connection import Connection
-from smbprotocol.session import Session
+from smbprotocol.session import Session, SMB2Logoff
 from smbprotocol.tree import TreeConnect
 from smbprotocol.open import Open, ImpersonationLevel, FilePipePrinterAccessMask, FileAttributes, ShareAccess, CreateDisposition, CreateOptions
 from smbprotocol.exceptions import SMBResponseException, SMBConnectionClosed
@@ -27,14 +27,14 @@ os.umask(0o077)
 os.environ["LC_ALL"] = "C.UTF-8"
 ARM = sys.argv[1]
 OUT = Path(sys.argv[2])
-assert ARM in ("tree-fence-only", "session-retirement")
+assert ARM in ("shared-worker-refuse", "cooperative-session-logoff")
 assert os.geteuid() == 0
 PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
-assert FILE_PROFILE in ("same-file","distinct-file")
+assert FILE_PROFILE=="distinct-file"
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 5, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic read-only no-cache SMB session generation and credential rotation; one original session per distinct owned worker; observation is not universal session retirement"}
+receipt = {"schema": 6, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic read-only two authenticated sessions on one transport and one worker, separate inodes; refuse collateral worker retirement, cooperative session LOGOFF is not an administrator revocation"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -80,6 +80,7 @@ def trial(i):
     users = []
     clients = []
     held_clients = []
+    shared_conn = None
     server = None
     logs = []
     phase = "prepare"
@@ -303,7 +304,7 @@ oplocks = no
                 # anchor the independent kernel observation.
                 target=(w/"data"/targets[role]).stat()
                 out[role]={"sessions":len(ss),"trees":len(tt),"identity":[(str(t["session_id"]),str(t["tcon_id"]),str(t["server_id"]["unique_id"])) for t in tt],"handles":int(fd_count>0),"handle_identity":[(pid,birth,target.st_dev,target.st_ino)] if fd_count else []}
-            assert process_pins["a"][0]!=process_pins["b"][0],"clients share one server process; unqualified"
+            assert process_pins["a"]==process_pins["b"],"shared worker identity not established"
             return out
         def count(c):
             return {r: {"sessions": c[r]["sessions"], "trees": c[r]["trees"], "handles":c[r]["handles"]} for r in ("a","b")}
@@ -311,15 +312,17 @@ oplocks = no
             return path.is_file() and path.read_bytes() == marker
         class Held:
             def __init__(self,role):
-                nonlocal phase
+                nonlocal phase,shared_conn
                 phase="held_"+role+"_connect"
                 rec.setdefault("held_client",{})[role]={}
                 obs=rec["held_client"][role]
                 auth=dict(line.split(" = ",1) for line in (w/(role+".auth")).read_text().splitlines())
-                self.conn=Connection(uuid.uuid4(),"127.0.0.1",port=1445)
+                if shared_conn is None:
+                    shared_conn=Connection(uuid.uuid4(),"127.0.0.1",port=1445)
+                    shared_conn.connect(timeout=8)
+                self.conn=shared_conn
                 held_clients.append(self)
                 self.closed=False
-                self.conn.connect(timeout=8)
                 obs["connected"]=True
                 phase="held_"+role+"_authenticate"
                 self.session=Session(self.conn,auth["username"],auth["password"],require_encryption=True,auth_protocol="ntlm")
@@ -347,7 +350,7 @@ oplocks = no
                 assert data==marker
             def retire(self):
                 if not self.closed:
-                    self.conn.disconnect(False)
+                    self.session.disconnect(close=False,timeout=8)
                     self.closed=True
 
         phase = "native_server_start"
@@ -393,12 +396,16 @@ oplocks = no
         assert rec["startup"]["sibling_positive_read"]
         phase = "baseline_two_live_trees"
         pa, pb = Held("a"), Held("b")
+        assert pa.conn is pb.conn and pa.session.session_id!=pb.session.session_id
+        rec["checks"]["one_transport_two_distinct_authenticated_sessions"]=True
         phase="baseline_both_exact_ids_read_after_both_open"
         pa.read();pb.read()
         rec["checks"]["both_original_handles_read_after_both_open"]=True
         phase="baseline_independent_census"
         before = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 1 and c[r]["sessions"] == 1 and c[r]["handles"]==1 for r in ("a","b")) else None)(census()))
         rec["checks"]["baseline"] = count(before)
+        assert process_pins["a"]==process_pins["b"] and before["a"]["identity"]!=before["b"]["identity"]
+        rec["checks"]["shared_worker_distinct_inodes_independent_census"]=True
         phase = "disable_account"
         run("smbpasswd", "-c", str(cfg), "-d", a)
         flags = run("pdbedit", "-s", str(cfg), "-L", "-v", "-u", a).stdout
@@ -491,30 +498,26 @@ oplocks = no
         rec["checks"]["rotated_password_old_denied_new_share_withdrawn"]=True
         current=census()
         assert sibling_bound(current) and current["a"]["trees"]==current["a"]["handles"]==0
-        if ARM=="session-retirement":
-            phase="retire_exact_owned_worker"
-            pid,birth,unique=process_pins["a"]
-            assert pid!=str(server.pid) and pid!=process_pins["b"][0]
-            ident=proc_identity(pid)
-            if ident is not None and ident[1]!="Z":
-                assert ident[0]==birth and current["a"]["sessions"]==1
-                fd=os.pidfd_open(int(pid),0)
-                try:
-                    ident2=proc_identity(pid)
-                    assert ident2 and ident2[0]==birth and ident2[1]!="Z"
-                    # The exact pidfd cannot be redirected by PID reuse.
-                    signal.pidfd_send_signal(fd,signal.SIGTERM)
-                finally:
-                    os.close(fd)
-                rec["checks"]["owned_worker_retirement_dispatched_once"]=True
-            else:
-                rec["checks"]["owned_worker_already_absent"]=True
-            def retired():
-                ident=proc_identity(pid)
-                return ident is None or (ident[0]==birth and ident[1]=="Z")
-            await_true(retired)
+        phase="shared_worker_scope_admission"
+        assert current["a"]["sessions"]==current["b"]["sessions"]==1
+        assert process_pins["a"]==process_pins["b"]
+        # Never signal the shared worker. The original sibling still has a
+        # valid session and file on the same transport and server process.
+        rec["checks"]["worker_retirement_refused_shared_scope"]=True
+        pb.read()
+        if ARM=="cooperative-session-logoff":
+            phase="cooperative_original_session_logoff"
+            # Client cooperatively logs off its own existing synthetic session.
+            # Keep the old client session object for one bounded refusal probe.
+            request=pa.conn.send(SMB2Logoff(),sid=original_session)
+            response=pa.conn.receive(request,timeout=8)
+            logoff=SMB2Logoff()
+            logoff.unpack(response["data"].get_value())
+            assert logoff["structure_size"].get_value()==4
+            rec["checks"]["cooperative_logoff_ack"]=True
+            pa.closed=True
             closed=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
-            rec["checks"]["original_session_worker_and_fd_retired"]=True
+            rec["checks"]["original_session_retired_shared_worker_preserved"]=True
             rec["checks"]["after_session_retirement"]=count(closed)
             pb.read()
         phase="explicit_synthetic_regrant"
@@ -526,8 +529,10 @@ oplocks = no
         outcome=old_session_probe()
         rec["post_regrant_old_session"]=outcome
         rec["classification"]="OLD_SESSION_REUSED" if outcome["accepted"] else "OLD_SESSION_NOT_REUSED"
-        if ARM=="session-retirement":
-            assert not outcome["accepted"]
+        if ARM=="cooperative-session-logoff":
+            assert not outcome["accepted"] and not outcome.get("transport_closed",False),"cooperative session refusal not independently observed"
+        pb.read()
+        assert sibling_bound(census())
         pa.retire()
         await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
         phase="fresh_rotated_credential_positive"
@@ -543,6 +548,7 @@ oplocks = no
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
             c.retire()
+        shared_conn.disconnect(False)
         gone = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 0 and c[r]["sessions"] == 0 and c[r]["handles"]==0 for r in ("a","b")) else None)(census()))
         rec["checks"]["after_client_retirement"] = count(gone)
         assert all(hashlib.sha256((w/"data"/n).read_bytes()).hexdigest()==digest for n in set(targets.values()))
@@ -583,6 +589,9 @@ oplocks = no
         clean = True
         for c in held_clients:
             try: c.retire()
+            except Exception: clean=False
+        if shared_conn is not None:
+            try: shared_conn.disconnect(False)
             except Exception: clean=False
         for p in clients:
             if p.poll() is None:
