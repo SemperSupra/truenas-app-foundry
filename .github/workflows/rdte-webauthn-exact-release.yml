@@ -1,0 +1,487 @@
+name: RDTE generic WebAuthn to exact TPM release
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-webauthn-exact-release.yml'
+permissions:
+  contents: read
+jobs:
+  webauthn-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install distribution TPM and PKCS11 interfaces
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends swtpm tpm2-tools libtss2-dev libssl-dev softhsm2 opensc
+          dpkg-query -W swtpm tpm2-tools libtss2-dev softhsm2 opensc
+      - name: Actual WebAuthn approval broker and exact TPM release
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cd "$work"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            cd /
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir tokens state
+          printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\nlog.level = ERROR\n' "$work" > softhsm.conf
+          export SOFTHSM2_CONF="$work/softhsm.conf"
+          # Fixed public fixture PINs, not operational credentials.
+          softhsm2-util --init-token --free --label synthetic --so-pin 12345678 --pin 87654321
+          module="$(find /usr/lib -name libsofthsm2.so -print -quit)"
+          test -f "$module"
+          export FIXTURE_P11_MODULE="$module"
+          pkcs11-tool --module "$module" --token-label synthetic --login --pin 87654321 --keypairgen --key-type RSA:2048 --id 01 --usage-sign
+          pkcs11-tool --module "$module" --token-label synthetic --read-object --type pubkey --id 01 --output-file public.der
+          openssl pkey -pubin -inform DER -in public.der -out public.pem
+          openssl rsa -pubin -in public.pem -modulus -noout | cut -d= -f2 | xxd -r -p > modulus.bin
+          test "$(wc -c < modulus.bin)" = 256
+          swtpm socket --tpm2 --tpmstate "dir=$work/state" --server "type=unixio,path=$work/tpm.sock" --ctrl "type=unixio,path=$work/tpm.sock.ctrl" --flags not-need-init,startup-clear > emu.log 2>&1 &
+          pid=$!
+          export TPM2TOOLS_TCTI="swtpm:path=$work/tpm.sock"
+          for attempt in {1..30}; do
+            if tpm2_getcap properties-fixed >/dev/null 2>&1; then break; fi
+            kill -0 "$pid"
+            sleep 0.2
+          done
+          tpm2_getcap properties-fixed >/dev/null
+          cat > trial.c <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <unistd.h>
+          #include <openssl/sha.h>
+          #include <string.h>
+          #include <tss2/tss2_esys.h>
+          #include <tss2/tss2_tctildr.h>
+          #include <tss2/tss2_rc.h>
+
+          #define N ESYS_TR_NONE
+          static ESYS_CONTEXT *e;
+          static TSS2_TCTI_CONTEXT *tcti;
+          static ESYS_TR primary, signer, sealed, second;
+          static TPM2B_DIGEST target_hash;
+          static int expiry_seconds=30;
+          static TPM2B_NONCE scope = {.size=16,.buffer="fixture-volume-A"};
+          static TPM2B_DIGEST empty = {0};
+          static TPML_PCR_SELECTION selection = {
+            .count=1,.pcrSelections={{.hash=TPM2_ALG_SHA256,.sizeofSelect=3,.pcrSelect={0,0,1}}}
+          };
+          static unsigned char payload[32];
+          static void ok(TSS2_RC rc, const char *what) {
+            if(rc != TSS2_RC_SUCCESS) {
+              fprintf(stderr,"%s: %08x %s\n",what,rc,Tss2_RC_Decode(rc)); exit(1);
+            }
+          }
+          #define OK(x) ok((x),#x)
+          static void require(int b, const char *what) {
+            if(!b) { fprintf(stderr,"assert: %s\n",what); exit(1); }
+          }
+          static void denied(TSS2_RC rc, const char *what) {
+            require(rc != TSS2_RC_SUCCESS && (rc & 0xffff0000u)==0,what);
+            printf("PASS %s (TPM rc=0x%x)\n",what,rc);
+          }
+          static void read_exact(const char *file, unsigned char *p, size_t n) {
+            FILE *f=fopen(file,"rb"); require(f!=NULL,file);
+            require(fread(p,1,n,f)==n,file); fclose(f);
+          }
+          static ESYS_TR session(TPM2_SE type) {
+            ESYS_TR s;
+            TPMT_SYM_DEF sym={.algorithm=TPM2_ALG_NULL};
+            OK(Esys_StartAuthSession(e,N,N,N,N,N,NULL,type,&sym,TPM2_ALG_SHA256,&s));
+            OK(Esys_PolicyCommandCode(e,s,N,N,N,TPM2_CC_Unseal));
+            OK(Esys_PolicyPCR(e,s,N,N,N,&empty,&selection));
+            return s;
+          }
+          static void flush(ESYS_TR s) { OK(Esys_FlushContext(e,s)); }
+          static TPM2B_DIGEST command_hash(ESYS_TR object) {
+            TPM2B_NAME *name=NULL;
+            OK(Esys_TR_GetName(e,object,&name));
+            unsigned char input[4+sizeof(name->name)]={0,0,1,0x5e};
+            require(name->size<=sizeof(name->name),"name size");
+            memcpy(input+4,name->name,name->size);
+            TPM2B_DIGEST result={.size=32};
+            require(SHA256(input,4+name->size,result.buffer)!=NULL,"command hash");
+            Esys_Free(name);
+            return result;
+          }
+          static int signature(ESYS_TR s,const char *mode,TPMT_SIGNATURE *sig) {
+            memset(sig,0,sizeof(*sig));
+            sig->sigAlg=TPM2_ALG_RSASSA;
+            sig->signature.rsassa.hash=TPM2_ALG_SHA256;
+            sig->signature.rsassa.sig.size=256;
+            TPM2B_NONCE *nonce=NULL;
+            OK(Esys_TRSess_GetNonceTPM(e,s,&nonce));
+            require(nonce->size==32,"actual SHA256 session nonce");
+            FILE *f=fopen("approval.bin","wb"); require(f!=NULL,"approval");
+            const unsigned char expiry[4]={0,0,0,30};
+            require(fwrite(nonce->buffer,1,nonce->size,f)==nonce->size,"nonce write");
+            require(fwrite(expiry,1,4,f)==4,"expiration write");
+            require(fwrite(target_hash.buffer,1,target_hash.size,f)==target_hash.size,"cpHash write");
+            require(fwrite(scope.buffer,1,scope.size,f)==scope.size,"scope write");
+            require(fclose(f)==0,"close");
+            Esys_Free(nonce);
+            require(setenv("FIXTURE_MODE",mode,1)==0,"mode");
+            unlink("signed.bin");
+            int rc=system("python3 client.py");
+            if(rc!=0){
+              require(access("signed.bin",F_OK)!=0,"no signature on refusal");
+              require(rc==768,"broker denial distinguished from transport failure");
+              return 0;
+            }
+            require(system("openssl dgst -sha256 -verify public.pem -signature signed.bin approval.bin >/dev/null")==0,"independent signer signature check");
+            read_exact("signed.bin",sig->signature.rsassa.sig.buffer,256);
+            return 1;
+          }
+          static TSS2_RC authorize(ESYS_TR s, TPMT_SIGNATURE *sig, TPM2B_NONCE *ref, int trial) {
+            TPM2B_NONCE *nonce=NULL;
+            TPM2B_TIMEOUT *timeout=NULL;
+            TPMT_TK_AUTH *ticket=NULL;
+            TPM2B_NONCE none={0};
+            if(!trial) OK(Esys_TRSess_GetNonceTPM(e,s,&nonce));
+            TSS2_RC rc=Esys_PolicySigned(e,signer,s,N,N,N,trial?&none:nonce,trial?&empty:&target_hash,ref,trial?0:expiry_seconds,sig,&timeout,&ticket);
+            Esys_Free(nonce); Esys_Free(timeout); Esys_Free(ticket);
+            return rc;
+          }
+          static void recover(ESYS_TR s, int positive, const char *label) {
+            TPM2B_SENSITIVE_DATA *out=NULL;
+            TSS2_RC rc=Esys_Unseal(e,sealed,s,N,N,&out);
+            if(positive) { ok(rc,label); require(out && out->size==sizeof(payload) && !memcmp(out->buffer,payload,sizeof(payload)),"exact recovered bytes"); printf("PASS %s\n",label); }
+            else denied(rc,label);
+            Esys_Free(out);
+          }
+          int main(void) {
+            OK(Tss2_TctiLdr_Initialize(getenv("TPM2TOOLS_TCTI"),&tcti));
+            OK(Esys_Initialize(&e,tcti,NULL));
+            TPM2B_PUBLIC ext={.publicArea={
+              .type=TPM2_ALG_RSA,.nameAlg=TPM2_ALG_SHA256,
+              .objectAttributes=TPMA_OBJECT_SIGN_ENCRYPT|TPMA_OBJECT_USERWITHAUTH,
+              .parameters.rsaDetail={.symmetric={.algorithm=TPM2_ALG_NULL},.scheme={.scheme=TPM2_ALG_RSASSA,.details.rsassa={.hashAlg=TPM2_ALG_SHA256}},.keyBits=2048},
+              .unique.rsa={.size=256}
+            }};
+            read_exact("modulus.bin",ext.publicArea.unique.rsa.buffer,256);
+            OK(Esys_LoadExternal(e,N,N,N,NULL,&ext,ESYS_TR_RH_NULL,&signer));
+            ESYS_TR s=session(TPM2_SE_TRIAL);
+            TPMT_SIGNATURE dummy={.sigAlg=TPM2_ALG_RSASSA};
+            dummy.signature.rsassa.hash=TPM2_ALG_SHA256; dummy.signature.rsassa.sig.size=256;
+            OK(authorize(s,&dummy,&scope,1));
+            TPM2B_DIGEST *policy=NULL;
+            OK(Esys_PolicyGetDigest(e,s,N,N,N,&policy)); flush(s);
+            TPM2B_PUBLIC storage={.publicArea={
+              .type=TPM2_ALG_RSA,.nameAlg=TPM2_ALG_SHA256,
+              .objectAttributes=TPMA_OBJECT_FIXEDTPM|TPMA_OBJECT_FIXEDPARENT|TPMA_OBJECT_SENSITIVEDATAORIGIN|TPMA_OBJECT_USERWITHAUTH|TPMA_OBJECT_RESTRICTED|TPMA_OBJECT_DECRYPT,
+              .parameters.rsaDetail={.symmetric={.algorithm=TPM2_ALG_AES,.keyBits.aes=128,.mode.aes=TPM2_ALG_CFB},.scheme={.scheme=TPM2_ALG_NULL},.keyBits=2048}
+            }};
+            TPM2B_SENSITIVE_CREATE blank={0}; TPM2B_DATA info={0}; TPML_PCR_SELECTION no_pcr={0};
+            TPM2B_PUBLIC *pub=NULL; TPM2B_CREATION_DATA *creation=NULL; TPM2B_DIGEST *hash=NULL; TPMT_TK_CREATION *ticket=NULL;
+            OK(Esys_CreatePrimary(e,ESYS_TR_RH_OWNER,ESYS_TR_PASSWORD,N,N,&blank,&storage,&info,&no_pcr,&primary,&pub,&creation,&hash,&ticket));
+            Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            read_exact("/dev/urandom",payload,sizeof(payload));
+            TPM2B_SENSITIVE_CREATE secret={.sensitive.data={.size=32}};
+            memcpy(secret.sensitive.data.buffer,payload,32);
+            TPM2B_PUBLIC templ={.publicArea={.type=TPM2_ALG_KEYEDHASH,.nameAlg=TPM2_ALG_SHA256,.objectAttributes=TPMA_OBJECT_FIXEDTPM|TPMA_OBJECT_FIXEDPARENT,.parameters.keyedHashDetail.scheme={.scheme=TPM2_ALG_NULL}}};
+            templ.publicArea.authPolicy=*policy; Esys_Free(policy);
+            TPM2B_PRIVATE *priv=NULL;
+            OK(Esys_Create(e,primary,ESYS_TR_PASSWORD,N,N,&secret,&templ,&info,&no_pcr,&priv,&pub,&creation,&hash,&ticket));
+            OK(Esys_Load(e,primary,ESYS_TR_PASSWORD,N,N,priv,pub,&sealed));
+            Esys_Free(priv); Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            TPMS_CONTEXT *saved=NULL;
+            OK(Esys_ContextSave(e,sealed,&saved));
+            flush(sealed);
+            /* Two distinct sealed objects with the same authorization policy. */
+            read_exact("/dev/urandom",secret.sensitive.data.buffer,32);
+            OK(Esys_Create(e,primary,ESYS_TR_PASSWORD,N,N,&secret,&templ,&info,&no_pcr,&priv,&pub,&creation,&hash,&ticket));
+            OK(Esys_Load(e,primary,ESYS_TR_PASSWORD,N,N,priv,pub,&second));
+            Esys_Free(priv); Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            flush(primary);
+            OK(Esys_ContextLoad(e,saved,&sealed));
+            Esys_Free(saved);
+            target_hash=command_hash(sealed);
+            TPM2B_DIGEST other_hash=command_hash(second);
+            require(memcmp(other_hash.buffer,target_hash.buffer,32)!=0,"distinct object names");
+            FILE *enroll=fopen("enrolled.bin","wb");require(enroll!=NULL,"fixture enrollment");
+            require(fwrite(target_hash.buffer,1,32,enroll)==32&&fclose(enroll)==0,"trusted test object enrollment");
+            TPMT_SIGNATURE sig;
+            s=session(TPM2_SE_POLICY);
+            require(signature(s,"fresh",&sig),"broker valid approval");
+            OK(authorize(s,&sig,&scope,0));
+            recover(s,1,"actual browser-approved broker signature enables exact TPM unseal");flush(s);
+            const char *negatives[]={"no-uv","stale","replay","wrong-object"};
+            for(unsigned int i=0;i<sizeof(negatives)/sizeof(negatives[0]);i++){
+              s=session(TPM2_SE_POLICY);
+              TPM2B_DIGEST original=target_hash;
+              if(i==3)target_hash=other_hash;
+              require(!signature(s,negatives[i],&sig),"broker must refuse invalid approval");
+              target_hash=original;
+              recover(s,0,negatives[i]);flush(s);
+            }
+            s=session(TPM2_SE_POLICY);
+            require(signature(s,"fresh",&sig),"new revision approval");
+            OK(authorize(s,&sig,&scope,0));
+            TPM2B_SENSITIVE_DATA *out=NULL;
+            denied(Esys_Unseal(e,second,s,N,N,&out),"same-policy other object refused by TPM despite valid browser approval");
+            Esys_Free(out);flush(s);
+            s=session(TPM2_SE_POLICY);
+            require(signature(s,"fresh",&sig),"fresh revision approval");
+            OK(authorize(s,&sig,&scope,0));
+            recover(s,1,"fresh current-revision browser approval recovers exact bytes");flush(s);
+            flush(second);flush(sealed);flush(signer);
+            Esys_Finalize(&e); Tss2_TctiLdr_Finalize(&tcti);
+            puts("LIMITATION: virtual user verification, synthetic trusted enrollment and same-host broker; no physical MFA or HLIB");
+          }
+          C
+          gcc -Wall -Wextra -Werror -O2 trial.c -o trial $(pkg-config --cflags --libs tss2-esys tss2-tctildr tss2-rc libcrypto)
+          cat > client.py <<'PY'
+          import base64,json,os,socket,sys
+          from pathlib import Path
+          with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+              s.settimeout(35);s.connect(os.environ["FIXTURE_BROKER"])
+              msg={"mode":os.environ["FIXTURE_MODE"],"raw":base64.b64encode(Path("approval.bin").read_bytes()).decode()}
+              s.sendall(json.dumps(msg).encode()+b"\n")
+              reply=s.makefile("rb").readline().strip()
+          sys.exit(0 if reply==b"ALLOW" else 3 if reply==b"DENIED" else 1)
+          PY
+          cat > broker.py <<'PY'
+          import base64
+          import hashlib
+          import http.server
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import shutil
+          import socket
+          import socketserver
+          import sqlite3
+          import subprocess
+          import tempfile
+          import threading
+          import time
+          import urllib.request
+          import urllib.error
+
+          def sha(b):
+              return hashlib.sha256(b).digest()
+
+          def b64(b):
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+          def dec(s):
+              return base64.b64decode(s)
+
+          class Page(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b"<!doctype html><title>Synthetic authenticator fixture</title>"
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *_):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+          origin = "http://localhost:" + str(server.server_port)
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          driver = shutil.which("chromedriver") or str(Path(os.environ["CHROMEWEBDRIVER"]) / "chromedriver")
+          base = "http://127.0.0.1:" + str(port)
+          def req(path, data=None, method=None):
+              body = None if data is None else json.dumps(data).encode()
+              r = urllib.request.Request(base + path, data=body, headers={"Content-Type":"application/json"}, method=method)
+              with urllib.request.urlopen(r, timeout=20) as res:
+                  value = json.load(res)["value"]
+              if isinstance(value, dict) and "error" in value:
+                  raise RuntimeError(value["error"] + ": " + value.get("message", ""))
+              return value
+
+          CREATE = """
+          const [challenge, user] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.create({publicKey:{
+            rp:{id:'localhost', name:'Synthetic RP'},
+            user:{id:new Uint8Array(user), name:'fixture', displayName:'Fixture'},
+            challenge:new Uint8Array(challenge),
+            pubKeyCredParams:[{type:'public-key',alg:-7}],
+            authenticatorSelection:{userVerification:'required'},
+            attestation:'none',timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),pub:b64(c.response.getPublicKey()),
+             data:b64(c.response.getAuthenticatorData()),client:b64(c.response.clientDataJSON)}))
+            .catch(e=>done({ceremonyError:e.name}));
+          """
+          GET = """
+          const [challenge,id,uv,rp] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.get({publicKey:{
+            challenge:new Uint8Array(challenge),rpId:rp,userVerification:uv,
+            allowCredentials:[{type:'public-key',id:new Uint8Array(id)}],timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),data:b64(c.response.authenticatorData),
+             client:b64(c.response.clientDataJSON),sig:b64(c.response.signature)}))
+            .catch(e=>done({ceremonyError:e.name}));
+          """
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              with open(root/"driver.log","wb") as log:
+                  proc = subprocess.Popen([driver, "--port="+str(port), "--allowed-ips=127.0.0.1"], stdout=log, stderr=log)
+                  session = None
+                  try:
+                      for _ in range(50):
+                          try:
+                              req("/status")
+                              break
+                          except (OSError, urllib.error.URLError):
+                              if proc.poll() is not None:
+                                  raise RuntimeError("chromedriver exited")
+                              time.sleep(.2)
+                      else:
+                          raise RuntimeError("chromedriver unavailable")
+                      caps = {"browserName":"chrome","goog:chromeOptions":{"args":["--headless=new","--disable-dev-shm-usage","--user-data-dir="+str(root/"profile")]}}
+                      result = req("/session", {"capabilities":{"alwaysMatch":caps}})
+                      session = result["sessionId"]
+                      prefix = "/session/"+session
+                      print("Browser version:", result["capabilities"]["browserVersion"])
+                      req(prefix+"/url", {"url":origin})
+                      req(prefix+"/timeouts", {"script":15000})
+                      def cdp(method, params=None):
+                          return req(prefix+"/goog/cdp/execute", {"cmd":method,"params":params or {}})
+                      def js(script,*args):
+                          return req(prefix+"/execute/async", {"script":script,"args":list(args)})
+                      cdp("WebAuthn.enable")
+                      auth = cdp("WebAuthn.addVirtualAuthenticator", {"options":{"protocol":"ctap2","transport":"usb","hasResidentKey":True,"hasUserVerification":True,"isUserVerified":True,"automaticPresenceSimulation":True}})["authenticatorId"]
+                      challenge = secrets.token_bytes(32)
+                      reg = js(CREATE,list(challenge),list(secrets.token_bytes(16)))
+                      assert "ceremonyError" not in reg, reg
+                      client = json.loads(dec(reg["client"]))
+                      ad = dec(reg["data"])
+                      assert client["type"]=="webauthn.create" and client["origin"]==origin and client["challenge"]==b64(challenge)
+                      assert ad[:32]==sha(b"localhost") and ad[32]&5==5
+                      cid = dec(reg["id"])
+                      (root/"pub.der").write_bytes(dec(reg["pub"]))
+                      subprocess.run(["openssl","pkey","-pubin","-inform","DER","-in",str(root/"pub.der"),"-out",str(root/"pub.pem")],check=True)
+                      print("PASS browser registration with synthetic user verification and RP binding (attestation none)")
+                      consumed = set()
+                      def operation_challenge(scope):
+                          return sha(secrets.token_bytes(32)+scope.encode())
+                      def get(ch, uv="required", rp="localhost"):
+                          return js(GET,list(ch),list(cid),uv,rp)
+                      def validate(a,ch,expected_origin=origin,expected_rp="localhost"):
+                          if "ceremonyError" in a: return "browser-error"
+                          if dec(a["id"])!=cid: return "credential"
+                          raw = dec(a["client"])
+                          c = json.loads(raw)
+                          data = dec(a["data"])
+                          if c["type"]!="webauthn.get" or c["origin"]!=expected_origin or c.get("crossOrigin",False): return "origin"
+                          if c["challenge"]!=b64(ch): return "challenge"
+                          if ch in consumed: return "replay"
+                          if len(data)<37 or data[:32]!=sha(expected_rp.encode()): return "rp"
+                          (root/"message").write_bytes(data+sha(raw))
+                          (root/"sig").write_bytes(dec(a["sig"]))
+                          v=subprocess.run(["openssl","dgst","-sha256","-verify",str(root/"pub.pem"),"-signature",str(root/"sig"),str(root/"message")],capture_output=True)
+                          if v.returncode: return "signature"
+                          if data[32]&5!=5: return "uv/up"
+                          consumed.add(ch)
+                          return "allow"
+                      # Broker owns verifier and signer; worker has no automatic signature path.
+                      fixture = Path.cwd()
+                      dbpath = root/"authority.db"
+                      with sqlite3.connect(dbpath) as db:
+                          db.execute("CREATE TABLE policy(rev INTEGER NOT NULL)")
+                          db.execute("INSERT INTO policy VALUES(1)")
+                          db.execute("CREATE TABLE ledger(challenge BLOB PRIMARY KEY, rev INTEGER)")
+                      saved = None
+                      decisions = []
+                      def broker(mode, raw):
+                          global saved
+                          assert len(raw)==84 and raw[32:36]==bytes([0,0,0,30])
+                          if raw[36:68] != (fixture/"enrolled.bin").read_bytes() or raw[68:]!=b"fixture-volume-A":
+                              decisions.append("wrong-object")
+                              return "DENIED"
+                          with sqlite3.connect(dbpath) as db:
+                              revision=db.execute("SELECT rev FROM policy").fetchone()[0]
+                          body={"aud":"fixture-key-broker","action":"unseal","resource":"fixture-volume-A","revision":revision,"message":sha(raw).hex(),"fresh":secrets.token_hex(16)}
+                          ch=sha(json.dumps(body,sort_keys=True,separators=(",",":")).encode())
+                          if mode=="replay":
+                              a=saved
+                          else:
+                              cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":mode!="no-uv"})
+                              a=get(ch,"discouraged" if mode=="no-uv" else "required")
+                              cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":True})
+                          expected={"no-uv":"uv/up","replay":"challenge"}.get(mode)
+                          decision=validate(a,ch)
+                          if expected:
+                              assert decision==expected,(mode,decision)
+                              decisions.append(mode)
+                              return "DENIED"
+                          assert decision=="allow",(mode,decision)
+                          if mode=="stale":
+                              with sqlite3.connect(dbpath) as db:
+                                  db.execute("UPDATE policy SET rev=2")
+                          with sqlite3.connect(dbpath) as db:
+                              db.execute("PRAGMA synchronous=FULL")
+                              db.execute("BEGIN IMMEDIATE")
+                              now=db.execute("SELECT rev FROM policy").fetchone()[0]
+                              if now!=revision:
+                                  assert mode=="stale"
+                                  decisions.append(mode)
+                                  return "DENIED"
+                              db.execute("INSERT INTO ledger VALUES(?,?)",(ch,revision))
+                              db.commit()
+                          assert mode=="fresh"
+                          saved=a
+                          assert (fixture/"approval.bin").read_bytes()==raw
+                          subprocess.run(["pkcs11-tool","--module",os.environ["FIXTURE_P11_MODULE"],"--token-label","synthetic","--login","--pin","87654321","--sign","--mechanism","SHA256-RSA-PKCS","--id","01","--input-file","approval.bin","--output-file","signed.bin"],check=True,capture_output=True)
+                          decisions.append("allow")
+                          return "ALLOW"
+                      class Handler(socketserver.StreamRequestHandler):
+                          def handle(self):
+                              try:
+                                  request=json.loads(self.rfile.readline(4096))
+                                  result=broker(request["mode"],base64.b64decode(request["raw"],validate=True))
+                                  self.wfile.write((result+"\n").encode())
+                              except Exception as exc:
+                                  print("BROKER ERROR:",repr(exc),flush=True)
+                                  self.wfile.write(b"ERROR\n")
+                      endpoint=str(root/"broker.sock")
+                      with socketserver.UnixStreamServer(endpoint,Handler) as api:
+                          api_thread=threading.Thread(target=api.serve_forever,daemon=True);api_thread.start()
+                          try:
+                              env=dict(os.environ,FIXTURE_BROKER=endpoint)
+                              subprocess.run(["./trial"],env=env,check=True,timeout=120)
+                          finally:
+                              api.shutdown();api_thread.join(timeout=5)
+                      assert decisions==["allow","no-uv","stale","replay","wrong-object","allow","allow"],decisions
+                      with sqlite3.connect(dbpath) as db:
+                          assert db.execute("SELECT rev,count(*) FROM ledger GROUP BY rev ORDER BY rev").fetchall()==[(1,1),(2,2)]
+                      print("PASS actual browser UV signature, current revision check and durable challenge consumption gate PKCS11 signer")
+                      print("PASS missing UV, stale revision, replay and wrong object refused without broker signature")
+                      cdp("WebAuthn.removeVirtualAuthenticator",{"authenticatorId":auth})
+                      print("LIMITATION: synthetic virtual user, same-host trusted fixture enrollment and signer; no real HLIB grant, actual hardware or storage effect")
+                  finally:
+                      if session:
+                          try:
+                              req("/session/"+session, method="DELETE")
+                          except (OSError, urllib.error.URLError):
+                              pass
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.kill();proc.wait()
+                      server.shutdown()
+                      server.server_close()
+          PY
+          python3 broker.py
