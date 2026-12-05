@@ -1,0 +1,47 @@
+name: Public anonymous HTTPS per-operation policy DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/anonymous-https/**'
+      - '.github/workflows/qualify-anonymous-https.yml'
+permissions:
+  contents: read
+jobs:
+  anonymous-tls:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/anonymous-https-per-operation-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [read-only, scratch]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Observe actual local verified TLS and operation policy
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          FIXTURE_PROFILE: ${{ matrix.profile }}
+          GO111MODULE: 'off'
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          mkdir "$RUNNER_TEMP/receipt"
+          go version | tee "$RUNNER_TEMP/receipt/toolchain.txt"
+          cd qualification/anonymous-https
+          go test -v -race -count=2 . | tee "$RUNNER_TEMP/receipt/https-test.txt"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: anonymous-https-${{ matrix.profile }}
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: warn
+          retention-days: 7
