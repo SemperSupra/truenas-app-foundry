@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
     struct iscsi_context *ctx=iscsi_create_context(initiator);
     if (!ctx) return 91;
     int connected=0, attempt=0, task_present=0, cdb_ok=0, status=-1, key=-1, ascq=-1, retired=0;
+    int sense_len=-1, sense_format=-1, raw_key=-1, raw_ascq=-1, raw_valid=0, raw_match=0;
     struct scsi_task *task=NULL;
     iscsi_set_noautoreconnect(ctx,1);
     iscsi_set_reconnect_max_retries(ctx,0);
@@ -58,14 +59,38 @@ int main(int argc, char **argv) {
     if (status==SCSI_STATUS_CHECK_CONDITION) {
         key=task->sense.key;
         ascq=task->sense.ascq;
+        /* libiscsi 1.19.0 CHECK CONDITION retains the response data
+           segment with a two-byte sense-length prefix. Decode independently
+           and only emit bounded fields, never the payload or raw trace. */
+        const unsigned char *p=task->datain.data;
+        int n=task->datain.size;
+        if (p && n>=2) {
+            sense_len=((int)p[0]<<8)|p[1];
+            if (sense_len>=1 && sense_len<=n-2) {
+                p+=2;
+                sense_format=p[0]&0x7f;
+                if ((sense_format==0x70 || sense_format==0x71) &&
+                    sense_len>=14 && p[7]>=6) {
+                    raw_key=p[2]&0xf;
+                    raw_ascq=((int)p[12]<<8)|p[13];
+                    raw_valid=1;
+                } else if ((sense_format==0x72 || sense_format==0x73) && sense_len>=8) {
+                    raw_key=p[1]&0xf;
+                    raw_ascq=((int)p[2]<<8)|p[3];
+                    raw_valid=1;
+                }
+                raw_match=raw_valid && raw_key==key && raw_ascq==ascq;
+            }
+        }
     }
 cleanup:
     if (task) scsi_free_scsi_task(task);
     if (connected) retired=iscsi_logout_sync(ctx)==0;
     if (iscsi_destroy_context(ctx)!=0) retired=0;
-    printf("{\"connected\":%s,\"write_dispatches\":%d,\"task_present\":%s,\"exact_write10_cdb\":%s,\"status\":%d,\"sense_key\":%d,\"ascq\":%d,\"logout\":%s}\n",
+    printf("{\"connected\":%s,\"write_dispatches\":%d,\"task_present\":%s,\"exact_write10_cdb\":%s,\"status\":%d,\"sense_key\":%d,\"ascq\":%d,\"sense_length\":%d,\"sense_format\":%d,\"raw_sense_key\":%d,\"raw_ascq\":%d,\"raw_sense_valid\":%s,\"raw_sense_matches_library\":%s,\"logout\":%s}\n",
         connected?"true":"false",attempt,task_present?"true":"false",cdb_ok?"true":"false",
-        status,key,ascq,retired?"true":"false");
-    int expected=ro?(status==SCSI_STATUS_CHECK_CONDITION && key==SCSI_SENSE_DATA_PROTECTION && (ascq>>8)==0x27):status==SCSI_STATUS_GOOD;
-    return connected&&attempt==1&&task_present&&cdb_ok&&retired&&expected?0:92;
+        status,key,ascq,sense_len,sense_format,raw_key,raw_ascq,raw_valid?"true":"false",raw_match?"true":"false",retired?"true":"false");
+    /* Process status describes complete observation, not policy acceptance.
+       The Python oracle retains the original strict ASC=27 requirement. */
+    return connected&&attempt==1&&task_present&&cdb_ok&&retired?0:92;
 }
