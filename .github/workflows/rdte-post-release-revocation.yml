@@ -1,0 +1,495 @@
+name: RDTE post-release revocation and storage effect fence
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-post-release-revocation.yml'
+permissions:
+  contents: read
+jobs:
+  post-release-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install stock encrypted storage tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cryptsetup dmsetup
+          dpkg-query -W cryptsetup dmsetup
+          uname -r
+      - name: Actual held-key revocation ordering and durable effect recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          work="$(mktemp -d)"
+          cat > "$work/trial.py" <<'PYFIXTURE'
+          import contextlib
+          import fcntl
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import secrets
+          import signal
+          import socket
+          import socketserver
+          import sqlite3
+          import subprocess
+          import sys
+          import time
+          
+          resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+          ROOT = Path(sys.argv[1]).resolve()
+          MODE = sys.argv[2] if len(sys.argv) > 2 else "orchestrate"
+          SOCKET = ROOT / "authority.sock"
+          DB = ROOT / "authority.db"
+          META = ROOT / "binding.json"
+          
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+          
+          def run(*args, data=None, check=True):
+              p = subprocess.run(args, input=data, capture_output=True, timeout=30)
+              if check and p.returncode:
+                  raise RuntimeError(f"{args[0]} {args[1]} exited {p.returncode}: {p.stderr.decode(errors='replace')}")
+              return p
+          
+          def rpc(request):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                  s.settimeout(5)
+                  s.connect(str(SOCKET))
+                  s.sendall(canonical(request) + b"\n")
+                  raw = s.makefile("rb").readline(16385)
+              assert 0 < len(raw) <= 16384, "unavailable/oversized authority response"
+              result = json.loads(raw)
+              assert isinstance(result, dict) and "result" in result
+              if result["result"] == "ERROR":
+                  raise RuntimeError("authority could not determine state")
+              return result
+          
+          def connect():
+              db = sqlite3.connect(DB, timeout=3)
+              db.execute("PRAGMA synchronous=FULL")
+              return db
+          
+          def token_hash(token):
+              return hashlib.sha256(token.encode()).hexdigest()
+          
+          def authority():
+              # This separate process alone mutates authority state. No volume key is accepted.
+              with connect() as db:
+                  db.execute("CREATE TABLE IF NOT EXISTS policy(rev INTEGER NOT NULL, active INTEGER NOT NULL)")
+                  if not db.execute("SELECT 1 FROM policy").fetchone():
+                      db.execute("INSERT INTO policy VALUES(1,1)")
+                  db.execute("CREATE TABLE IF NOT EXISTS grants(token TEXT PRIMARY KEY, rev INTEGER NOT NULL, resource TEXT NOT NULL, action TEXT NOT NULL, exp INTEGER NOT NULL, state TEXT NOT NULL)")
+                  db.execute("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, rev INTEGER NOT NULL)")
+          
+              def handle(q):
+                  op = q["op"]
+                  with connect() as db:
+                      db.execute("BEGIN IMMEDIATE")
+                      rev, active = db.execute("SELECT rev,active FROM policy").fetchone()
+                      def event(kind):
+                          cur = db.execute("INSERT INTO events(kind,rev) VALUES(?,?)", (kind, rev))
+                          return cur.lastrowid
+                      if op == "status":
+                          states = dict(db.execute("SELECT state,count(*) FROM grants GROUP BY state"))
+                          events = db.execute("SELECT seq,kind,rev FROM events ORDER BY seq").fetchall()
+                          return {"result":"STATUS", "rev":rev, "active":bool(active), "states":states, "events":events}
+                      if op == "issue":
+                          assert active
+                          meta = json.loads(META.read_text())
+                          grant = {"id":secrets.token_hex(32), "revision":rev, "resource":meta["resource"], "action":"unlock-ro", "expires":int(time.time()) + q.get("ttl", 120)}
+                          db.execute("INSERT INTO grants VALUES(?,?,?,?,?,?)", (token_hash(grant["id"]), rev, grant["resource"], grant["action"], grant["expires"], "ISSUED"))
+                          event("ISSUE")
+                          return {"result":"ISSUED", "grant":grant}
+                      if op in ("activate", "revoke"):
+                          # Callers serialize all policy mutation with the shared effect lock.
+                          rev += 1
+                          db.execute("UPDATE policy SET rev=?,active=?", (rev, int(op == "activate")))
+                          seq = event("ACTIVATE" if op == "activate" else "REVOKE_COMMIT")
+                          return {"result":"POLICY", "rev":rev, "seq":seq}
+                      if op == "revoke-ack":
+                          assert not active and q["revision"] == rev
+                          db.execute("UPDATE grants SET state='RETIRED' WHERE state IN ('CLAIMED','OPEN')")
+                          return {"result":"REVOKED_AND_OBSERVED_LOCKED", "seq":event("REVOKE_ACK"), "rev":rev}
+                      if op == "reconcile":
+                          db.execute("UPDATE grants SET state='RETIRED' WHERE state IN ('CLAIMED','OPEN')")
+                          return {"result":"RECONCILED", "seq":event("RECONCILE"), "rev":rev}
+                      grant = q["grant"]
+                      row = db.execute("SELECT rev,resource,action,exp,state FROM grants WHERE token=?", (token_hash(grant["id"]),)).fetchone()
+                      if row is None:
+                          return {"result":"INVALID"}
+                      stored = {"id":grant["id"], "revision":row[0], "resource":row[1], "action":row[2], "expires":row[3]}
+                      if canonical(stored) != canonical(grant):
+                          return {"result":"INVALID"}
+                      if op == "grant-state":
+                          return {"result":row[4]}
+                      if op == "consume":
+                          if row[4] != "ISSUED":
+                              return {"result":"USED"}
+                          if not active or row[0] != rev:
+                              return {"result":"REVOKED"}
+                          if row[3] <= int(time.time()):
+                              return {"result":"EXPIRED"}
+                          if q["observed_resource"] != row[1] or row[2] != "unlock-ro":
+                              return {"result":"WRONG_BINDING"}
+                          if db.execute("SELECT 1 FROM grants WHERE state IN ('CLAIMED','OPEN')").fetchone():
+                              return {"result":"FENCED_LEDGER"}
+                          db.execute("UPDATE grants SET state='CLAIMED' WHERE token=?", (token_hash(grant["id"]),))
+                          return {"result":"CLAIMED", "seq":event("CLAIM"), "rev":rev}
+                      if op in ("closed", "opened"):
+                          assert row[4] == "CLAIMED"
+                          assert row[0] == rev and active
+                          terminal = "CLOSED" if op == "closed" else "OPEN"
+                          db.execute("UPDATE grants SET state=? WHERE token=?", (terminal, token_hash(grant["id"])))
+                          return {"result":terminal, "seq":event(terminal), "rev":rev}
+                      raise AssertionError("unsupported authority operation")
+          
+              class Handler(socketserver.StreamRequestHandler):
+                  def handle(self):
+                      try:
+                          raw = self.rfile.readline(8193)
+                          assert 0 < len(raw) <= 8192
+                          result = handle(json.loads(raw))
+                      except Exception as exc:
+                          print("AUTHORITY_ERROR", type(exc).__name__, flush=True)
+                          result = {"result":"ERROR"}
+                      self.wfile.write(canonical(result) + b"\n")
+          
+              assert not SOCKET.exists()
+              with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
+                  server.serve_forever(poll_interval=.05)
+          
+          def meta():
+              value = json.loads(META.read_text())
+              assert Path(value["image"]).parent == ROOT and Path(value["image"]).name == "owned.img"
+              assert value["name"].startswith("fixture-")
+              return value
+          
+          def loop_census():
+              value = json.loads(run("losetup", "--list", "--json", "--output", "NAME,BACK-FILE").stdout)
+              assert isinstance(value, dict) and isinstance(value.get("loopdevices"), list)
+              return value["loopdevices"]
+          
+          def observe():
+              value = meta()
+              rows = [r for r in loop_census() if r["name"] == value["loop"]]
+              assert len(rows) == 1 and rows[0]["back-file"] == value["image"], "uncertain/foreign loop binding"
+              st = os.stat(value["image"])
+              assert [st.st_dev, st.st_ino, st.st_size] == value["file_identity"]
+              assert run("cryptsetup", "luksUUID", value["loop"]).stdout.decode().strip() == value["uuid"]
+              assert run("blockdev", "--getro", value["loop"]).stdout.strip() == b"1"
+              p = run("cryptsetup", "status", value["name"], check=False)
+              mapper = Path("/dev/mapper", value["name"])
+              if p.returncode == 4 and not mapper.exists():
+                  return value, False
+              assert p.returncode == 0 and mapper.exists(), "uncertain mapper census"
+              fields = dict(line.strip().split(":", 1) for line in p.stdout.decode().splitlines() if ":" in line)
+              assert fields.get("device", "").strip() == value["loop"], "foreign mapper"
+              assert run("blockdev", "--getro", str(mapper)).stdout.strip() == b"1"
+              return value, True
+          
+          def payload_check():
+              value, opened = observe()
+              assert opened
+              with open("/dev/mapper/" + value["name"], "rb", buffering=0) as f:
+                  assert hashlib.sha256(f.read(4096)).hexdigest() == value["payload"]
+          
+          def withdraw():
+              value, opened = observe()
+              if opened:
+                  run("cryptsetup", "close", value["name"])
+              assert not observe()[1]
+              return opened
+          
+          @contextlib.contextmanager
+          def effect_lock():
+              with open(ROOT / "effect.lock", "a+b") as f:
+                  fcntl.flock(f, fcntl.LOCK_EX)
+                  yield
+          
+          def marker(label, suffix):
+              assert label.isalnum() and len(label) < 40
+              return ROOT / (label + "." + suffix)
+          
+          def wait_marker(label, suffix, timeout=10):
+              end = time.monotonic() + timeout
+              while not marker(label, suffix).exists():
+                  assert time.monotonic() < end, "bounded coordination timeout"
+                  time.sleep(.01)
+          
+          def effect_worker():
+              request = json.loads(sys.stdin.buffer.readline(8193))
+              grant, label, mode = request["grant"], request["label"], request["mode"]
+              key = bytearray(sys.stdin.buffer.read(33))
+              assert len(key) == 32
+              marker(label, "key-available").touch()
+              try:
+                  if mode == "pause-key":
+                      wait_marker(label, "dispatch")
+                  with effect_lock():
+                      value, opened = observe()
+                      if opened:
+                          print("FENCED_EFFECT", flush=True)
+                          return
+                      try:
+                          answer = rpc({"op":"consume", "grant":grant, "observed_resource":value["resource"]})
+                      except (OSError, ValueError, AssertionError, RuntimeError):
+                          print("AUTHORITY_UNKNOWN", flush=True)
+                          return
+                      if answer["result"] != "CLAIMED":
+                          print(answer["result"], flush=True)
+                          return
+                      # The authority transaction committed CLAIMED before this external effect.
+                      if mode == "crash-before-open":
+                          os._exit(78)
+                      run("cryptsetup", "open", "--readonly", "--key-file", "-", value["loop"], value["name"], data=key)
+                      payload_check()
+                      marker(label, "opened").touch()
+                      if mode == "crash-after-open":
+                          os._exit(79)
+                      if mode == "persist-open":
+                          assert rpc({"op":"opened", "grant":grant})["result"] == "OPEN"
+                          print("OPEN", flush=True)
+                          return
+                      if mode == "hold-open":
+                          wait_marker(label, "finish")
+                      withdraw()
+                      answer = rpc({"op":"closed", "grant":grant})
+                      assert answer["result"] == "CLOSED"
+                      print("CLOSED", flush=True)
+              finally:
+                  key[:] = b"\0" * len(key)
+          
+          def revoke_worker():
+              label = sys.stdin.readline().strip()
+              marker(label, "waiting").touch()
+              with effect_lock():
+                  marker(label, "acquired").touch()
+                  changed = rpc({"op":"revoke"})
+                  assert changed["result"] == "POLICY"
+                  marker(label, "committed").touch()
+                  withdraw()
+                  answer = rpc({"op":"revoke-ack", "revision":changed["rev"]})
+                  assert answer["result"] == "REVOKED_AND_OBSERVED_LOCKED"
+                  print("REVOKED_AND_OBSERVED_LOCKED", flush=True)
+          
+          def image_digest():
+              with (ROOT / "owned.img").open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          
+          def orchestrate():
+              key = bytearray(secrets.token_bytes(32))
+              image = ROOT / "owned.img"
+              with image.open("xb") as f:
+                  f.truncate(64 * 1024 * 1024)
+              name = "fixture-" + secrets.token_hex(8)
+              run("cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--key-file", "-", str(image), data=key)
+              loop = run("losetup", "--find", "--show", str(image)).stdout.decode().strip()
+              run("cryptsetup", "open", "--key-file", "-", loop, name, data=key)
+              payload = secrets.token_bytes(4096)
+              with open("/dev/mapper/" + name, "r+b", buffering=0) as f:
+                  f.write(payload)
+                  os.fsync(f.fileno())
+              run("cryptsetup", "close", name)
+              run("losetup", "-d", loop)
+              assert not any(r["name"] == loop or r["back-file"] == str(image) for r in loop_census())
+              baseline = image_digest()
+              loop = run("losetup", "--find", "--show", "--read-only", str(image)).stdout.decode().strip()
+              uid = run("cryptsetup", "luksUUID", loop).stdout.decode().strip()
+              st = image.stat()
+              identity = {"image":str(image), "loop":loop, "uuid":uid, "file_identity":[st.st_dev, st.st_ino, st.st_size]}
+              value = dict(identity, name=name, payload=hashlib.sha256(payload).hexdigest(), resource=canonical(identity).decode())
+              META.write_bytes(canonical(value))
+              assert not observe()[1]
+              children = []
+              auth = None
+              def start_authority():
+                  nonlocal auth
+                  assert auth is None
+                  if SOCKET.exists():
+                      SOCKET.unlink()
+                  auth = subprocess.Popen([sys.executable, __file__, str(ROOT), "authority"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  for _ in range(100):
+                      assert auth.poll() is None
+                      if SOCKET.exists():
+                          try:
+                              return rpc({"op":"status"})
+                          except OSError:
+                              pass
+                      time.sleep(.01)
+                  raise AssertionError("authority startup timed out")
+              def stop_authority():
+                  nonlocal auth
+                  assert auth is not None
+                  auth.terminate()
+                  out, err = auth.communicate(timeout=5)
+                  assert auth.returncode == -signal.SIGTERM, (auth.returncode, out, err)
+                  auth = None
+                  SOCKET.unlink()
+              def activate():
+                  with effect_lock():
+                      assert not observe()[1]
+                      return rpc({"op":"activate"})
+              def issue(ttl=120):
+                  return rpc({"op":"issue", "ttl":ttl})["grant"]
+              def worker(grant, label, mode="normal"):
+                  p = subprocess.Popen([sys.executable, __file__, str(ROOT), "worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  children.append(p)
+                  p.stdin.write(canonical({"grant":grant, "label":label, "mode":mode}) + b"\n" + key)
+                  p.stdin.close()
+                  p.stdin = None
+                  return p
+              def revoke(label):
+                  p = subprocess.Popen([sys.executable, __file__, str(ROOT), "revoke"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  children.append(p)
+                  p.stdin.write((label + "\n").encode())
+                  p.stdin.close()
+                  p.stdin = None
+                  return p
+              def finish(p, expected, code=0):
+                  out, err = p.communicate(timeout=20)
+                  assert p.returncode == code and out.decode().strip() == expected, (p.returncode, out, err, expected)
+              def intact():
+                  assert not observe()[1]
+                  assert image_digest() == baseline
+              def reconcile():
+                  with effect_lock():
+                      present = withdraw()
+                      assert rpc({"op":"reconcile"})["result"] == "RECONCILED"
+                      return present
+          
+              start_authority()
+              good = issue()
+              finish(worker(good, "valid"), "CLOSED")
+              finish(worker(good, "replayed"), "USED")
+              wrong = issue()
+              wrong["resource"] = "foreign"
+              finish(worker(wrong, "wrongbinding"), "INVALID")
+              finish(worker(issue(ttl=-1), "expired"), "EXPIRED")
+              intact()
+              print("PASS authority-bound one-shot actual mapping/read/close, replay/modified binding/expiry refusal, exact media unchanged", flush=True)
+          
+              # Revocation wins the lock after key delivery, before the worker can dispatch.
+              delayed_grant = issue()
+              delayed = worker(delayed_grant, "revfirst", "pause-key")
+              wait_marker("revfirst", "key-available")
+              finish(revoke("revoke1"), "REVOKED_AND_OBSERVED_LOCKED")
+              assert not rpc({"op":"status"})["active"]
+              marker("revfirst", "dispatch").touch()
+              finish(delayed, "REVOKED")
+              intact()
+              print("PASS revocation-first ordering: already-delivered key held at barrier, policy committed, later cooperative effect denied", flush=True)
+          
+              # Deliberately omit the gate: revocation cannot invalidate a plaintext key.
+              run("cryptsetup", "open", "--readonly", "--key-file", "-", loop, name, data=key)
+              payload_check()
+              withdraw()
+              intact()
+              print("CONTROL observed: the same held plaintext key still opens real LUKS2 after policy revocation when the effect gate is deliberately bypassed", flush=True)
+          
+              # Dispatch wins the lock; revocation cannot ACK before independent closure.
+              activate()
+              active_revision = rpc({"op":"status"})["rev"]
+              first = worker(issue(), "dispatchfirst", "hold-open")
+              wait_marker("dispatchfirst", "opened")
+              payload_check()
+              waiting = revoke("revoke2")
+              wait_marker("revoke2", "waiting")
+              assert waiting.poll() is None and not marker("revoke2", "acquired").exists()
+              assert rpc({"op":"status"})["rev"] == active_revision
+              marker("dispatchfirst", "finish").touch()
+              finish(first, "CLOSED")
+              finish(waiting, "REVOKED_AND_OBSERVED_LOCKED")
+              status = rpc({"op":"status"})
+              closed_seq = max(e[0] for e in status["events"] if e[1] == "CLOSED")
+              commit_seq = max(e[0] for e in status["events"] if e[1] == "REVOKE_COMMIT")
+              ack_seq = max(e[0] for e in status["events"] if e[1] == "REVOKE_ACK")
+              assert closed_seq < commit_seq < ack_seq and not status["active"]
+              intact()
+              print("PASS dispatch-first ordering: revoker waits; independent close precedes revoke commit and revoke ACK; no completed effect is undone", flush=True)
+          
+              activate()
+              persistent = issue()
+              finish(worker(persistent, "persistent", "persist-open"), "OPEN")
+              payload_check()
+              assert rpc({"op":"grant-state", "grant":persistent})["result"] == "OPEN"
+              finish(revoke("revoke3"), "REVOKED_AND_OBSERVED_LOCKED")
+              assert rpc({"op":"grant-state", "grant":persistent})["result"] == "RETIRED"
+              finish(worker(persistent, "revokedopen"), "USED")
+              intact()
+              print("PASS persistent OPEN outcome: worker released lock, revoker committed revision then actually closed live mapping before ACK/RETIRED; no replay", flush=True)
+          
+              activate()
+              crash = issue()
+              finish(worker(crash, "crashopen", "crash-after-open"), "", code=79)
+              assert observe()[1]
+              assert rpc({"op":"grant-state", "grant":crash})["result"] == "CLAIMED"
+              stop_authority()
+              restarted = start_authority()
+              assert restarted["states"].get("CLAIMED") == 1
+              replacement = issue()
+              finish(worker(replacement, "fencedopen"), "FENCED_EFFECT")
+              assert reconcile()
+              finish(worker(crash, "crashreplay"), "USED")
+              finish(worker(replacement, "recovered"), "CLOSED")
+              intact()
+              print("PASS crash after real open before ACK: durable CLAIMED survives authority restart; observed mapper fences dispatch, independent reconciliation closes, old grant cannot replay", flush=True)
+          
+              before = issue()
+              finish(worker(before, "crashbefore", "crash-before-open"), "", code=78)
+              assert not observe()[1]
+              pending = issue()
+              finish(worker(pending, "fencedledger"), "FENCED_LEDGER")
+              assert not reconcile()
+              finish(worker(before, "beforeused"), "USED")
+              finish(worker(pending, "afterreconcile"), "CLOSED")
+              intact()
+              print("PASS durable claim before effect fences even when mapping is absent; explicit observation/reconcile required before a new grant can act", flush=True)
+          
+              unavailable = issue()
+              stop_authority()
+              finish(worker(unavailable, "noauthority"), "AUTHORITY_UNKNOWN")
+              intact()
+              start_authority()
+              assert rpc({"op":"grant-state", "grant":unavailable})["result"] == "ISSUED"
+              finish(worker(unavailable, "authorityrestored"), "CLOSED")
+              intact()
+              print("PASS unavailable authority refuses effect despite held key; explicit durable readback before operator-controlled retry", flush=True)
+              assert all(p.poll() is not None for p in children)
+              stop_authority()
+              key[:] = b"\0" * len(key)
+              # All owned worker processes retired; no destructive cleanup on earlier error.
+              assert not observe()[1]
+              run("losetup", "-d", loop)
+              assert not any(r["name"] == loop or r["back-file"] == str(image) for r in loop_census())
+              assert run("cryptsetup", "status", name, check=False).returncode == 4
+              assert not Path("/dev/mapper", name).exists()
+              assert image_digest() == baseline
+              print("PASS all workers/authority retired, exact mapper absent, complete encrypted image unchanged and owned loop independently absent", flush=True)
+              print("LIMITATION: same-host trusted cooperating processes and per-device flock; no malicious key-holder defense, distributed atomicity, delivered-key revocation, hardware/HLIB/WebAuthn or product/HIL claim", flush=True)
+          
+          if MODE == "authority":
+              authority()
+          elif MODE == "worker":
+              effect_worker()
+          elif MODE == "revoke":
+              revoke_worker()
+          elif MODE == "orchestrate":
+              orchestrate()
+          else:
+              raise AssertionError("unsupported mode")
+          PYFIXTURE
+          if sudo -n /usr/bin/python3 "$work/trial.py" "$work"; then
+            sudo rm -rf -- "$work"
+          else
+            echo "FAIL: abnormal completion; preserving owned fixture and evidence at $work, retirement is not qualified"
+            exit 1
+          fi
