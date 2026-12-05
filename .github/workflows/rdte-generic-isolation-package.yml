@@ -1,0 +1,254 @@
+name: RDTE generic process isolation and OCI admission
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-generic-isolation-package.yml'
+permissions:
+  contents: read
+jobs:
+  process-isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install stock fixture tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cryptsetup dmsetup
+          systemd --version | head -n 1
+          cryptsetup --version
+      - name: Observe cgroup retirement and encrypted storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          work="$(mktemp -d)"
+          cat > "$work/trial.py" <<'PY'
+          import hashlib,json,os,pathlib,secrets,signal,subprocess,sys,time,tempfile
+          P=pathlib.Path
+          def run(*a,data=None,ok=(0,),timeout=25):
+              r=subprocess.run(a,input=data,capture_output=True,timeout=timeout)
+              if r.returncode not in ok: raise RuntimeError(a[0]+" exit "+str(r.returncode)+": "+r.stderr.decode(errors="replace")[:200])
+              return r
+          def out(*a): return run(*a).stdout.decode().strip()
+          def need(x,msg):
+              if not x: raise RuntimeError(msg)
+          def until(fn,seconds=12):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  if fn(): return
+                  time.sleep(.05)
+              raise RuntimeError("bounded observation timed out")
+          def record(pid):
+              try:
+                  s=P("/proc",str(pid),"stat").read_text()
+                  a=s[s.rfind(")")+2:].split()
+                  return (a[0],int(a[2]),int(a[3]),int(a[19]))
+              except (FileNotFoundError,ProcessLookupError): return None
+          def cg(pid): return P("/proc",str(pid),"cgroup").read_text().strip()
+          def digest(p):
+              with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
+          def loops(): return json.loads(out("losetup","--list","--json","--output","NAME,BACK-FILE"))["loopdevices"]
+          def absent(name,loop,img):
+              need(run("cryptsetup","status",name,ok=(0,4)).returncode==4 and not P("/dev/mapper",name).exists(),"mapping not absent")
+              need(not any(x["name"]==loop or x["back-file"]==str(img) for x in loops()),"loop not absent")
+          if len(sys.argv)>1 and sys.argv[1]=="holder":
+              dev,ready=sys.argv[2:]
+              signal.signal(signal.SIGTERM,signal.SIG_IGN)
+              fd=os.open(dev,os.O_RDONLY|os.O_CLOEXEC)
+              report={"pid":os.getpid(),"fd":fd,"hash":hashlib.sha256(os.pread(fd,4096,0)).hexdigest()}
+              p=P(ready); q=p.with_suffix(".tmp"); q.write_text(json.dumps(report)); q.replace(p)
+              while True: signal.pause()
+          elif len(sys.argv)>1 and sys.argv[1]=="wrapper":
+              subprocess.Popen([sys.executable,__file__,"holder",*sys.argv[2:]],start_new_session=True)
+              while True: signal.pause()
+          else:
+              need(P("/sys/fs/cgroup/cgroup.controllers").is_file(),"cgroup v2 required")
+              root=P(tempfile.mkdtemp(prefix="fixture-")); os.chmod(root,0o700)
+              image=root/"disk"; image.touch(); os.truncate(image,64*1024*1024)
+              name="fixture-"+secrets.token_hex(8); key=secrets.token_bytes(32)
+              mapper="/dev/mapper/"+name
+              run("cryptsetup","luksFormat","--type","luks2","--batch-mode","--pbkdf","pbkdf2","--pbkdf-force-iterations","1000","--key-file","-",str(image),data=key)
+              loop=out("losetup","--find","--show",str(image))
+              run("cryptsetup","open","--key-file","-",loop,name,data=key)
+              payload=secrets.token_bytes(4096)
+              with open(mapper,"r+b",buffering=0) as f: f.write(payload); os.fsync(f.fileno())
+              run("cryptsetup","close",name); run("losetup","-d",loop); absent(name,loop,image)
+              baseline=digest(image)
+              sibling=name+"-sibling.service"
+              run("systemd-run","--quiet","--unit="+sibling,"--property=Type=exec","--property=RuntimeMaxSec=120s","--","/usr/bin/sleep","120")
+              sibling_pid=int(out("systemctl","show","-p","MainPID","--value",sibling)); sibling_rec=record(sibling_pid)
+              need(sibling_pid>0 and sibling_rec is not None,"sibling not observed")
+              for mode in ("stop","main-crash"):
+                  loop=out("losetup","--find","--show","--read-only",str(image))
+                  run("cryptsetup","open","--readonly","--key-file","-",loop,name,data=key)
+                  need(out("blockdev","--getro",loop)=="1" and out("blockdev","--getro",mapper)=="1","read-only not effective")
+                  unit=name+"-"+mode+".service"; ready=root/(mode+".json")
+                  run("systemd-run","--quiet","--unit="+unit,"--property=Type=exec","--property=KillMode=control-group","--property=TimeoutStopSec=2s","--property=SendSIGKILL=yes","--property=Restart=no","--property=RuntimeMaxSec=40s","--",sys.executable,__file__,"wrapper",mapper,str(ready))
+                  until(ready.is_file)
+                  report=json.loads(ready.read_text()); child=report["pid"]
+                  main=int(out("systemctl","show","-p","MainPID","--value",unit))
+                  m,c=record(main),record(child); need(main>0 and m and c and c[2]==child and c[2]!=m[2],"different sessions not observed")
+                  control=out("systemctl","show","-p","ControlGroup","--value",unit)
+                  need(control.startswith("/system.slice/") and control.endswith("/"+unit),"unexpected cgroup")
+                  need(cg(main)==cg(child)=="0::"+control,"not same exact unit cgroup")
+                  events=P("/sys/fs/cgroup"+control,"cgroup.events")
+                  need("populated 1" in events.read_text(),"cgroup population not observed")
+                  fd=P("/proc",str(child),"fd",str(report["fd"]))
+                  need(fd.stat().st_rdev==P(mapper).stat().st_rdev,"wrong held descriptor")
+                  need(report["hash"]==hashlib.sha256(payload).hexdigest(),"wrong payload")
+                  need(int(out("dmsetup","info","-c","--noheadings","-o","open",name))>0,"positive open count missing")
+                  print("PASS "+mode+" distinct child session, same unit cgroup, exact held block FD",flush=True)
+                  if mode=="main-crash":
+                      run("systemctl","kill","--kill-whom=main","--signal=SIGKILL",unit)
+                      until(lambda: record(main) is None)
+                  run("systemctl","stop",unit)
+                  until(lambda: record(main) is None and record(child) is None)
+                  need(not events.exists() or "populated 0" in events.read_text(),"unit remains populated")
+                  need(int(out("dmsetup","info","-c","--noheadings","-o","open",name))==0,"mapper still busy")
+                  need(record(sibling_pid)==sibling_rec and out("systemctl","is-active",sibling)=="active","unrelated sibling affected")
+                  run("cryptsetup","close",name); run("losetup","-d",loop); absent(name,loop,image)
+                  need(digest(image)==baseline,"encrypted bytes changed")
+                  print("PASS "+mode+" exact unit retired; mapper/loop absent, sibling alive, full ciphertext unchanged",flush=True)
+              run("systemctl","stop",sibling); until(lambda: record(sibling_pid) is None)
+              import shutil
+              shutil.rmtree(root)
+              need(not root.exists(),"fixture cleanup failed")
+              print("PASS all lifecycle cases; owned resources retired",flush=True)
+              print("LIMITATION: same-host trusted systemd and cooperating unprivileged-session behavior; no hostile root/cgroup migration, VM or network client claim",flush=True)
+          PY
+          sudo -n /usr/bin/python3 "$work/trial.py"
+          rm -- "$work/trial.py"
+          rmdir -- "$work"
+  package-admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install stock OCI tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          openssl version
+      - name: Verify signed synthetic package and negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          work="$(mktemp -d)"
+          cat > "$work/trial.py" <<'PY'
+          import copy,gzip,hashlib,io,json,os,pathlib,subprocess,tarfile,tempfile,shutil
+          P=pathlib.Path
+          def need(x,m):
+              if not x: raise RuntimeError(m)
+          def run(*a,ok=(0,)):
+              r=subprocess.run(a,capture_output=True,timeout=30)
+              need(r.returncode in ok,a[0]+" exit "+str(r.returncode)+": "+r.stderr.decode(errors="replace")[:200]); return r
+          def canonical(x): return json.dumps(x,sort_keys=True,separators=(",",":")).encode()
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def desc(b,typ): return {"mediaType":typ,"digest":"sha256:"+sha(b),"size":len(b)}
+          M="application/vnd.oci.image.manifest.v1+json"; C="application/vnd.oci.image.config.v1+json"; L="application/vnd.oci.image.layer.v1.tar+gzip"
+          MARK=b"synthetic-private-canary-0001"
+          PAYLOAD=(hashlib.sha256(b"public fixture disk payload").digest()*4096)
+          root=P(tempfile.mkdtemp(prefix="oci-fixture-")); os.chmod(root,0o700)
+          key=root/"fixture-signing.pem"; pub=root/"fixture-verifier.pem"
+          run("openssl","genpkey","-algorithm","ED25519","-out",str(key))
+          run("openssl","pkey","-in",str(key),"-pubout","-out",str(pub))
+          def layer(entries):
+              buf=io.BytesIO()
+              with tarfile.open(fileobj=buf,mode="w",format=tarfile.USTAR_FORMAT) as t:
+                  for name,value in entries:
+                      i=tarfile.TarInfo(name); i.size=len(value); i.mode=0o444; i.uid=i.gid=i.mtime=0
+                      t.addfile(i,io.BytesIO(value))
+              raw=buf.getvalue(); return raw,gzip.compress(raw,mtime=0)
+          def make(path,entries=None,labels=None,annotations=None):
+              path.mkdir(); (path/"blobs/sha256").mkdir(parents=True)
+              raw,z=layer(entries if entries is not None else [("system.raw",PAYLOAD)])
+              config={"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:"+sha(raw)]},"config":{"Labels":labels if labels is not None else {"fixture.schema":"1"}}}
+              cb=canonical(config)
+              manifest={"schemaVersion":2,"mediaType":M,"config":desc(cb,C),"layers":[desc(z,L)]}
+              mb=canonical(manifest)
+              d=desc(mb,M); d["annotations"]=annotations if annotations is not None else {"org.opencontainers.image.ref.name":"fixture"}
+              index=canonical({"schemaVersion":2,"manifests":[d]})
+              for blob in (cb,z,mb): (path/"blobs/sha256"/sha(blob)).write_bytes(blob)
+              (path/"index.json").write_bytes(index); (path/"oci-layout").write_bytes(canonical({"imageLayoutVersion":"1.0.0"}))
+              return mb
+          def sign(mb,label):
+              msg=root/(label+".manifest"); sig=root/(label+".sig"); msg.write_bytes(mb)
+              run("openssl","pkeyutl","-sign","-rawin","-inkey",str(key),"-in",str(msg),"-out",str(sig)); return sig
+          def verify(path,sig):
+              def check(x,msg):
+                  if not x: raise ValueError(msg)
+              def get(d,typ):
+                  check(d["mediaType"]==typ and d["digest"].startswith("sha256:") and len(d["digest"])==71,"descriptor")
+                  h=d["digest"][7:]; check(all(c in "0123456789abcdef" for c in h),"digest syntax")
+                  p=path/"blobs/sha256"/h; check(p.is_file() and not p.is_symlink(),"blob absent")
+                  b=p.read_bytes(); check(len(b)==d["size"] and sha(b)==h,"digest mismatch")
+                  return b,h
+              idx=(path/"index.json").read_bytes(); layout=(path/"oci-layout").read_bytes()
+              check(MARK not in idx and MARK not in layout,"metadata canary")
+              check(json.loads(layout)=={"imageLayoutVersion":"1.0.0"},"layout")
+              i=json.loads(idx); check(set(i)=={"schemaVersion","manifests"} and i["schemaVersion"]==2 and len(i["manifests"])==1,"index")
+              d=i["manifests"][0]
+              check(set(d)=={"mediaType","digest","size","annotations"} and d["annotations"]=={"org.opencontainers.image.ref.name":"fixture"},"index allowlist")
+              mb,mh=get(d,M); check(MARK not in mb,"manifest canary")
+              v=root/"verification-input"; v.write_bytes(mb)
+              check(run("openssl","pkeyutl","-verify","-rawin","-pubin","-inkey",str(pub),"-in",str(v),"-sigfile",str(sig),ok=(0,1)).returncode==0,"signature")
+              m=json.loads(mb)
+              check(set(m)=={"schemaVersion","mediaType","config","layers"} and m["schemaVersion"]==2 and m["mediaType"]==M and len(m["layers"])==1,"manifest allowlist")
+              check(set(m["config"])=={"mediaType","digest","size"} and set(m["layers"][0])=={"mediaType","digest","size"},"descriptor allowlist")
+              cb,ch=get(m["config"],C); z,zh=get(m["layers"][0],L)
+              raw=gzip.decompress(z)
+              check(MARK not in cb and MARK not in raw,"content canary")
+              expected={"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:"+sha(raw)]},"config":{"Labels":{"fixture.schema":"1"}}}
+              check(json.loads(cb)==expected,"config allowlist")
+              with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as t:
+                  members=t.getmembers()
+                  check(len(members)==1 and members[0].name=="system.raw" and members[0].isreg() and not members[0].pax_headers,"layer allowlist")
+                  check(t.extractfile(members[0]).read()==PAYLOAD,"payload mismatch")
+              check(set(p.name for p in (path/"blobs/sha256").iterdir())=={mh,ch,zh},"unexpected blobs")
+              check(set(p.name for p in path.iterdir())=={"blobs","index.json","oci-layout"},"unexpected files")
+              return mb
+          def refuse(p,sig,reason):
+              try: verify(p,sig)
+              except ValueError as e:
+                  need(str(e)==reason,"unexpected refusal: "+str(e)); print("PASS refused "+reason,flush=True)
+              else: raise RuntimeError("adverse case accepted "+reason)
+          good=root/"good"; mb=make(good); sig=sign(mb,"good")
+          need(verify(good,sig)==mb,"valid verification")
+          need(run("skopeo","inspect","--raw","oci:"+str(good)+":fixture").stdout==mb,"independent manifest differs")
+          dst=root/"copied"
+          run("skopeo","copy","--preserve-digests","oci:"+str(good)+":fixture","oci:"+str(dst)+":fixture")
+          need(run("skopeo","inspect","--raw","oci:"+str(dst)+":fixture").stdout==mb,"copied manifest differs")
+          m=json.loads(mb)
+          for d in [m["config"],*m["layers"]]:
+              x=(dst/"blobs/sha256"/d["digest"][7:]).read_bytes()
+              need(sha(x)==d["digest"][7:] and len(x)==d["size"],"copied blob differs")
+          print("PASS signed content-addressed OCI layout, independent skopeo inspection/copy and blob digests",flush=True)
+          tampered=root/"tampered"; shutil.copytree(good,tampered)
+          p=tampered/"blobs/sha256"/m["layers"][0]["digest"][7:]; x=p.read_bytes(); p.write_bytes(x[:-1]+bytes([x[-1]^1]))
+          refuse(tampered,sig,"digest mismatch")
+          changed=root/"changed"; changed_mb=make(changed,entries=[("system.raw",PAYLOAD+b"x")]); refuse(changed,sig,"signature")
+          for label,kwargs,reason in [
+              ("label",{"labels":{"fixture.schema":"1","extra":MARK.decode()}},"content canary"),
+              ("annotation",{"annotations":{"org.opencontainers.image.ref.name":"fixture","extra":MARK.decode()}},"metadata canary"),
+              ("file",{"entries":[("system.raw",PAYLOAD),("extra.txt",b"generic")]}, "layer allowlist"),
+              ("canary",{"entries":[("system.raw",PAYLOAD+MARK)]},"content canary"),
+              ("traversal",{"entries":[("../system.raw",PAYLOAD)]},"layer allowlist")]:
+              p=root/label; bad=make(p,**kwargs); refuse(p,sign(bad,label),reason)
+          shutil.rmtree(root)
+          print("PASS all packaging controls; fixture signing key and layouts retired",flush=True)
+          print("LIMITATION: synthetic fixed payload and local ephemeral trust root; no registry upload, general secret discovery, actual VM boot or production signing claim",flush=True)
+          PY
+          python3 "$work/trial.py"
+          rm -- "$work/trial.py"
+          rmdir -- "$work"
