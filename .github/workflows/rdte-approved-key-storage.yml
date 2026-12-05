@@ -30,10 +30,15 @@ jobs:
           pid=""
           cleanup() {
             local result=$?
-            if [[ -f storage-binding.json ]]; then sudo -n /usr/bin/python3 storage.py cleanup || result=1; fi
+            local retired=1
+            if [[ -f storage-binding.json ]]; then sudo -n /usr/bin/python3 storage.py cleanup || { result=1; retired=0; }; fi
             if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
             cd /
-            sudo rm -rf -- "$work"
+            if [[ "$retired" == 1 ]]; then
+              sudo rm -rf -- "$work"
+            else
+              echo "FAIL: retirement unproven; preserving owned fixture and evidence at $work"
+            fi
             exit "$result"
           }
           trap cleanup EXIT
@@ -345,13 +350,22 @@ jobs:
               return mapper
           
           def cleanup(records):
+              def census():
+                  value = json.loads(run("losetup", "--list", "--json", "--output", "NAME,BACK-FILE").stdout)
+                  assert isinstance(value, dict) and isinstance(value.get("loopdevices"), list)
+                  return value["loopdevices"]
               for r in records:
                   if not r.get("loop"):
                       continue
-                  p = run("losetup", "-n", "-O", "BACK-FILE", r["loop"], check=False)
-                  if p.returncode:
+                  rows = census()
+                  matched = [x for x in rows if x["name"] == r["loop"]]
+                  if not matched:
+                      assert not any(x["back-file"] == r["image"] for x in rows)
+                      assert run("cryptsetup", "status", r["name"], check=False).returncode == 4
+                      assert not Path("/dev/mapper", r["name"]).exists()
+                      r["loop"] = None
                       continue
-                  assert p.stdout.decode().strip() == r["image"], "refuse cleanup of foreign loop"
+                  assert len(matched) == 1 and matched[0]["back-file"] == r["image"], "refuse cleanup of foreign loop"
                   p = run("cryptsetup", "status", r["name"], check=False)
                   if p.returncode == 0:
                       values = dict(line.strip().split(":", 1) for line in p.stdout.decode().splitlines() if ":" in line)
@@ -360,7 +374,16 @@ jobs:
                   else:
                       assert p.returncode == 4
                   run("losetup", "-d", r["loop"])
+                  rows = census()
+                  assert not any(x["name"] == r["loop"] or x["back-file"] == r["image"] for x in rows), "owned loop persists after detach"
+                  assert run("cryptsetup", "status", r["name"], check=False).returncode == 4
+                  assert not Path("/dev/mapper", r["name"]).exists()
                   r["loop"] = None
+              rows = census()
+              for r in records:
+                  assert not any(x["back-file"] == r["image"] for x in rows), "owned backing file still attached"
+                  assert run("cryptsetup", "status", r["name"], check=False).returncode == 4
+                  assert not Path("/dev/mapper", r["name"]).exists()
               save(records)
           
           mode = sys.argv[1]
@@ -444,19 +467,22 @@ jobs:
                   with mapper.open("rb") as f:
                       data = f.read(4096)
                   assert hashlib.sha256(data).hexdigest() == requested["payload"]
-                  with mapper.open("rb", buffering=0) as f:
+                  writable = os.open(mapper, os.O_WRONLY | os.O_DSYNC)
+                  try:
                       try:
-                          writable = os.open(mapper, os.O_WRONLY)
+                          os.pwrite(writable, b"\xff" * 512, 0)
                       except OSError as exc:
-                          assert exc.errno in (13, 30), exc
+                          assert exc.errno in (1, 5, 13, 30), exc
+                          print(f"PASS actual write attempt rejected by read-only mapping with errno {exc.errno}", flush=True)
                       else:
-                          os.close(writable)
-                          raise AssertionError("read-only mapping permitted write open")
+                          raise AssertionError("read-only mapping accepted actual write")
+                  finally:
+                      os.close(writable)
                   run("cryptsetup", "close", requested["name"])
                   locked(records)
                   for r in records:
                       assert digest(Path(r["image"])) == r["ciphertext"]
-                  print("PASS released TPM bytes opened exact LUKS2 mapping read-only; exact payload read, write-open refused, relocked, full media unchanged", flush=True)
+                  print("PASS released TPM bytes opened exact LUKS2 mapping read-only; exact payload read, actual write refused, relocked, full media unchanged", flush=True)
           finally:
               key[:] = b"\x00" * len(key)
           PY
