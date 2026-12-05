@@ -147,11 +147,25 @@ def transfer(name,profile,app,work,row):
         b=c.status()[bad.hex()]
         row["stale_advertisement_unverified"]=b["progress"]<1 and b["downloaded"]==0 and tracker.hits.get(bad,0)>0
         assert row["stale_advertisement_unverified"]
+        row["phase"]="duplicate_admission"
         before=set(c.status())
+        assert good.hex() in before and bad.hex() in before
         try:c.add(meta)
-        except RuntimeError:row["duplicate_rpc_rejected"]=True
-        time.sleep(2);assert set(c.status())==before
+        except urllib.error.HTTPError as e:
+            row["duplicate_http_status"]=e.code
+            # 5.3.1 addAction returns HTTP 409 when no new torrent was
+            # accepted. Only the exact existing target/readback permits this
+            # as a duplicate no-growth observation, not a generic HTTP failure.
+            if name!="qbittorrent" or e.code!=409:raise
+            row["duplicate_rpc_rejected"]=True
+        except RuntimeError:
+            if name!="deluge":raise
+            row["duplicate_rpc_rejected"]=True
+        time.sleep(2)
+        after=c.status()
+        assert set(after)==before and after[good.hex()]["left"]==0 and after[good.hex()]["progress"]>=0.99999
         row["duplicate_no_growth"]=True
+        row["phase"]="zfs_handoff"
         # Real ZFS filesystem handoff; preserve source and use the exact same
         # owning UID instead of disabling protected hardlinks.
         dest=work/"published";dest.mkdir()
@@ -162,16 +176,19 @@ def transfer(name,profile,app,work,row):
         inode=target.stat().st_ino
         assert f.stat().st_ino==inode and f.stat().st_dev==target.stat().st_dev
         row["same_fs_link_seed_preserved"]=True
+        row["phase"]="native_stop_start"
         rpc("app.stop",app,job=True)
         lab.wait(lambda:query(app) and query(app)["state"]=="STOPPED",60)
         rpc("app.start",app,job=True)
         c=observed(name,app,profile,row);lab.wait(lambda:set(c.status())==before,60)
         row["native_stop_start_preserved"]=True
+        row["phase"]="native_redeploy"
         rpc("app.redeploy",app,job=True)
         c=observed(name,app,profile,row);lab.wait(lambda:set(c.status())==before,60)
         assert hashlib.sha256(f.read_bytes()).hexdigest()==lab.DIGEST and target.stat().st_ino==inode
         row["native_redeploy_preserved"]=True
         row["native_upgrade"]="NOT_RUN_NO_PINNED_PRIOR_REVISION"
+        row["phase"]="terminal"
     finally:
         for x in (peer,tracker): x.shutdown();x.server_close()
 def run():
@@ -265,6 +282,7 @@ def run():
             except Exception as e:
                 row["disposition"]="NATIVE_SCREENING_FAILED_OR_BLOCKED";row["error_type"]=type(e).__name__
                 if isinstance(e,RuntimeError):row["safe_error"]=str(e)
+                if isinstance(e,urllib.error.HTTPError):row["http_status"]=e.code
             finally:
                 # Exclusively owned app in the freshly verified empty disposable guest.
                 try:
