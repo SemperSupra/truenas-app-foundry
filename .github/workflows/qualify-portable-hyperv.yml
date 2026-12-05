@@ -1,4 +1,4 @@
-name: Public native Hyper-V OCI VM realization
+name: Public native Hyper-V canonical OCI VM realization
 on:
   pull_request:
     paths:
@@ -9,7 +9,7 @@ permissions:
   packages: read
 jobs:
   native-hyperv:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-native-hyperv-20261205'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-hyperv-canonical-oci-20261205'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -57,6 +57,7 @@ jobs:
           path: |
             ${{ runner.temp }}/hyperv-preflight.json
             ${{ runner.temp }}/portable-hyperv/prepare.json
+            ${{ runner.temp }}/portable-hyperv/source-observation.json
             ${{ runner.temp }}/native-hyperv-receipt.json
           if-no-files-found: warn
           retention-days: 7
