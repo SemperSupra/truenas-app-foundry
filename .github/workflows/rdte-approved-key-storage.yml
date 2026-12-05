@@ -31,6 +31,11 @@ jobs:
           cleanup() {
             local result=$?
             local retired=1
+            if [[ ! -f runtime-retired ]]; then
+              echo "FAIL: abnormal runtime completion; worker retirement unproven, preserving fixture and evidence at $work"
+              if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+              exit 1
+            fi
             if [[ -f storage-binding.json ]]; then sudo -n /usr/bin/python3 storage.py cleanup || { result=1; retired=0; }; fi
             if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
             cd /
@@ -251,7 +256,7 @@ jobs:
             require(storage_task("initialize",payload,sizeof(payload))==0,"owned disposable storage provisioning");
             OPENSSL_cleanse(payload,sizeof(payload));
             OPENSSL_cleanse(secret.sensitive.data.buffer,secret.sensitive.data.size);
-            puts("PASS original provisioning key erased from worker buffers before operational release trials");
+            puts("PASS designated C provisioning buffers cleansed before operational release trials; no general memory-erasure claim");
             /* Two distinct sealed objects with the same authorization policy. */
             read_exact("/dev/urandom",secret.sensitive.data.buffer,32);
             OK(Esys_Create(e,primary,ESYS_TR_PASSWORD,N,N,&secret,&templ,&info,&no_pcr,&priv,&pub,&creation,&hash,&ticket));
@@ -299,6 +304,7 @@ jobs:
           C
           gcc -Wall -Wextra -Werror -O2 trial.c -o trial $(pkg-config --cflags --libs tss2-esys tss2-tctildr tss2-rc libcrypto)
           cat > storage.py <<'PY'
+          import errno
           import hashlib
           import json
           import os
@@ -472,12 +478,14 @@ jobs:
                       try:
                           os.pwrite(writable, b"\xff" * 512, 0)
                       except OSError as exc:
-                          assert exc.errno in (1, 5, 13, 30), exc
+                          assert exc.errno == errno.EPERM, exc
                           print(f"PASS actual write attempt rejected by read-only mapping with errno {exc.errno}", flush=True)
                       else:
                           raise AssertionError("read-only mapping accepted actual write")
                   finally:
                       os.close(writable)
+                  with mapper.open("rb", buffering=0) as f:
+                      assert hashlib.sha256(f.read(4096)).hexdigest() == requested["payload"]
                   run("cryptsetup", "close", requested["name"])
                   locked(records)
                   for r in records:
@@ -738,4 +746,6 @@ jobs:
                       server.server_close()
           PY
           python3 broker.py
+          # Successful trial waited every storage child; abnormal/timeout leaves no retirement marker.
+          touch runtime-retired
 
