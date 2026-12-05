@@ -1,4 +1,4 @@
-name: Public native Proxmox OCI VM qualification
+name: Public native Proxmox dual-signature OCI VM qualification
 on:
   pull_request:
     paths:
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-proxmox:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-vm-proxmox-admission-20261205'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/portable-proxmox-dual-signature-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     steps:
@@ -54,7 +54,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-proxmox-oci
-          path: ${{ runner.temp }}/native-proxmox.json
+          path: |
+            ${{ runner.temp }}/proxmox-prepare.json
+            ${{ runner.temp }}/native-proxmox.json
           if-no-files-found: warn
           retention-days: 7
       - name: Retire owned temporary installer and synthetic payload
