@@ -1,4 +1,4 @@
-name: Public native TrueNAS read-only iSCSI LUN
+name: Public native TrueNAS direct SCSI write protection
 on:
   pull_request:
     paths:
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-iscsi:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-iscsi-readonly-20261201'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/native-iscsi-direct-write-protection-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     steps:
@@ -34,13 +34,18 @@ jobs:
           python3 qualification/native-iscsi-readonly/prepare.py "$RUNNER_TEMP/native-harness"
           bash -n "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh"
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils qemu-block-extra ovmf xorriso
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils qemu-block-extra ovmf xorriso libiscsi-dev gcc
+          cc -std=c11 -O2 -Wall -Wextra -Werror qualification/native-iscsi-readonly/direct-write10.c -o "$RUNNER_TEMP/fdy-direct-write10" -liscsi
+          dpkg-query -W libiscsi-dev
+          sha256sum "$RUNNER_TEMP/fdy-direct-write10"
       - name: Actual native iSCSI policy and independent client contrast
         run: |
           set -euo pipefail
           export FOUNDRY_FIXTURE_ROOT="$PWD"
           export FOUNDRY_FIXTURE_ARTIFACT="$RUNNER_TEMP/iscsi-fixture"
           export FOUNDRY_FIXTURE_RECEIPT="$RUNNER_TEMP/iscsi-receipt.json"
+          export FOUNDRY_FIXTURE_DIRECT_WRITE="$RUNNER_TEMP/fdy-direct-write10"
+          export FOUNDRY_FIXTURE_DIRECT_WRITE_SHA256="$(sha256sum "$FOUNDRY_FIXTURE_DIRECT_WRITE" | cut -d' ' -f1)"
           bash "$RUNNER_TEMP/native-harness/scripts/gha_kvm_truenas_rdte.sh" --target-version 25.10.7 --rung t3 --out "$RUNNER_TEMP/native-outer.json" --state-dir "$RUNNER_TEMP/native-state"
           python3 - "$RUNNER_TEMP" <<'PY'
           import json,pathlib,sys
@@ -53,6 +58,11 @@ jobs:
           assert len(r["conversion_observations"])==2 and all(x["result"]=="SUCCESS" and x["dispatches"]==1 for x in r["conversion_observations"])
           assert r["slots"]["dataa"]["source_before_sha256"]==r["slots"]["dataa"]["source_after_sha256"]
           assert r["slots"]["datab"]["source_before_sha256"]!=r["slots"]["datab"]["source_after_sha256"]
+          for k in ("dataa","datab"):
+              x=r["slots"][k]["direct_write"]
+              assert x["connected"] and x["write_dispatches"]==1 and x["task_present"] and x["exact_write10_cdb"] and x["logout"]
+          ro=r["slots"]["dataa"]["direct_write"];rw=r["slots"]["datab"]["direct_write"]
+          assert ro["status"]==2 and ro["sense_key"]==7 and (ro["ascq"]>>8)==0x27 and rw["status"]==0
           assert not (p/"native-state").exists()
           print(json.dumps(r,sort_keys=True))
           PY
@@ -60,7 +70,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: native-iscsi-readonly
+          name: native-iscsi-direct-write-protection
           path: |
             ${{ runner.temp }}/native-outer.json
             ${{ runner.temp }}/iscsi-receipt.json
