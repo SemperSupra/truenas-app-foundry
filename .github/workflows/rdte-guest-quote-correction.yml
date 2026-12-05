@@ -185,14 +185,20 @@ jobs:
           assert len(command)==75
           Path("raw.cmd").write_bytes(command)
           PY
-            tpm2_send -o raw.rsp < raw.cmd
             python3 - <<'PY'
           from pathlib import Path
-          import struct
-          r=Path("raw.rsp").read_bytes()
-          tag,size,rc=struct.unpack_from(">HII",r)
-          print("Preboot identical raw quote: tag=%04x size=%d rc=%08x"%(tag,size,rc))
-          assert rc==0 and size==len(r)
+          import struct,subprocess,time
+          command=Path("raw.cmd").read_bytes()
+          for attempt in range(5):
+              subprocess.run(["tpm2_send","-o","raw.rsp"],input=command,check=True)
+              r=Path("raw.rsp").read_bytes()
+              tag,size,rc=struct.unpack_from(">HII",r)
+              print("Preboot identical raw quote attempt %d: tag=%04x size=%d rc=%08x"%(attempt+1,tag,size,rc),flush=True)
+              assert size==len(r)
+              if rc==0:break
+              assert rc in (0x922,0x908,0x90a),hex(rc)
+              time.sleep(.05)
+          else:raise AssertionError("bounded transient retries exhausted")
           PY
             tpm2_shutdown -c
             kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""
@@ -222,6 +228,7 @@ jobs:
               grep -aE 'OBS_|FAIL_|PAYLOAD_|DIAG_' "$label.log" || true
               exit 1
             fi
+            grep -aE "DIAG_(READPUBLIC|QUOTE)_" "$label.log"
             kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""
           }
           boot a1 1
