@@ -1,0 +1,48 @@
+name: Public LUKS2 metadata visibility DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/privacy-luks-metadata/**'
+      - '.github/workflows/qualify-privacy-luks-metadata.yml'
+permissions:
+  contents: read
+jobs:
+  metadata:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/privacy-luks-metadata-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [attached, detached]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit exact source and stock cryptsetup
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          python3 -m py_compile qualification/privacy-luks-metadata/probe.py
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cryptsetup-bin util-linux
+          sudo modprobe loop
+          sudo modprobe dm_crypt
+      - name: Observe actual synthetic locked metadata and exact readonly recovery
+        env:
+          ARM: ${{ matrix.arm }}
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_RUN_ID,RUNNER_TEMP,RUNNER_ENVIRONMENT,FIXTURE_SOURCE_SHA env LC_ALL=C python3 qualification/privacy-luks-metadata/probe.py "$ARM" "$RUNNER_TEMP/privacy-luks.json"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: privacy-luks-${{ matrix.arm }}
+          path: ${{ runner.temp }}/privacy-luks.json
+          if-no-files-found: warn
+          retention-days: 7
