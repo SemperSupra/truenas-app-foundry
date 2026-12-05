@@ -75,7 +75,7 @@ try {
     Require ((OwnedVM).State -eq 'Running') 'native start readback'
     $receipt.checks+= 'native_running'
     $receipt.phase='guest_serial_oracle'
-    $reader=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+    $reader=[System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
     $reader.Connect(15000)
     $end=[DateTime]::UtcNow.AddSeconds(240)
     $buffer=New-Object byte[] 4096
