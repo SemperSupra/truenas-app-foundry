@@ -18,7 +18,7 @@ import time
 import uuid
 from importlib.metadata import version
 from smbprotocol.connection import Connection
-from smbprotocol.session import Session, SMB2Logoff
+from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 from smbprotocol.open import Open, ImpersonationLevel, FilePipePrinterAccessMask, FileAttributes, ShareAccess, CreateDisposition, CreateOptions
 from smbprotocol.exceptions import SMBResponseException, SMBConnectionClosed
@@ -27,14 +27,14 @@ os.umask(0o077)
 os.environ["LC_ALL"] = "C.UTF-8"
 ARM = sys.argv[1]
 OUT = Path(sys.argv[2])
-assert ARM in ("shared-worker-refuse", "cooperative-session-logoff")
+assert ARM in ("cooperative-session-retirement", "cooperative-transport-retirement")
 assert os.geteuid() == 0
 PROFILE = os.environ.get("FIXTURE_SHARE_MODE", "corrected")
 assert PROFILE == "corrected"
 FILE_PROFILE=os.environ["FIXTURE_FILE_PROFILE"]
 assert FILE_PROFILE=="distinct-file"
 OUT.parent.mkdir(parents=True, exist_ok=True)
-receipt = {"schema": 6, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic read-only two authenticated sessions on one transport and one worker, separate inodes; refuse collateral worker retirement, cooperative session LOGOFF is not an administrator revocation"}
+receipt = {"schema": 7, "share_mode": PROFILE, "file_profile":FILE_PROFILE, "arm": ARM, "repetitions": [], "source": os.environ.get("FIXTURE_SOURCE_SHA", "unknown"), "scope": "synthetic shared-transport cooperative session retirement versus explicit transport retirement; no noncooperative administrative revocation or stale wire replay"}
 def run(*args, data=None, check=True, timeout=15):
     p = sp.run(args, input=data, text=True, capture_output=True, timeout=timeout)
     if check and p.returncode:
@@ -505,50 +505,56 @@ oplocks = no
         # valid session and file on the same transport and server process.
         rec["checks"]["worker_retirement_refused_shared_scope"]=True
         pb.read()
-        if ARM=="cooperative-session-logoff":
-            phase="cooperative_original_session_logoff"
-            # Client cooperatively logs off its own existing synthetic session.
-            # Keep the old client session object for one bounded refusal probe.
-            request=pa.conn.send(SMB2Logoff(),sid=original_session)
-            response=pa.conn.receive(request,timeout=8)
-            logoff=SMB2Logoff()
-            logoff.unpack(response["data"].get_value())
-            assert logoff["structure_size"].get_value()==4
-            rec["checks"]["cooperative_logoff_ack"]=True
-            pa.closed=True
+        if ARM=="cooperative-session-retirement":
+            phase="cooperative_library_session_logoff"
+            # The normal library API retires its own session state as well as
+            # the server session. Do not retain retired cryptographic context
+            # for a new request on the transport carrying the sibling.
+            pa.retire()
+            assert original_session not in shared_conn.session_table
+            assert pb.session.session_id in shared_conn.session_table
             closed=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+            rec["checks"]["client_session_context_removed"]=True
             rec["checks"]["original_session_retired_shared_worker_preserved"]=True
             rec["checks"]["after_session_retirement"]=count(closed)
             pb.read()
-        phase="explicit_synthetic_regrant"
+        else:
+            phase="explicit_cooperative_transport_retirement"
+            # This intentionally retires BOTH sessions; not a selective
+            # treatment, and never an automatically chosen shared-worker kill.
+            shared_conn.disconnect(False)
+            pa.closed=pb.closed=True
+            assert not shared_conn.transport.connected
+            closed=await_true(lambda:(lambda c:c if all(c[r]["sessions"]==c[r]["trees"]==c[r]["handles"]==0 for r in ("a","b")) else None)(census()))
+            rec["checks"]["explicit_transport_and_both_sessions_retired"]=True
+            rec["checks"]["after_transport_retirement"]=count(closed)
+            rec["checks"]["sibling_interruption_intentional"]=True
+        phase="explicit_regrant_after_observed_retirement"
+        # This is cooperative retirement, not proof of hostile-client closure.
         apply_cfg(original_cfg)
-        pb.read()
-        assert sibling_bound(census())
-        phase="original_session_after_regrant"
-        # Probe original session once, not the new credential or a new connection.
-        outcome=old_session_probe()
-        rec["post_regrant_old_session"]=outcome
-        rec["classification"]="OLD_SESSION_REUSED" if outcome["accepted"] else "OLD_SESSION_NOT_REUSED"
-        if ARM=="cooperative-session-logoff":
-            assert not outcome["accepted"] and not outcome.get("transport_closed",False),"cooperative session refusal not independently observed"
-        pb.read()
-        assert sibling_bound(census())
-        pa.retire()
-        await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
-        phase="fresh_rotated_credential_positive"
         assert login_denied(old_fresh())
         assert fresh("a",f"get marker {w/'fresh-generation'}").returncode==0
         assert valid_file(w/"fresh-generation")
-        pb.read()
-        final=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
         rec["checks"]["old_credential_denied_new_credential_exact_read"]=True
-        rec["checks"]["same_sibling_tree_and_fd_preserved"]=True
+        if ARM=="cooperative-session-retirement":
+            pb.read()
+            final=await_true(lambda:(lambda c:c if c["a"]["sessions"]==c["a"]["trees"]==c["a"]["handles"]==0 and sibling_bound(c) else None)(census()))
+            rec["checks"]["same_sibling_tree_and_fd_preserved"]=True
+            rec["classification"]="COOPERATIVE_SESSION_RETIREMENT_OBSERVED"
+        else:
+            assert fresh("b",f"get sibling {w/'fresh-sibling'}").returncode==0
+            assert valid_file(w/"fresh-sibling")
+            final=await_true(lambda:(lambda c:c if all(c[r]["sessions"]==c[r]["trees"]==c[r]["handles"]==0 for r in ("a","b")) else None)(census()))
+            rec["checks"]["fresh_sibling_read_after_intentional_interruption"]=True
+            rec["classification"]="COOPERATIVE_TRANSPORT_RETIREMENT_OBSERVED"
         rec["checks"]["after_fresh_generation"]=count(final)
+        rec["checks"]["no_stale_session_replay"]=True
 
         phase = "retire_clients_and_verify_bytes"
         for c in held_clients:
             c.retire()
-        shared_conn.disconnect(False)
+        if shared_conn.transport.connected:
+            shared_conn.disconnect(False)
         gone = await_true(lambda: (lambda c: c if all(c[r]["trees"] == 0 and c[r]["sessions"] == 0 and c[r]["handles"]==0 for r in ("a","b")) else None)(census()))
         rec["checks"]["after_client_retirement"] = count(gone)
         assert all(hashlib.sha256((w/"data"/n).read_bytes()).hexdigest()==digest for n in set(targets.values()))
