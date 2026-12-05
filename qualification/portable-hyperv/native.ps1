@@ -5,10 +5,33 @@ $w=Join-Path $env:RUNNER_TEMP 'portable-hyperv'
 $name='fdy-portable-'+$env:GITHUB_RUN_ID
 $receipt=[ordered]@{schema=1;scope='actual synthetic native Hyper-V Gen2, unsigned fixture; not product, Secure Boot or physical write protection';phase='preflight';checks=@();result='FAIL';cleanup=$false}
 $vmId=$null
+$controlId=$null
+$controlName=$name+'-control'
+$startAt=$null
+$startTarget=$null
+$profile=$env:VHDX_PROFILE
+if($profile -notin @('qemu-vhdx','native-rewrite')){throw 'unknown VHDX profile'}
+$receipt.profile=$profile
 $reader=$null
 $stopJob=$null
 $failure=$false
 function Require([bool]$ok,[string]$label){if(-not $ok){throw $label}}
+function ErrorClasses([string]$s) {
+    $labels=@()
+    if($s -match '(?i)hypervisor is not running|hypervisor has not been started|hypervisor.*not available'){$labels+='HYPERVISOR_UNAVAILABLE'}
+    if($s -match '(?i)virtualization.*(disabled|not enabled|not supported)|nested virtualization|VMX|SVM|virtualization extensions'){$labels+='VIRTUALIZATION_CAPABILITY'}
+    if($s -match '(?i)not enough memory|insufficient memory|out of memory|not enough resources'){$labels+='RESOURCE'}
+    if($s -match '(?i)access is denied|permission|privilege'){$labels+='AUTHORIZATION'}
+    if($s -match '(?i)firmware|secure boot|boot device'){$labels+='FIRMWARE'}
+    if($s -match '(?i)virtual hard disk|VHDX|storage'){$labels+='STORAGE'}
+    if($s -match '(?i)named pipe|serial port'){$labels+='SERIAL'}
+    return @($labels)
+}
+function OwnedControl {
+    $vm=Get-VM -Id $controlId
+    Require ($vm.Name -eq $controlName) 'control identity'
+    return $vm
+}
 function OwnedVM {
     $rows=@(Get-VM -Id $vmId -ErrorAction Stop)
     Require ($rows.Count -eq 1 -and $rows[0].Name -eq $name) 'owned VM identity'
@@ -38,9 +61,47 @@ try {
     $receipt.checks+= 'native_vhdx_shapes'
     $systemHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $paths[0]).Hash.ToLowerInvariant()
     Require ('sha256:'+$systemHash -eq $prepare.converted_system) 'SYSTEM digest'
+    # Same-run control: original resource, firmware and COM settings but no
+    # guest disks. Avoid mistaking a runner-wide refusal for VHDX failure.
+    $receipt.phase='matched_diskless_control'
+    $ctrl=New-VM -Name $controlName -Generation 2 -MemoryStartupBytes 1536MB -NoVHD -Path $w
+    $controlId=$ctrl.Id
+    Set-VM -VM (OwnedControl) -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction ShutDown
+    Set-VMProcessor -VM (OwnedControl) -Count 2
+    foreach($nic in @(Get-VMNetworkAdapter -VM (OwnedControl))){
+        Require (-not $nic.SwitchName) 'unexpected control network'
+        Remove-VMNetworkAdapter -VMNetworkAdapter $nic
+    }
+    Require (@(Get-VMNetworkAdapter -VM (OwnedControl)).Count -eq 0 -and @(Get-VMHardDiskDrive -VM (OwnedControl)).Count -eq 0) 'control isolation'
+    Set-VMFirmware -VM (OwnedControl) -EnableSecureBoot Off
+    Set-VMComPort -VM (OwnedControl) -Number 1 -Path ('\\.\pipe\'+$controlName+'-serial')
+    $startAt=[DateTime]::Now;$startTarget=$controlId
+    Start-VM -VM (OwnedControl)
+    Require ((OwnedControl).State -eq 'Running') 'matched control running'
+    $receipt.checks+='matched_diskless_control_started'
+    Stop-VM -VM (OwnedControl) -TurnOff -Force -Confirm:$false
+    Require ((OwnedControl).State -eq 'Off') 'control stopped'
+    Remove-VM -VM (OwnedControl) -Force
+    $controlId=$null;$startTarget=$null;$startAt=$null
+    Require (@(Get-VM).Count -eq 0) 'control cleanup'
+    $receipt.phase='vhdx_representation'
+    if($profile -eq 'native-rewrite'){
+        for($i=0;$i -lt 4;$i++){
+            $dest=Join-Path $w ($slots[$i]+'-native.vhdx')
+            Require (-not (Test-Path -LiteralPath $dest)) 'native destination collision'
+            Convert-VHD -Path $paths[$i] -DestinationPath $dest -VHDType Dynamic
+            $v=Get-VHD -Path $dest
+            Require ($v.VhdFormat -eq 'VHDX' -and -not $v.ParentPath -and -not $v.Attached -and $v.Size -eq $sizes[$i]) 'native rewrite shape'
+            & $q compare -f vhdx -F vhdx $paths[$i] $dest
+            Require ($LASTEXITCODE -eq 0) 'native rewrite byte parity'
+            $paths[$i]=$dest
+        }
+        $receipt.checks+='four_native_rewrite_virtual_byte_comparisons'
+    }
+    $selectedHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $paths[0]).Hash.ToLowerInvariant()
     $runtime=Join-Path $w 'runtime.vhdx'
     Copy-Item -LiteralPath $paths[0] -Destination $runtime
-    Require ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -eq $systemHash) 'runtime copy'
+    Require ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -eq $selectedHash) 'runtime copy'
     $paths[0]=$runtime
     $receipt.phase='native_create'
     $vm=New-VM -Name $name -Generation 2 -MemoryStartupBytes 1536MB -NoVHD -Path $w
@@ -71,6 +132,7 @@ try {
     Set-VMComPort -VM $vm -Number 1 -Path ('\\.\pipe\'+$pipeName)
     $receipt.checks+= 'native_generation2_four_scsi_slots_network_absent'
     $receipt.phase='native_start'
+    $startAt=[DateTime]::Now;$startTarget=$vmId
     Start-VM -VM $vm
     Require ((OwnedVM).State -eq 'Running') 'native start readback'
     $receipt.checks+= 'native_running'
@@ -127,10 +189,31 @@ try {
     $receipt.failure_category=[string]$_.CategoryInfo.Category
     # Only bounded known labels; no environment paths or raw exceptions.
     $receipt.failure_type=$_.Exception.GetType().Name
+    $receipt.failure_hresult=('0x{0:X8}' -f $_.Exception.HResult)
+    $receipt.failure_classes=@(ErrorClasses $_.Exception.Message)
+    $errId=([string]$_.FullyQualifiedErrorId -replace '[^A-Za-z0-9_.,:-]','')
+    $receipt.failure_id=$errId.Substring(0,[Math]::Min(160,$errId.Length))
+    if($startTarget -and $startAt){
+        $eventrows=@()
+        Start-Sleep -Seconds 2
+        foreach($log in @('Microsoft-Windows-Hyper-V-VMMS-Admin','Microsoft-Windows-Hyper-V-Worker-Admin','Microsoft-Windows-Hyper-V-Hypervisor-Admin')){
+            try {
+                $null=Get-WinEvent -ListLog $log -ErrorAction Stop
+                $events=@(Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=$startAt.AddSeconds(-1)} -MaxEvents 100 -ErrorAction SilentlyContinue)
+                $exact=@($events|Where-Object {$_.ToXml() -match [regex]::Escape($startTarget.ToString())})
+                $eventrows+= [ordered]@{log=$log;available=$true;owned_correlated=@($exact | ForEach-Object {[ordered]@{id=$_.Id;level=$_.Level;classes=@(ErrorClasses $_.Message)}});recent_count=$events.Count}
+            }catch{$eventrows+=[ordered]@{log=$log;available=$false}}
+        }
+        $receipt.events=$eventrows
+    }
 }finally{
     if($reader){$reader.Dispose()}
     if($stopJob){Stop-Job -Job $stopJob -ErrorAction SilentlyContinue;Remove-Job -Job $stopJob -Force -ErrorAction SilentlyContinue}
     try {
+        if($controlId){
+            if((OwnedControl).State -ne 'Off'){Stop-VM -VM (OwnedControl) -TurnOff -Force -Confirm:$false}
+            Remove-VM -VM (OwnedControl) -Force
+        }
         if($vmId){
             $vm=OwnedVM
             if($vm.State -ne 'Off'){Stop-VM -VM $vm -TurnOff -Force -Confirm:$false;$receipt.forced_cleanup=$true}
