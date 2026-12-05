@@ -1,0 +1,340 @@
+name: RDTE generic emulated authenticator interfaces
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-emulated-authenticator.yml'
+permissions:
+  contents: read
+jobs:
+  tpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install distribution TPM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends swtpm tpm2-tools
+          dpkg-query -W swtpm tpm2-tools
+      - name: TPM2 seal, PCR refusal, persistent emulator and clone boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cd "$work"
+          pid=""
+          stop() {
+            if [[ -n "$pid" ]]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              pid=""
+            fi
+            rm -f -- "$work/tpm.sock" "$work/tpm.sock.ctrl"
+          }
+          cleanup() { stop; cd /; rm -rf -- "$work"; }
+          trap cleanup EXIT
+          start() {
+            swtpm socket --tpm2 --tpmstate "dir=$1" --server "type=unixio,path=$work/tpm.sock" --ctrl "type=unixio,path=$work/tpm.sock.ctrl" --flags not-need-init,startup-clear > emu.log 2>&1 &
+            pid=$!
+            export TPM2TOOLS_TCTI="swtpm:path=$work/tpm.sock"
+            for attempt in {1..30}; do
+              if tpm2_getcap properties-fixed > /dev/null 2>&1; then return; fi
+              kill -0 "$pid"
+              sleep 0.2
+            done
+            cat emu.log
+            return 1
+          }
+          flush() { tpm2_flushcontext -t; }
+          unseal_ok() {
+            tpm2_load -C 0x81000001 -u seal.pub -r seal.priv -c seal.ctx -Q
+            flush
+            tpm2_unseal -c seal.ctx -p pcr:sha256:16 -o recovered.bin -Q
+            cmp secret.bin recovered.bin
+            rm recovered.bin
+            flush
+          }
+          unseal_deny() {
+            tpm2_load -C 0x81000001 -u seal.pub -r seal.priv -c seal.ctx -Q
+            flush
+            rm -f denied.bin
+            if tpm2_unseal -c seal.ctx "$@" -o denied.bin -Q > refusal.log 2>&1; then
+              echo "Unexpected unseal success"
+              exit 1
+            fi
+            test ! -s denied.bin
+            flush
+          }
+          mkdir state
+          start "$work/state"
+          tpm2_createprimary -C o -G rsa -g sha256 -c primary.ctx -Q
+          tpm2_evictcontrol -C o -c primary.ctx 0x81000001 -Q
+          flush
+          tpm2_pcrread -Q -o pcr.bin sha256:16
+          tpm2_createpolicy -Q --policy-pcr -l sha256:16 -f pcr.bin -L pcr.policy
+          head -c 32 /dev/urandom > secret.bin
+          tpm2_create -C 0x81000001 -L pcr.policy -a 'fixedtpm|fixedparent' -i secret.bin -u seal.pub -r seal.priv -Q
+          flush
+          unseal_ok
+          echo "PASS actual TPM2 PCR-conditioned exact-byte unseal"
+          unseal_deny
+          echo "PASS empty authorization refused at matching PCR"
+          tpm2_pcrextend "16:sha256=$(printf '%064x' 1)"
+          unseal_deny -p pcr:sha256:16
+          echo "PASS changed PCR refused"
+          stop
+          start "$work/state"
+          unseal_ok
+          echo "PASS fresh emulator process with retained state and startup PCR"
+          stop
+          cp -a state clone
+          start "$work/clone"
+          unseal_ok
+          echo "LIMITATION reproduced: cloned software TPM state restores capability; PCR16 is a synthetic resettable register, not trusted measured boot"
+          stop
+  webauthn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Actual browser virtual CTAP2 ceremony and independent signature verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/test.py" <<'PY'
+          import base64
+          import hashlib
+          import http.server
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import shutil
+          import socket
+          import subprocess
+          import tempfile
+          import threading
+          import time
+          import urllib.request
+          import urllib.error
+
+          def sha(b):
+              return hashlib.sha256(b).digest()
+
+          def b64(b):
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+          def dec(s):
+              return base64.b64decode(s)
+
+          class Page(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b"<!doctype html><title>Synthetic authenticator fixture</title>"
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *_):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+          origin = "http://localhost:" + str(server.server_port)
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          driver = shutil.which("chromedriver") or str(Path(os.environ["CHROMEWEBDRIVER"]) / "chromedriver")
+          base = "http://127.0.0.1:" + str(port)
+          def req(path, data=None, method=None):
+              body = None if data is None else json.dumps(data).encode()
+              r = urllib.request.Request(base + path, data=body, headers={"Content-Type":"application/json"}, method=method)
+              with urllib.request.urlopen(r, timeout=20) as res:
+                  value = json.load(res)["value"]
+              if isinstance(value, dict) and "error" in value:
+                  raise RuntimeError(value["error"] + ": " + value.get("message", ""))
+              return value
+
+          CREATE = """
+          const [challenge, user] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.create({publicKey:{
+            rp:{id:'localhost', name:'Synthetic RP'},
+            user:{id:new Uint8Array(user), name:'fixture', displayName:'Fixture'},
+            challenge:new Uint8Array(challenge),
+            pubKeyCredParams:[{type:'public-key',alg:-7}],
+            authenticatorSelection:{userVerification:'required'},
+            attestation:'none',timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),pub:b64(c.response.getPublicKey()),
+             data:b64(c.response.getAuthenticatorData()),client:b64(c.response.clientDataJSON)}))
+            .catch(e=>done({error:e.name}));
+          """
+          GET = """
+          const [challenge,id,uv,rp] = arguments;
+          const done = arguments[arguments.length-1];
+          const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+          navigator.credentials.get({publicKey:{
+            challenge:new Uint8Array(challenge),rpId:rp,userVerification:uv,
+            allowCredentials:[{type:'public-key',id:new Uint8Array(id)}],timeout:4000
+          }}).then(c=>done({id:b64(c.rawId),data:b64(c.response.authenticatorData),
+             client:b64(c.response.clientDataJSON),sig:b64(c.response.signature)}))
+            .catch(e=>done({error:e.name}));
+          """
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              with open(root/"driver.log","wb") as log:
+                  proc = subprocess.Popen([driver, "--port="+str(port), "--allowed-ips=127.0.0.1"], stdout=log, stderr=log)
+                  session = None
+                  try:
+                      for _ in range(50):
+                          try:
+                              req("/status")
+                              break
+                          except (OSError, urllib.error.URLError):
+                              if proc.poll() is not None:
+                                  raise RuntimeError("chromedriver exited")
+                              time.sleep(.2)
+                      else:
+                          raise RuntimeError("chromedriver unavailable")
+                      caps = {"browserName":"chrome","goog:chromeOptions":{"args":["--headless=new","--disable-dev-shm-usage","--user-data-dir="+str(root/"profile")]}}
+                      result = req("/session", {"capabilities":{"alwaysMatch":caps}})
+                      session = result["sessionId"]
+                      prefix = "/session/"+session
+                      print("Browser version:", result["capabilities"]["browserVersion"])
+                      req(prefix+"/url", {"url":origin})
+                      req(prefix+"/timeouts", {"script":15000})
+                      def cdp(method, params=None):
+                          return req(prefix+"/goog/cdp/execute", {"cmd":method,"params":params or {}})
+                      def js(script,*args):
+                          return req(prefix+"/execute/async", {"script":script,"args":list(args)})
+                      cdp("WebAuthn.enable")
+                      auth = cdp("WebAuthn.addVirtualAuthenticator", {"options":{"protocol":"ctap2","transport":"usb","hasResidentKey":True,"hasUserVerification":True,"isUserVerified":True,"automaticPresenceSimulation":True}})["authenticatorId"]
+                      challenge = secrets.token_bytes(32)
+                      reg = js(CREATE,list(challenge),list(secrets.token_bytes(16)))
+                      assert "error" not in reg, reg
+                      client = json.loads(dec(reg["client"]))
+                      ad = dec(reg["data"])
+                      assert client["type"]=="webauthn.create" and client["origin"]==origin and client["challenge"]==b64(challenge)
+                      assert ad[:32]==sha(b"localhost") and ad[32]&5==5
+                      cid = dec(reg["id"])
+                      (root/"pub.der").write_bytes(dec(reg["pub"]))
+                      subprocess.run(["openssl","pkey","-pubin","-inform","DER","-in",str(root/"pub.der"),"-out",str(root/"pub.pem")],check=True)
+                      print("PASS browser registration with synthetic user verification and RP binding (attestation none)")
+                      consumed = set()
+                      def operation_challenge(scope):
+                          return sha(secrets.token_bytes(32)+scope.encode())
+                      def get(ch, uv="required", rp="localhost"):
+                          return js(GET,list(ch),list(cid),uv,rp)
+                      def validate(a,ch,expected_origin=origin,expected_rp="localhost"):
+                          if "error" in a: return "browser-error"
+                          if dec(a["id"])!=cid: return "credential"
+                          raw = dec(a["client"])
+                          c = json.loads(raw)
+                          data = dec(a["data"])
+                          if c["type"]!="webauthn.get" or c["origin"]!=expected_origin or c.get("crossOrigin",False): return "origin"
+                          if c["challenge"]!=b64(ch): return "challenge"
+                          if ch in consumed: return "replay"
+                          if len(data)<37 or data[:32]!=sha(expected_rp.encode()): return "rp"
+                          (root/"message").write_bytes(data+sha(raw))
+                          (root/"sig").write_bytes(dec(a["sig"]))
+                          v=subprocess.run(["openssl","dgst","-sha256","-verify",str(root/"pub.pem"),"-signature",str(root/"sig"),str(root/"message")],capture_output=True)
+                          if v.returncode: return "signature"
+                          if data[32]&5!=5: return "uv/up"
+                          consumed.add(ch)
+                          return "allow"
+                      ch = operation_challenge("unlock/synthetic-volume/rev-1")
+                      assertion = get(ch)
+                      assert "error" not in assertion, assertion
+                      assert validate(assertion,operation_challenge("unlock/other-volume/rev-1"))=="challenge"
+                      assert validate(assertion,ch,expected_origin="https://invalid.example")=="origin"
+                      assert validate(assertion,ch,expected_rp="invalid.example")=="rp"
+                      bad = dict(assertion)
+                      sig = bytearray(dec(bad["sig"])); sig[-1]^=1
+                      bad["sig"]=base64.b64encode(sig).decode()
+                      assert validate(bad,ch)=="signature"
+                      assert validate(assertion,ch)=="allow"
+                      assert validate(assertion,ch)=="replay"
+                      assert get(operation_challenge("other"),rp="example.com").get("error")=="SecurityError"
+                      print("PASS actual signed assertion; wrong scope challenge, origin, RP, altered signature, replay and browser cross-RP refused")
+                      cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":False})
+                      fresh=operation_challenge("unlock/synthetic-volume/rev-2")
+                      no_uv=get(fresh,"discouraged")
+                      assert "error" not in no_uv, no_uv
+                      assert validate(no_uv,fresh)=="uv/up"
+                      cdp("WebAuthn.setUserVerified",{"authenticatorId":auth,"isUserVerified":True})
+                      assert validate(get(fresh),fresh)=="allow"
+                      print("PASS signed assertion without UV refused; fresh verified approval accepted")
+                      cdp("WebAuthn.removeVirtualAuthenticator",{"authenticatorId":auth})
+                      print("LIMITATION: virtual authenticator, simulated user verification, no hardware attestation or physical presence proof")
+                  finally:
+                      if session:
+                          try:
+                              req("/session/"+session, method="DELETE")
+                          except (OSError, urllib.error.URLError):
+                              pass
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          proc.kill();proc.wait()
+                      server.shutdown()
+                      server.server_close()
+          PY
+          python3 "$work/test.py"
+  pkcs11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install distribution SoftHSM and OpenSC
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends softhsm2 opensc
+          dpkg-query -W softhsm2 opensc
+      - name: Actual PKCS11 key generation, PIN-gated signing and independent verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          mkdir tokens
+          printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\nlog.level = ERROR\n' "$work" > softhsm.conf
+          export SOFTHSM2_CONF="$work/softhsm.conf"
+          # Fixed public fixture PINs, never operational credentials.
+          softhsm2-util --init-token --free --label synthetic --so-pin 12345678 --pin 87654321
+          module="$(find /usr/lib -name libsofthsm2.so -print -quit)"
+          test -f "$module"
+          p11() { pkcs11-tool --module "$module" --token-label synthetic "$@"; }
+          p11 --login --pin 87654321 --keypairgen --key-type RSA:2048 --id 01 --label synthetic-key --usage-sign
+          p11 --read-object --type pubkey --id 01 --output-file public.der
+          openssl pkey -pubin -inform DER -in public.der -out public.pem
+          printf 'synthetic exact operation revision 1\n' > message
+          sign() { p11 "$@" --sign --mechanism SHA256-RSA-PKCS --id 01 --input-file message --output-file signature; }
+          sign --login --pin 87654321
+          openssl dgst -sha256 -verify public.pem -signature signature message
+          printf 'synthetic different operation revision 2\n' > other
+          if openssl dgst -sha256 -verify public.pem -signature signature other; then exit 1; fi
+          rm signature
+          if timeout 5 bash -c 'pkcs11-tool --module "$1" --token-label synthetic --sign --mechanism SHA256-RSA-PKCS --id 01 --input-file message --output-file signature </dev/null' _ "$module"; then exit 1; else rc=$?; test "$rc" -ne 124; fi
+          test ! -s signature
+          if sign --login --pin 00000000; then exit 1; fi
+          test ! -s signature
+          sign --login --pin 87654321
+          openssl dgst -sha256 -verify public.pem -signature signature message
+          echo "PASS real PKCS11 key, correct PIN signature verification, altered message/no PIN/wrong PIN refused, separate process recovery"
+          echo "LIMITATION: SoftHSM software token storage and host are trusted; no physical key nonextractability claim"
