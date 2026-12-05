@@ -1,0 +1,50 @@
+name: Public SMB anonymous access scope DOE
+on:
+  pull_request:
+    paths:
+      - 'qualification/smb-anonymous-scope/**'
+      - '.github/workflows/qualify-smb-anonymous-scope.yml'
+permissions:
+  contents: read
+jobs:
+  guest:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-anonymous-scope-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [disabled, read-only, scratch-rw, required-encryption]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Admit source and pinned Debian runtime
+        env:
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
+          python3 -m py_compile qualification/smb-anonymous-scope/probe.py
+          docker build --tag "fdy-guest:$GITHUB_RUN_ID" qualification/smb-anonymous-scope
+      - name: Observe actual synthetic anonymous policy and effects
+        env:
+          ARM: ${{ matrix.arm }}
+          FIXTURE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -m 755 "$RUNNER_TEMP/receipt"
+          name="fdy-guest-$GITHUB_RUN_ID-$ARM"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run --rm --init --name "$name" --network none --cap-add NET_ADMIN --security-opt no-new-privileges -e FIXTURE_SOURCE_SHA --mount "type=bind,src=$RUNNER_TEMP/receipt,dst=/receipt" "fdy-guest:$GITHUB_RUN_ID" "$ARM" /receipt/smb-guest.json
+          test -z "$(docker ps -aq --filter "name=^/$name$")"
+      - name: Retain bounded nonsecret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: smb-guest-${{ matrix.arm }}
+          path: ${{ runner.temp }}/receipt/smb-guest.json
+          if-no-files-found: warn
+          retention-days: 7
