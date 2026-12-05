@@ -76,10 +76,31 @@ def main():
     need(seen==set(allowed),"exact bundle members")
     path.unlink()
     need(hashfile(bundle/"system.qcow2")==SYSTEM,"SYSTEM digest")
-    contract=producer/"qualification/ghcr-vm-delivery/contract.py"
+    # The retained recipe hashes raw Git source bytes. Checkout filters on
+    # Windows may materialize CRLF and change the recipe. Verify and consume
+    # canonical objects from the exact pinned producer, not checkout text.
+    canonical=w/"canonical-producer";canonical.mkdir()
+    prefix="qualification/ghcr-vm-delivery/"
+    recipe=("Dockerfile.rootfs","observe.sh","observe.service","build.sh","contract.py","publish.sh","consume.sh")
+    files=[prefix+n for n in recipe]+[".foundry/native-compute/25.10.7-source.json","tools/foundry_workload_artifact.py","tools/foundry_retained_state.py"]
+    census={"raw_git_objects_verified":0,"checkout_byte_differences":0,"newline_only_differences":0}
+    for path in files:
+        raw=subprocess.check_output(["git","-C",str(producer),"cat-file","blob",SOURCE+":"+path])
+        expected=subprocess.check_output(["git","-C",str(producer),"rev-parse",SOURCE+":"+path],text=True).strip()
+        need(hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()==expected,"Git object identity")
+        checkout=(producer/path).read_bytes()
+        census["raw_git_objects_verified"]+=1
+        if checkout!=raw:
+            census["checkout_byte_differences"]+=1
+            if checkout.replace(b"\r\n",b"\n")==raw:census["newline_only_differences"]+=1
+        dest=canonical/path;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(raw)
+    (w/"source-observation.json").write_text(json.dumps(census,sort_keys=True)+"\n")
+    print(json.dumps(census,sort_keys=True),flush=True)
+    contract=canonical/prefix/"contract.py"
     retained=w/"retained"
-    subprocess.run([sys.executable,str(contract),"spec",str(retained)],check=True,timeout=60)
-    subprocess.run([sys.executable,str(contract),"verify",str(bundle),str(retained/"spec.json"),TAG,SOURCE],check=True,timeout=60,stdout=subprocess.DEVNULL)
+    env={**os.environ,"PYTHONPATH":str(canonical)}
+    subprocess.run([sys.executable,str(contract),"spec",str(retained)],cwd=canonical,env=env,check=True,timeout=60)
+    subprocess.run([sys.executable,str(contract),"verify",str(bundle),str(retained/"spec.json"),TAG,SOURCE],cwd=canonical,env=env,check=True,timeout=60,stdout=subprocess.DEVNULL)
     q=shutil.which("qemu-img") or str(pathlib.Path(os.environ["ProgramFiles"])/"qemu"/"qemu-img.exe")
     need(pathlib.Path(q).is_file(),"qemu-img available")
     def command(*args):subprocess.run([q,*map(str,args)],check=True,timeout=240)
@@ -88,7 +109,7 @@ def main():
         command("convert","-f",fmt,"-O","vhdx",p,v)
         command("compare","-f",fmt,"-F","vhdx",p,v)
     need(hashfile(bundle/"system.qcow2")==SYSTEM,"immutable source")
-    receipt={"manifest":MANIFEST,"system":SYSTEM,"producer":SOURCE,"tag":TAG,"oci_config":c["digest"],"oci_layer":layer["digest"],"converted_system":hashfile(w/"system.vhdx"),"disk_compare_passes":4,"qemu_img_version":subprocess.check_output([q,"--version"],text=True).splitlines()[0]}
+    receipt={"manifest":MANIFEST,"system":SYSTEM,"producer":SOURCE,"tag":TAG,"oci_config":c["digest"],"oci_layer":layer["digest"],"converted_system":hashfile(w/"system.vhdx"),"disk_compare_passes":4,"canonical_source_observation":census,"qemu_img_version":subprocess.check_output([q,"--version"],text=True).splitlines()[0]}
     (w/"prepare.json").write_text(json.dumps(receipt,sort_keys=True)+"\n")
     print(json.dumps(receipt,sort_keys=True))
 if __name__=="__main__":
