@@ -1,0 +1,9 @@
+FROM debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN set -eu; apt-get update -qq; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg xorriso; \
+    curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-trixie.gpg -o /usr/share/keyrings/proxmox-release-trixie.gpg; \
+    test "$(gpg --batch --show-keys --with-colons /usr/share/keyrings/proxmox-release-trixie.gpg | awk -F: '$1=="fpr"{print $10;exit}')" = 24B30F06ECC1836A4E5EFECBA7BCD1420BFE778E; \
+    printf 'deb [signed-by=/usr/share/keyrings/proxmox-release-trixie.gpg] https://download.proxmox.com/debian/pve trixie pve-no-subscription\n' >/etc/apt/sources.list.d/proxmox.list; \
+    apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends proxmox-auto-install-assistant; \
+    dpkg-query -W proxmox-auto-install-assistant; rm -rf /var/lib/apt/lists/*
+ENTRYPOINT ["proxmox-auto-install-assistant"]
