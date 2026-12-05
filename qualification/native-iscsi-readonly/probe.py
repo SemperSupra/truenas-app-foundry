@@ -27,7 +27,7 @@ def main():
         data=hashlib.shake_256(("synthetic-iscsi:"+run+":"+k).encode()).digest(size)
         check(data[:512]!=b"Z"*512,"writable control changes bytes")
         (d/(k+".raw")).write_bytes(data);original[k]=hashlib.sha256(data).hexdigest()
-    r={"scope":"actual stock native TrueNAS synthetic iSCSI LUN policy; not physical-media, guest integration or production authentication","target":"25.10.7","classification":"ORACLE_FAILURE","oracleSatisfied":False,"checks":[],"slots":{},"cleanup":False}
+    r={"scope":"actual stock native TrueNAS synthetic iSCSI WRITE10 target sense, independent readback; not physical-media or production authentication","target":"25.10.7","classification":"ORACLE_FAILURE","oracleSatisfied":False,"checks":[],"slots":{},"cleanup":False}
     c=None
     phase="connect"
     try:
@@ -170,19 +170,31 @@ def main():
         for k in slots:
             check(hashlib.sha256(fetch(k,"before")).hexdigest()==original[k],"independent initial full-byte read")
         r["checks"].append("both_native_luns_readable_exact_bytes")
-        rc,msg=client(["qemu-io","--image-opts","-c","write -P 0x5a 0 512",opts("dataa")])
-        r["slots"]["dataa"]["write_attempt_exit"]=rc
-        # Only explicit target write-protect/open refusal or a typed write denial.
-        # A failed connection, generic I/O error or timeout is not acceptance.
-        protected=("lun is write protected" in msg or "write protected lun" in msg or "data protect" in msg or ("write failed" in msg and ("read-only" in msg or "permission denied" in msg)))
-        check(protected and "wrote 512/512 bytes" not in msg,"explicit readonly write-capable operation refusal absent")
-        r["slots"]["dataa"]["write_denial"]="WRITE_PROTECTED_LUN_OR_EXPLICIT_WRITE_DENIAL"
+        def direct_write(k,want):
+            # Native API already proved both LUN bindings, extent policy, and
+            # exact full input bytes. Use the independent libiscsi primitive,
+            # not QEMU's write-protection admission logic.
+            binary=pathlib.Path(os.environ["FOUNDRY_FIXTURE_DIRECT_WRITE"]).resolve()
+            check(binary.parent==pathlib.Path(os.environ["RUNNER_TEMP"]).resolve() and binary.name=="fdy-direct-write10" and binary.is_file(),"exact owned direct probe")
+            check(hashlib.sha256(binary.read_bytes()).hexdigest()==os.environ["FOUNDRY_FIXTURE_DIRECT_WRITE_SHA256"],"direct probe digest")
+            r["slots"][k]["direct_probe_sha256"]=os.environ["FOUNDRY_FIXTURE_DIRECT_WRITE_SHA256"]
+            rc,msg=client([str(binary),"127.0.0.1:"+str(port),base+":"+run+k,iqn,"ro" if want else "rw"])
+            r["slots"][k]["write_attempt_exit"]=rc
+            try: obs=json.loads(msg)
+            except ValueError: raise ValueError("direct write observation unavailable")
+            r["slots"][k]["direct_write"]=obs
+            check(rc==0 and obs["connected"] and obs["write_dispatches"]==1 and obs["task_present"] and obs["exact_write10_cdb"] and obs["logout"],"bounded direct write oracle")
+            if want:
+                check(obs["status"]==2 and obs["sense_key"]==7 and (obs["ascq"]>>8)==0x27,"target data-protect response not observed")
+            else:
+                check(obs["status"]==0,"writable direct positive control")
+        direct_write("dataa",True)
+        r["slots"]["dataa"]["write_denial"]="SCSI_CHECK_CONDITION_DATA_PROTECT_WRITE_PROTECTED"
         check(hashlib.sha256(fetch("dataa","after")).hexdigest()==original["dataa"],"protected bytes changed")
         ds(vol["dataa"],True)
         r["slots"]["dataa"]["source_after_sha256"]=original["dataa"]
         r["checks"].append("native_readonly_lun_refuses_write_and_preserves_bytes")
-        rc,msg=client(["qemu-io","--image-opts","-c","write -P 0x5a 0 512","-c","flush",opts("datab")])
-        check(rc==0 and "wrote 512/512 bytes" in msg and "failed" not in msg,"writable positive control operation")
+        direct_write("datab",False)
         expected=b"Z"*512+(d/"datab.raw").read_bytes()[512:]
         observed=fetch("datab","after")
         check(observed==expected,"positive control exact byte readback")
