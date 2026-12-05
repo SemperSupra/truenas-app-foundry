@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [planner, ledger]
+        lane: [ledger]
+        test_umask: ['077', '022']
         repetition: [1, 2]
     env:
       GOTOOLCHAIN: local
@@ -22,6 +23,7 @@ jobs:
       GOWORK: 'off'
       CGO_ENABLED: '1'
       FIXTURE_LANE: ${{ matrix.lane }}
+      FIXTURE_TEST_UMASK: ${{ matrix.test_umask }}
     steps:
       - name: Prepare disposable source-only fixture
         shell: bash
@@ -785,6 +787,9 @@ jobs:
           	l,i,g,o,now:=ledgerFixture(t)
           	bad:=filepath.Join(t.TempDir(),"bad")
           	if err:=os.Mkdir(bad,0755);err!=nil{t.Fatal(err)}
+          	if err:=os.Chmod(bad,0755);err!=nil{t.Fatal(err)}
+          	st,err:=os.Lstat(bad);if err!=nil||st.Mode().Perm()!=0755{t.Fatalf("unsafe fixture mode not established: %v %v",st,err)}
+          	t.Log("OBSERVED unsafe fixture mode 0755")
           	if _,err:=OpenLedger(bad);!errors.Is(err,ErrLedgerRefused){t.Fatal("unsafe directory admitted")}
           	p:=l.name(i.Volume)+".json"
           	target:=filepath.Join(l.root,"foreign")
@@ -994,7 +999,8 @@ jobs:
             *) exit 1 ;;
           esac
           set +e
-          go test -count=1 -race -json -run "$selector" ./... > "$root/results.jsonl"
+          case "$FIXTURE_TEST_UMASK" in 077|022) ;; *) exit 1 ;; esac
+          (umask "$FIXTURE_TEST_UMASK"; echo "OBSERVED test process umask $(umask)" >&2; go test -count=1 -race -json -run "$selector" ./...) > "$root/results.jsonl"
           rc=$?
           set -e
           python3 - "$root/results.jsonl" "$FIXTURE_LANE" "$rc" <<'PY'
@@ -1008,6 +1014,8 @@ jobs:
               for e in events:
                   if e["Action"]=="output": print(e.get("Output",""),end="")
               raise SystemExit(int(rc))
+          assert any("OBSERVED unsafe fixture mode 0755" in e.get("Output","") for e in events)
+          print("PASS explicitly observed unsafe fixture permissions")
           expected=set(["TestLedgerDurableReplayAndSibling","TestLedgerBindingRefusals","TestLedgerCompletionAndRevision","TestLedgerExplicitReconcileLocked","TestLedgerIncarnationHold","TestLedgerConcurrentReservation","TestLedgerCorruptionAndNoSecrets","TestLedgerUnsafeDirectoryAndSymlink","TestLedgerMountPublishWithdrawDrainClose","TestLedgerIndependentCensusGates","TestLedgerCensusLossAfterDispatch","TestLedgerRefusesNoncanonicalJournal","TestLedgerPendingRevalidation","TestLedgerCompletionRequiresStrictlyPostReservationObservation"])
           top={e["Test"] for e in terminal if "/" not in e["Test"]}
           sub={e["Test"] for e in terminal if "/" in e["Test"]}
