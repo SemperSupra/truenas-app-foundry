@@ -1,4 +1,4 @@
-name: Public Debian SMB durable regrant mitigation DOE
+name: Public Debian SMB durable toggle and restart DOE
 on:
   pull_request:
     paths:
@@ -8,13 +8,13 @@ permissions:
   contents: read
 jobs:
   durable:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-durable-regrant-mitigation-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-durable-toggle-restart-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        arm: [no-cache-no-durable, reconnect-control, disable-durable-after-disconnect, quarantine-expiry]
+        arm: [toggle-before-regrant, toggle-after-regrant, restart-withdrawn]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-durable-lease/probe.py)" = 861c02aa4537ef17163fa880ccecd624a510797f
+          test "$(git hash-object qualification/smb-durable-lease/probe.py)" = e180a2b5cb702f8e7c38d0525cf778f6b4ec59f7
           python3 -m py_compile qualification/smb-durable-lease/probe.py
           docker build --pull --tag smb-durable-fixture:"$GITHUB_RUN_ID" qualification/smb-durable-lease
       - name: Observe actual lease/durable grant and reconnect in isolated SMB-only profile
@@ -46,7 +46,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-durable-mitigation-${{ matrix.arm }}
+          name: smb-durable-toggle-restart-${{ matrix.arm }}
           path: ${{ runner.temp }}/smb-receipts/smb-durable.json
           if-no-files-found: warn
           retention-days: 7
