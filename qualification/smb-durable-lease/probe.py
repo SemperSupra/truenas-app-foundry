@@ -12,10 +12,10 @@ from smbprotocol.exceptions import SMBResponseException
 os.umask(0o077)
 os.environ["LC_ALL"]="C.UTF-8"
 ARM,OUT=sys.argv[1:];OUT=Path(OUT)
-assert ARM in ("no-cache-no-durable","reconnect-control","disable-durable-after-disconnect","quarantine-expiry")
+assert ARM in ("toggle-before-regrant","toggle-after-regrant","restart-withdrawn")
 assert os.geteuid()==0
-ENABLED=ARM!="no-cache-no-durable"
-receipt={"schema":2,"arm":ARM,"scope":"synthetic durable regrant mitigation DOE; no product policy, cache purge or global durable retirement claim","source":os.environ["FIXTURE_SOURCE_SHA"],"repetitions":[]}
+ENABLED=True
+receipt={"schema":3,"arm":ARM,"scope":"synthetic durable-context configuration reenable and graceful server restart; no product/cache purge/global retirement claim","source":os.environ["FIXTURE_SOURCE_SHA"],"repetitions":[]}
 def run(*a,check=True,data=None,timeout=15):
     p=sp.run(a,input=data,text=True,capture_output=True,timeout=timeout)
     if check and p.returncode:raise RuntimeError("command failed: "+a[0])
@@ -239,7 +239,7 @@ durable handles = {"yes" if durable_now else "no"}
             return lease
         def grant_contexts(guid,key):
             d=SMB2CreateDurableHandleRequestV2()
-            d["timeout"]=8000;d["flags"]=0;d["reserved"]=0;d["create_guid"]=guid
+            d["timeout"]=60000;d["flags"]=0;d["reserved"]=0;d["create_guid"]=guid
             return [d,lease_req(key)]
         def reconnect_contexts(old_id,guid,key):
             d=SMB2CreateDurableHandleReconnectV2()
@@ -316,7 +316,7 @@ durable handles = {"yes" if durable_now else "no"}
                 sibling();c.close();pb.close()
                 rec["classification"]="DURABLE_RECONNECT_OBSERVED"
             else:
-                if ARM in ("disable-durable-after-disconnect","quarantine-expiry"):
+                if ARM in ("toggle-before-regrant","toggle-after-regrant","restart-withdrawn"):
                     phase="transport_loss_before_revocation"
                     started=time.monotonic();pa.abrupt()
                     wait(lambda:census()["a"]["trees"]==0)
@@ -332,7 +332,7 @@ durable handles = {"yes" if durable_now else "no"}
                     pa.read()
                     rec["checks"]["live_old_id_survives_account_disable"]=True
                 phase="withdraw_acl_and_fence"
-                if ARM=="disable-durable-after-disconnect":durable_now=False
+                if ARM.startswith("toggle-"):durable_now=False
                 change_acl(False)
                 rec["durable_setting_after_fence"]=run("testparm","-s","--section-name=fixture","--parameter-name=durable handles",str(cfg)).stdout.strip().lower()
                 assert rec["durable_setting_after_fence"]==("yes" if durable_now else "no")
@@ -362,6 +362,33 @@ durable handles = {"yes" if durable_now else "no"}
                     rec["quarantine_elapsed_ms"]=round((time.monotonic()-started)*1000)
                     rec["quarantine_disabled_status"]=fresh_denied("a","session")
                     assert rec["quarantine_elapsed_ms"]>=grant["timeout_ms"]+1900
+                if ARM=="restart-withdrawn":
+                    # Graceful restart of the same isolated daemon, same retained
+                    # state/lock/cache/private directories and passdb. This lane
+                    # explicitly allows sibling interruption; it cannot claim
+                    # selective continuity or prove physical power-loss safety.
+                    phase="restart_with_access_withdrawn"
+                    pb.close()
+                    assert retire_group(server),"original daemon retirement failed"
+                    rec["checks"]["original_server_retired"]=True
+                    server=sp.Popen(["smbd","-F","--no-process-group","-s",str(cfg)],stdout=slog,stderr=slog,start_new_session=True)
+                    wait(listener)
+                    rec["checks"]["restarted_listener"]=True
+                    rec["restart_disabled_fresh_status"]=fresh_denied("a","session")
+                    assert fresh_exact("b","sibling-after-restart")
+                    rec["checks"]["fresh_sibling_after_restart"]=True
+                    pb=Client("b");pb.open();pb.read()
+                    base=wait(lambda:(lambda c:c if c["b"]["sessions"]==c["b"]["trees"]==1 and c["a"]["trees"]==0 else None)(census()))
+                    pins["b"]=pin(base,"b")
+                    assert kernel_fd("b",pins["b"])>0
+                    rec["checks"]["new_sibling_identity_bound"]=True
+                    sibling()
+                if ARM=="toggle-before-regrant":
+                    phase="restore_durable_setting_while_access_withdrawn"
+                    durable_now=True
+                    change_acl(False)
+                    assert fresh_denied("a","session")
+                    sibling()
                 phase="reenable_account_share_still_withdrawn"
                 set_disabled(False)
                 rec["withdrawn_share_fresh_status"]=fresh_denied("a","tree")
@@ -372,6 +399,16 @@ durable handles = {"yes" if durable_now else "no"}
                 # which could invalidate or break the old lease before the test.
                 wait(lambda:fresh("a","ls").returncode==0)
                 sibling()
+                if ARM=="toggle-after-regrant":
+                    phase="restore_durable_setting_after_regrant"
+                    durable_now=True
+                    change_acl(True)
+                    assert fresh("a","ls").returncode==0
+                    sibling()
+                # Confirm the setting is back on before the only stale probe.
+                assert durable_now
+                rec["durable_setting_before_stale_probe"]=run("testparm","-s","--section-name=fixture","--parameter-name=durable handles",str(cfg)).stdout.strip().lower()
+                assert rec["durable_setting_before_stale_probe"]=="yes"
                 phase="stale_durable_reconnect_after_regrant"
                 c,obs=reconnect()
                 obs["elapsed_ms"]=round((time.monotonic()-started)*1000)
