@@ -1,4 +1,4 @@
-name: Public Debian SMB within-file read and lock isolation DOE
+name: Public Debian SMB uncertain unlock recovery DOE
 on:
   pull_request:
     paths:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   held-handle:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-lock-within-file-read-isolation-20261204'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/smb-uncertain-unlock-fence-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -21,12 +21,18 @@ jobs:
             lock_profile: s1f1o1
             range: within-eof
             sequence: read-only-probe
-          - arm: disable-only
+          - arm: disable-and-fence
             profile: corrected
             file: same-file
             lock_profile: s1f1o1
             range: within-eof
-            sequence: nonoverlap-only
+            sequence: read-only-probe
+          - arm: owner-close
+            profile: corrected
+            file: same-file
+            lock_profile: s1f1o1
+            range: within-eof
+            sequence: read-only-probe
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -38,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$FIXTURE_SOURCE_SHA"
-          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 87da4b8a441571bbf084a45425c49a0c5a0d7430
+          test "$(git hash-object qualification/smb-principal-revocation/probe.py)" = 646fb0d93255ff8ebb8d762294ca0a548ebcadb2
           python3 -m py_compile qualification/smb-principal-revocation/probe.py
           docker build --pull --tag smb-revocation-fixture:"$GITHUB_RUN_ID" qualification/smb-principal-revocation
       - name: Exercise same oracle in fully isolated Debian runtime
@@ -63,7 +69,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: smb-lock-release-${{ matrix.lock_profile }}-${{ matrix.range }}-${{ matrix.sequence }}
+          name: smb-uncertain-unlock-${{ matrix.arm }}
           path: ${{ runner.temp }}/smb-receipts/smb-revocation-receipt.json
           if-no-files-found: warn
           retention-days: 7
