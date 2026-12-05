@@ -1,0 +1,299 @@
+name: RDTE generic exact TPM and quote corrective experiment
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rdte-exact-tpm-quote-correction.yml'
+permissions:
+  contents: read
+jobs:
+  exact-tpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install distribution TPM and PKCS11 interfaces
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends swtpm tpm2-tools libtss2-dev libssl-dev softhsm2 opensc
+          dpkg-query -W swtpm tpm2-tools libtss2-dev softhsm2 opensc
+      - name: Actual TPM PolicySigned exact object and elapsed expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cd "$work"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            cd /
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir tokens state
+          printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\nlog.level = ERROR\n' "$work" > softhsm.conf
+          export SOFTHSM2_CONF="$work/softhsm.conf"
+          # Fixed public fixture PINs, not operational credentials.
+          softhsm2-util --init-token --free --label synthetic --so-pin 12345678 --pin 87654321
+          module="$(find /usr/lib -name libsofthsm2.so -print -quit)"
+          test -f "$module"
+          export FIXTURE_P11_MODULE="$module"
+          pkcs11-tool --module "$module" --token-label synthetic --login --pin 87654321 --keypairgen --key-type RSA:2048 --id 01 --usage-sign
+          pkcs11-tool --module "$module" --token-label synthetic --read-object --type pubkey --id 01 --output-file public.der
+          openssl pkey -pubin -inform DER -in public.der -out public.pem
+          openssl rsa -pubin -in public.pem -modulus -noout | cut -d= -f2 | xxd -r -p > modulus.bin
+          test "$(wc -c < modulus.bin)" = 256
+          swtpm socket --tpm2 --tpmstate "dir=$work/state" --server "type=unixio,path=$work/tpm.sock" --ctrl "type=unixio,path=$work/tpm.sock.ctrl" --flags not-need-init,startup-clear > emu.log 2>&1 &
+          pid=$!
+          export TPM2TOOLS_TCTI="swtpm:path=$work/tpm.sock"
+          for attempt in {1..30}; do
+            if tpm2_getcap properties-fixed >/dev/null 2>&1; then break; fi
+            kill -0 "$pid"
+            sleep 0.2
+          done
+          tpm2_getcap properties-fixed >/dev/null
+          cat > trial.c <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <unistd.h>
+          #include <openssl/sha.h>
+          #include <string.h>
+          #include <tss2/tss2_esys.h>
+          #include <tss2/tss2_tctildr.h>
+          #include <tss2/tss2_rc.h>
+
+          #define N ESYS_TR_NONE
+          static ESYS_CONTEXT *e;
+          static TSS2_TCTI_CONTEXT *tcti;
+          static ESYS_TR primary, signer, sealed, second;
+          static TPM2B_DIGEST target_hash;
+          static int expiry_seconds=30;
+          static TPM2B_NONCE scope = {.size=16,.buffer="fixture-volume-A"};
+          static TPM2B_DIGEST empty = {0};
+          static TPML_PCR_SELECTION selection = {
+            .count=1,.pcrSelections={{.hash=TPM2_ALG_SHA256,.sizeofSelect=3,.pcrSelect={0,0,1}}}
+          };
+          static unsigned char payload[32];
+          static void ok(TSS2_RC rc, const char *what) {
+            if(rc != TSS2_RC_SUCCESS) {
+              fprintf(stderr,"%s: %08x %s\n",what,rc,Tss2_RC_Decode(rc)); exit(1);
+            }
+          }
+          #define OK(x) ok((x),#x)
+          static void require(int b, const char *what) {
+            if(!b) { fprintf(stderr,"assert: %s\n",what); exit(1); }
+          }
+          static void denied(TSS2_RC rc, const char *what) {
+            require(rc != TSS2_RC_SUCCESS && (rc & 0xffff0000u)==0,what);
+            printf("PASS %s (TPM rc=0x%x)\n",what,rc);
+          }
+          static void read_exact(const char *file, unsigned char *p, size_t n) {
+            FILE *f=fopen(file,"rb"); require(f!=NULL,file);
+            require(fread(p,1,n,f)==n,file); fclose(f);
+          }
+          static ESYS_TR session(TPM2_SE type) {
+            ESYS_TR s;
+            TPMT_SYM_DEF sym={.algorithm=TPM2_ALG_NULL};
+            OK(Esys_StartAuthSession(e,N,N,N,N,N,NULL,type,&sym,TPM2_ALG_SHA256,&s));
+            OK(Esys_PolicyCommandCode(e,s,N,N,N,TPM2_CC_Unseal));
+            OK(Esys_PolicyPCR(e,s,N,N,N,&empty,&selection));
+            return s;
+          }
+          static void flush(ESYS_TR s) { OK(Esys_FlushContext(e,s)); }
+          static TPM2B_DIGEST command_hash(ESYS_TR object) {
+            TPM2B_NAME *name=NULL;
+            OK(Esys_TR_GetName(e,object,&name));
+            unsigned char input[4+sizeof(name->name)]={0,0,1,0x5e};
+            require(name->size<=sizeof(name->name),"name size");
+            memcpy(input+4,name->name,name->size);
+            TPM2B_DIGEST result={.size=32};
+            require(SHA256(input,4+name->size,result.buffer)!=NULL,"command hash");
+            Esys_Free(name);
+            return result;
+          }
+          static TPMT_SIGNATURE signature(ESYS_TR s, int fresh) {
+            TPMT_SIGNATURE sig={.sigAlg=TPM2_ALG_RSASSA};
+            sig.signature.rsassa.hash=TPM2_ALG_SHA256;
+            sig.signature.rsassa.sig.size=256;
+            if(fresh) {
+              TPM2B_NONCE *nonce=NULL;
+              OK(Esys_TRSess_GetNonceTPM(e,s,&nonce));
+              require(nonce->size>=16,"real nonce");
+              FILE *f=fopen("approval.bin","wb"); require(f!=NULL,"approval");
+              const unsigned char expiry[4]={0,0,0,(unsigned char)expiry_seconds};
+              require(fwrite(nonce->buffer,1,nonce->size,f)==nonce->size,"nonce write");
+              require(fwrite(expiry,1,4,f)==4,"expiration write");
+              require(fwrite(target_hash.buffer,1,target_hash.size,f)==target_hash.size,"cpHash write");
+              require(fwrite(scope.buffer,1,scope.size,f)==scope.size,"scope write");
+              require(fclose(f)==0,"close");
+              Esys_Free(nonce);
+              require(system("pkcs11-tool --module \"$FIXTURE_P11_MODULE\" --token-label synthetic --login --pin 87654321 --sign --mechanism SHA256-RSA-PKCS --id 01 --input-file approval.bin --output-file signed.bin")==0,"PKCS11 signature");
+              require(system("openssl dgst -sha256 -verify public.pem -signature signed.bin approval.bin >/dev/null")==0,"independent signature check");
+            }
+            read_exact("signed.bin",sig.signature.rsassa.sig.buffer,256);
+            return sig;
+          }
+          static TSS2_RC authorize(ESYS_TR s, TPMT_SIGNATURE *sig, TPM2B_NONCE *ref, int trial) {
+            TPM2B_NONCE *nonce=NULL;
+            TPM2B_TIMEOUT *timeout=NULL;
+            TPMT_TK_AUTH *ticket=NULL;
+            TPM2B_NONCE none={0};
+            if(!trial) OK(Esys_TRSess_GetNonceTPM(e,s,&nonce));
+            TSS2_RC rc=Esys_PolicySigned(e,signer,s,N,N,N,trial?&none:nonce,trial?&empty:&target_hash,ref,trial?0:expiry_seconds,sig,&timeout,&ticket);
+            Esys_Free(nonce); Esys_Free(timeout); Esys_Free(ticket);
+            return rc;
+          }
+          static void recover(ESYS_TR s, int positive, const char *label) {
+            TPM2B_SENSITIVE_DATA *out=NULL;
+            TSS2_RC rc=Esys_Unseal(e,sealed,s,N,N,&out);
+            if(positive) { ok(rc,label); require(out && out->size==sizeof(payload) && !memcmp(out->buffer,payload,sizeof(payload)),"exact recovered bytes"); printf("PASS %s\n",label); }
+            else denied(rc,label);
+            Esys_Free(out);
+          }
+          int main(void) {
+            OK(Tss2_TctiLdr_Initialize(getenv("TPM2TOOLS_TCTI"),&tcti));
+            OK(Esys_Initialize(&e,tcti,NULL));
+            TPM2B_PUBLIC ext={.publicArea={
+              .type=TPM2_ALG_RSA,.nameAlg=TPM2_ALG_SHA256,
+              .objectAttributes=TPMA_OBJECT_SIGN_ENCRYPT|TPMA_OBJECT_USERWITHAUTH,
+              .parameters.rsaDetail={.symmetric={.algorithm=TPM2_ALG_NULL},.scheme={.scheme=TPM2_ALG_RSASSA,.details.rsassa={.hashAlg=TPM2_ALG_SHA256}},.keyBits=2048},
+              .unique.rsa={.size=256}
+            }};
+            read_exact("modulus.bin",ext.publicArea.unique.rsa.buffer,256);
+            OK(Esys_LoadExternal(e,N,N,N,NULL,&ext,ESYS_TR_RH_NULL,&signer));
+            ESYS_TR s=session(TPM2_SE_TRIAL);
+            TPMT_SIGNATURE dummy={.sigAlg=TPM2_ALG_RSASSA};
+            dummy.signature.rsassa.hash=TPM2_ALG_SHA256; dummy.signature.rsassa.sig.size=256;
+            OK(authorize(s,&dummy,&scope,1));
+            TPM2B_DIGEST *policy=NULL;
+            OK(Esys_PolicyGetDigest(e,s,N,N,N,&policy)); flush(s);
+            TPM2B_PUBLIC storage={.publicArea={
+              .type=TPM2_ALG_RSA,.nameAlg=TPM2_ALG_SHA256,
+              .objectAttributes=TPMA_OBJECT_FIXEDTPM|TPMA_OBJECT_FIXEDPARENT|TPMA_OBJECT_SENSITIVEDATAORIGIN|TPMA_OBJECT_USERWITHAUTH|TPMA_OBJECT_RESTRICTED|TPMA_OBJECT_DECRYPT,
+              .parameters.rsaDetail={.symmetric={.algorithm=TPM2_ALG_AES,.keyBits.aes=128,.mode.aes=TPM2_ALG_CFB},.scheme={.scheme=TPM2_ALG_NULL},.keyBits=2048}
+            }};
+            TPM2B_SENSITIVE_CREATE blank={0}; TPM2B_DATA info={0}; TPML_PCR_SELECTION no_pcr={0};
+            TPM2B_PUBLIC *pub=NULL; TPM2B_CREATION_DATA *creation=NULL; TPM2B_DIGEST *hash=NULL; TPMT_TK_CREATION *ticket=NULL;
+            OK(Esys_CreatePrimary(e,ESYS_TR_RH_OWNER,ESYS_TR_PASSWORD,N,N,&blank,&storage,&info,&no_pcr,&primary,&pub,&creation,&hash,&ticket));
+            Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            read_exact("/dev/urandom",payload,sizeof(payload));
+            TPM2B_SENSITIVE_CREATE secret={.sensitive.data={.size=32}};
+            memcpy(secret.sensitive.data.buffer,payload,32);
+            TPM2B_PUBLIC templ={.publicArea={.type=TPM2_ALG_KEYEDHASH,.nameAlg=TPM2_ALG_SHA256,.objectAttributes=TPMA_OBJECT_FIXEDTPM|TPMA_OBJECT_FIXEDPARENT,.parameters.keyedHashDetail.scheme={.scheme=TPM2_ALG_NULL}}};
+            templ.publicArea.authPolicy=*policy; Esys_Free(policy);
+            TPM2B_PRIVATE *priv=NULL;
+            OK(Esys_Create(e,primary,ESYS_TR_PASSWORD,N,N,&secret,&templ,&info,&no_pcr,&priv,&pub,&creation,&hash,&ticket));
+            OK(Esys_Load(e,primary,ESYS_TR_PASSWORD,N,N,priv,pub,&sealed));
+            Esys_Free(priv); Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            TPMS_CONTEXT *saved=NULL;
+            OK(Esys_ContextSave(e,sealed,&saved));
+            flush(sealed);
+            /* Two distinct sealed objects with the same authorization policy. */
+            read_exact("/dev/urandom",secret.sensitive.data.buffer,32);
+            OK(Esys_Create(e,primary,ESYS_TR_PASSWORD,N,N,&secret,&templ,&info,&no_pcr,&priv,&pub,&creation,&hash,&ticket));
+            OK(Esys_Load(e,primary,ESYS_TR_PASSWORD,N,N,priv,pub,&second));
+            Esys_Free(priv); Esys_Free(pub); Esys_Free(creation); Esys_Free(hash); Esys_Free(ticket);
+            flush(primary);
+            OK(Esys_ContextLoad(e,saved,&sealed));
+            Esys_Free(saved);
+            target_hash=command_hash(sealed);
+            TPM2B_DIGEST other_hash=command_hash(second);
+            require(memcmp(other_hash.buffer,target_hash.buffer,32)!=0,"distinct object names");
+            s=session(TPM2_SE_POLICY);
+            TPMT_SIGNATURE sig=signature(s,1);
+            OK(authorize(s,&sig,&scope,0));
+            recover(s,1,"exact object fresh approval recovered exact bytes"); flush(s);
+            s=session(TPM2_SE_POLICY);
+            sig=signature(s,1);
+            OK(authorize(s,&sig,&scope,0));
+            TPM2B_SENSITIVE_DATA *out=NULL;
+            denied(Esys_Unseal(e,second,s,N,N,&out),"same-policy different sealed object refused by cpHash"); Esys_Free(out); flush(s);
+            s=session(TPM2_SE_POLICY);
+            sig=signature(s,1);
+            TPM2B_DIGEST original=target_hash;
+            target_hash=other_hash;
+            denied(authorize(s,&sig,&scope,0),"changed signed cpHash refused"); target_hash=original; flush(s);
+            expiry_seconds=2;
+            s=session(TPM2_SE_POLICY);
+            sig=signature(s,1);
+            OK(authorize(s,&sig,&scope,0));
+            sleep(4);
+            recover(s,0,"elapsed signed authorization refused by TPM"); flush(s);
+            expiry_seconds=30;
+            s=session(TPM2_SE_POLICY);
+            sig=signature(s,1);
+            OK(authorize(s,&sig,&scope,0));
+            recover(s,1,"fresh exact-object approval after expiry recovered bytes"); flush(s);
+            flush(second); flush(sealed); flush(signer);
+            Esys_Finalize(&e); Tss2_TctiLdr_Finalize(&tcti);
+            puts("LIMITATION: exact object Name and command only; static resource policyRef, no revision witness or real physical factor");
+          }
+          C
+          gcc -Wall -Wextra -Werror -O2 trial.c -o trial $(pkg-config --cflags --libs tss2-esys tss2-tctildr tss2-rc libcrypto)
+          ./trial
+  quote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2]
+    steps:
+      - name: Install TPM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends swtpm tpm2-tools
+          dpkg-query -W swtpm tpm2-tools
+      - name: Actual signed PCR quote and verifier negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cd "$work"
+          mkdir state
+          swtpm socket --tpm2 --tpmstate "dir=$work/state" --server "type=unixio,path=$work/tpm.sock" --ctrl "type=unixio,path=$work/tpm.sock.ctrl" --flags not-need-init,startup-clear >emu.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; cd /; rm -rf -- "$work"' EXIT
+          export TPM2TOOLS_TCTI="swtpm:path=$work/tpm.sock"
+          for i in {1..30}; do if tpm2_getcap properties-fixed >/dev/null 2>&1; then break; fi; kill -0 "$pid"; sleep .2; done
+          tpm2_getcap properties-fixed >/dev/null
+          tpm2_createek -G rsa -c ek.ctx >/dev/null
+          tpm2_flushcontext -t
+          tpm2_createak -C ek.ctx -G rsa -g sha256 -s rsassa -c ak.ctx -u ak.pub -n ak.name >/dev/null
+          tpm2_flushcontext -t
+          nonce=$(openssl rand -hex 32)
+          tpm2_quote -c ak.ctx -l sha256:16 -q "$nonce" -m quote.bin -s signature.bin -o pcr.bin -g sha256 >/dev/null
+          tpm2_flushcontext -t
+          tpm2_pcrread -o raw-pcr.bin sha256:16 >/dev/null
+          test "$(wc -c < raw-pcr.bin)" -eq 32
+          verify() { tpm2_checkquote -u ak.pub -m quote.bin -s "$1" -f "$2" -l sha256:16 -g sha256 -q "$3" >verify.log 2>&1; }
+          verify signature.bin raw-pcr.bin "$nonce" || { cat verify.log; exit 1; }
+          echo "PASS actual TPM quote verified with enrolled test AK, raw PCR and verifier nonce"
+          if verify signature.bin raw-pcr.bin "$(openssl rand -hex 32)"; then echo "FAIL wrong nonce accepted"; exit 1; fi
+          echo "PASS wrong nonce refused"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=bytearray(Path("signature.bin").read_bytes());p[-1]^=1;Path("bad-signature.bin").write_bytes(p)
+          p=bytearray(Path("pcr.bin").read_bytes());p[-1]^=1;Path("tail-mutated.bin").write_bytes(p)
+          PY
+          if verify bad-signature.bin raw-pcr.bin "$nonce"; then echo "FAIL changed signature accepted"; exit 1; fi
+          echo "PASS altered signature refused"
+          if tpm2_checkquote -u ak.pub -m quote.bin -s signature.bin -f tail-mutated.bin -g sha256 -q "$nonce" >/dev/null 2>&1; then
+            echo "OBSERVED serialized trailing byte mutation accepted; not necessarily a change in PCR value"
+          else
+            echo "OBSERVED serialized trailing byte mutation refused"
+          fi
+          tpm2_pcrextend "16:sha256=$(printf '%064x' 1)"
+          tpm2_pcrread -o changed-pcr.bin sha256:16 >/dev/null
+          test "$(wc -c < changed-pcr.bin)" -eq 32
+          ! cmp -s raw-pcr.bin changed-pcr.bin
+          if verify signature.bin changed-pcr.bin "$nonce"; then echo "FAIL actual changed PCR accepted"; exit 1; fi
+          echo "PASS actual changed PCR refused"
+          verify signature.bin raw-pcr.bin "$nonce" || { cat verify.log; exit 1; }
+          echo "PASS historical quote remains valid for original evidence and nonce, not evidence of present state"
+          echo "LIMITATION: locally enrolled software AK, standalone resettable PCR, not actual firmware quote or hardware attestation"
