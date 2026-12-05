@@ -1,0 +1,84 @@
+name: Public shared download service audience and ownership qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-download-service-audience-contract.yml'
+      - 'tools/rdte/qualify_download_service_audience_contract.py'
+      - 'tools/rdte/qualify_amutorrent_r13.py'
+      - 'tools/rdte/audience-axe/**'
+permissions:
+  contents: read
+jobs:
+  shared-audience-contract:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [gopeed, transmission]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fetch and verify official Gopeed release
+        if: matrix.backend == 'gopeed'
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 -o "$RUNNER_TEMP/gopeed.zip" https://github.com/GopeedLab/gopeed/releases/download/v2.0.0/gopeed-web-v2.0.0-linux-amd64.zip
+          echo "53fab803dc7d927016370e440be34284da17e5a5c99f92575bea1019b7e3371d  $RUNNER_TEMP/gopeed.zip" | sha256sum --check
+      - name: Prepare official MCP SDK and browser tooling
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/audience-contract"
+          python3 -m venv "$RUNNER_TEMP/audience-venv"
+          "$RUNNER_TEMP/audience-venv/bin/python" -m pip install --disable-pip-version-check playwright==1.51.0 mcp==1.26.0
+          "$RUNNER_TEMP/audience-venv/bin/python" -m playwright install chromium
+          "$RUNNER_TEMP/audience-venv/bin/python" -m pip freeze > "$RUNNER_TEMP/audience-contract/resolved-dependencies.txt"
+          npm ci --prefix tools/rdte/audience-axe --ignore-scripts --no-audit --no-fund
+      - name: Real keyboard browser, independent CLI and official MCP stdio session
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/audience-venv/bin/python" -m py_compile tools/rdte/qualify_download_service_audience_contract.py
+          "$RUNNER_TEMP/audience-venv/bin/python" tools/rdte/qualify_download_service_audience_contract.py run --backend "$BACKEND" --asset "$RUNNER_TEMP/gopeed.zip" --work "$RUNNER_TEMP/audience-work" --out "$RUNNER_TEMP/audience-contract/result.json" --axe "$GITHUB_WORKSPACE/tools/rdte/audience-axe/node_modules/axe-core/axe.min.js"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: audience-contract-${{ matrix.backend }}
+          path: |
+            ${{ runner.temp }}/audience-contract/*.json
+            ${{ runner.temp }}/audience-contract/*.png
+            ${{ runner.temp }}/audience-contract/*.txt
+          retention-days: 7
+          if-no-files-found: warn
+  amutorrent-ownership:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: got3nks/amutorrent
+          ref: 67cae4a0a10255bdd3ccd1413a52a77c89285eee
+          path: candidate-source
+          persist-credentials: false
+      - name: Native service independent owner and duplicate tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ownership-receipt"
+          python3 -m py_compile tools/rdte/qualify_amutorrent_r13.py
+          python3 tools/rdte/qualify_amutorrent_r13.py --upstream candidate-source --work "$RUNNER_TEMP/ownership-work" --out "$RUNNER_TEMP/ownership-receipt/result.json" --reps 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: amutorrent-ownership-replication
+          path: ${{ runner.temp }}/ownership-receipt/*.json
+          retention-days: 7
+          if-no-files-found: warn
