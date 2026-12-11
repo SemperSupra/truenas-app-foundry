@@ -1,0 +1,130 @@
+name: Public pinned TrueNAS SearXNG IOC engine-off source and runtime qualification
+on:
+  push:
+    branches: [qualification/searxng-h0-catalog-engine-20261211]
+permissions:
+  contents: read
+jobs:
+  source-render:
+    name: Pinned TrueNAS 1.4.143 source + explicit H0 engine-state HOLD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: truenas/apps
+          ref: 77058ecb5b28199f35150912cacb13283a6fb244
+          path: upstream
+          persist-credentials: false
+      - name: Pin upstream chart, run actual negative tests and render native candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/searxng-ioc
+          git rev-parse HEAD | tee build/searxng-ioc/source-head.txt
+          test "$(git -C upstream rev-parse HEAD)" = 77058ecb5b28199f35150912cacb13283a6fb244
+          root="trains/community/searxng/1.4.143"
+          test "$(git -C upstream hash-object "$root/questions.yaml")" = d2f610872e7d7e9cc039b86d0cde23d99a1ba7e9
+          test "$(git -C upstream hash-object "$root/templates/docker-compose.yaml")" = 14ec9eb30df37a6afa6a2f0eb0b3d3f17039fc83
+          test "$(git -C upstream hash-object "$root/ix_values.yaml")" = cf903c69c25b279296ac18ccc0b9da47a3797b29
+          python3 -m venv "$RUNNER_TEMP/searxng-ioc"
+          "$RUNNER_TEMP/searxng-ioc/bin/python" -m pip install --disable-pip-version-check --quiet 'PyYAML==6.0.2'
+          "$RUNNER_TEMP/searxng-ioc/bin/python" -m unittest discover -s tests -p test_qualify_searxng_ioc_catalog.py -v
+          rm -rf upstream/ix-dev/community/searxng
+          cp -a "upstream/$root" upstream/ix-dev/community/searxng
+          "$RUNNER_TEMP/searxng-ioc/bin/python" tools/qualify_searxng_native_ingress.py prepare upstream/ix-dev/community/searxng/templates/test_values
+          for spec in exposed loopback; do
+            (
+              cd upstream
+              "$RUNNER_TEMP/searxng-ioc/bin/python" .github/scripts/ci.py \
+                 --app searxng --train community \
+                 --test-file "foundry-$spec.yaml" --render-only=True --skip-metadata
+              docker compose -f ix-dev/community/searxng/templates/rendered/docker-compose.yaml config --quiet
+            )
+            "$RUNNER_TEMP/searxng-ioc/bin/python" tools/qualify_searxng_ioc_catalog.py \
+              upstream/ix-dev/community/searxng/templates/rendered/docker-compose.yaml \
+              tests/fixtures/searxng-ioc-engine-off.yml --mode "$spec" \
+              | tee "build/searxng-ioc/$spec-verdict.json"
+          done
+          echo 'SEARXNG_NATIVE_CATALOG_SOURCE_H0_HOLD_PASS'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: searxng-ioc-source-render-hold
+          path: build/searxng-ioc/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  engine-off-native-image:
+    name: Exact upstream SearXNG image engine-off startup and restart falsifier
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Inspect immutable chart-derived image and native engine-off fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/searxng-ioc
+          git rev-parse HEAD | tee build/searxng-ioc/source-head.txt
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+          ast.parse(Path("tools/qualify_searxng_ioc_runtime.py").read_text())
+          print("SEARXNG_NATIVE_SOURCE_SYNTAX_PASS")
+          PY
+      - name: Exercise actual pinned native SearXNG engine-off under Docker internal bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          image='ghcr.io/searxng/searxng:2026.10.30-1cd13d98d@sha256:f1bbc31c7bef7a7d8dd2b105c8397eb7dea1eeb7eceebdd45c0c29aef38c0c91'
+          docker pull "$image"
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image" | tee build/searxng-ioc/pinned-image.txt
+          tmp="$RUNNER_TEMP/searxng-ioc-config"
+          mkdir -p "$tmp"
+          cp tests/fixtures/searxng-ioc-engine-off.yml "$tmp/settings.yml"
+          chmod 755 "$tmp"
+          chmod 644 "$tmp/settings.yml"
+          sha256sum "$tmp/settings.yml" | awk '{print $1}' >build/searxng-ioc/settings-sha-before.txt
+          net="searxng-ioc-$GITHUB_RUN_ID"
+          container="searxng-ioc-$GITHUB_RUN_ID"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if [[ "$status" -ne 0 ]]; then
+              docker logs --tail 85 "$container" 2>&1 || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker network rm "$net" >/dev/null 2>&1 || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          docker network create --internal "$net"
+          test "$(docker network inspect -f '{{.Internal}}' "$net")" = "true"
+          docker run -d --name "$container" --network "$net" \
+            --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges \
+            -e FORCE_OWNERSHIP=false \
+            -e GRANIAN_HOST='::' -e GRANIAN_PORT=8180 \
+            -v "$tmp:/etc/searxng:rw" \
+            -v "$PWD/tools/qualify_searxng_ioc_runtime.py:/fixture/probe.py:ro" \
+            "$image" >/dev/null
+          test "$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$container")" = '{}'
+          docker exec "$container" python3 /fixture/probe.py | tee build/searxng-ioc/native-first-boot.txt
+          docker restart "$container" >/dev/null
+          docker exec "$container" python3 /fixture/probe.py | tee build/searxng-ioc/native-restart.txt
+          sha256sum "$tmp/settings.yml" | awk '{print $1}' > build/searxng-ioc/settings-sha-after.txt
+          cmp build/searxng-ioc/settings-sha-before.txt build/searxng-ioc/settings-sha-after.txt
+          echo 'SEARXNG_PINNED_NATIVE_IMAGE_ENGINE_OFF_RESTART_PASS'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: searxng-ioc-native-image-engine-off
+          path: build/searxng-ioc/
+          if-no-files-found: ignore
+          retention-days: 7
