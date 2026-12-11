@@ -111,9 +111,10 @@ def browser_observation(controller_id, marker):
     return evidence
 
 
-def observe_controller(name, controller_source):
-    before = state(name)
-    controller_id = before["Id"]
+def observe_controller(controller_id, controller_source):
+    before = state(controller_id)
+    if before["Id"] != controller_id or not before["State"]["Running"]:
+        raise ValueError("The exact started GARM controller must be running before observation")
     ports = before["NetworkSettings"]["Ports"] or {}
     if before["HostConfig"]["NetworkMode"] != "none" or any(ports.values()):
         raise ValueError("Disposable controller must be network-none without published ports")
@@ -122,7 +123,9 @@ def observe_controller(name, controller_source):
         raise ValueError("Running controller source label differs from the exact published source pin")
     marker = "foundry-garm-" + secrets.token_hex(8)
     evidence = browser_observation(controller_id, marker)
-    after = state(name)
+    after = state(controller_id)
+    if not after["State"]["Running"]:
+        raise ValueError("The exact GARM controller stopped during observation")
     if (after["Id"], after["Image"], after["State"]["Pid"], after["State"]["StartedAt"], after["RestartCount"]) != (
             controller_id, before["Image"], before["State"]["Pid"], before["State"]["StartedAt"], before["RestartCount"]):
         raise ValueError("Controller identity changed across the browser observation")

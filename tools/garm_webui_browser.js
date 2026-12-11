@@ -21,9 +21,13 @@ async (initialPage) => {
       page.on('request', request => requests.push({ path: localPath(request), method: request.method(), origin: new URL(request.url()).origin }));
       page.on('requestfailed', request => failed.push(localPath(request)));
       page.on('response', response => responses.push(response));
-      if (blockStart) {
-        await page.route(url => url.origin === origin && modulePath.test(url.pathname) && url.pathname.includes('/start.'), route => route.abort('failed'));
-      }
+      await page.route('**/*', route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin !== origin || request.method() !== 'GET') return route.abort('blockedbyclient');
+        if (blockStart && modulePath.test(url.pathname) && url.pathname.includes('/start.')) return route.abort('failed');
+        return route.continue();
+      });
       const shell = await page.goto(`${origin}/ui/`, { waitUntil: 'networkidle', timeout: 12000 });
       check(shell?.status() === 200 && (await shell.headerValue('content-type'))?.startsWith('text/html'), 'HTML shell did not arrive');
       const form = async (target) => page.getByRole(target.role, { name: target.name, exact: true }).isVisible();
@@ -56,7 +60,7 @@ async (initialPage) => {
       const readback = await context.request.get(`${origin}/api/v1/controller`, { maxRedirects: 0, timeout: 4000 });
       check(readback.status() === 409 && readback.headers()['content-type']?.includes('application/json'), 'backend did not report fresh initialization guard');
       check((await readback.json()).error === 'init_required', 'backend initialization guard did not match');
-      check(!requests.some(request => request.method !== 'GET'), 'a browser mutation was attempted');
+      check(requests.every(request => request.origin === origin && request.method === 'GET'), 'foreign or mutating browser request');
       return { user_agent: userAgent, shell_status: 200, rendered, path,
         initialization_route_status: uiStatus, backend_init_required: true, backend_status: 409, modules: moduleResponses };
     } finally {

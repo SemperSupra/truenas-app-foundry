@@ -547,7 +547,7 @@ db_file = "/etc/garm/garm.db"
         if browser_evidence:
             from garm_webui_browser import observe_controller
 
-            browser = observe_controller(name, controller_source)
+            browser = observe_controller(controller_id, controller_source)
     finally:
         removal = run(["docker", "rm", "-f", controller_id if browser_evidence and controller_id else name], check=False)
         if browser_evidence and controller_id:
