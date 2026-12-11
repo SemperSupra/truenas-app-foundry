@@ -6,6 +6,11 @@ on:
     paths:
       - '.github/workflows/qualify-public-stock-25107-account.yml'
       - 'tools/rdte/fixtures/public-stock-25107-account/*.py'
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-public-stock-25107-account.yml'
+      - 'tools/rdte/fixtures/public-stock-25107-account/verify_native.py'
+      - 'tools/rdte/fixtures/public-stock-25107-account/test_verify_native.py'
 
 permissions:
   contents: read

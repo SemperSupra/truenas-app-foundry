@@ -13,6 +13,23 @@ REQUIRED_NATIVE=("vendor_iso_digest","installer_rpc_readonly",
 REQUIRED_PHASES=("supplementary_login","removed_group","restored_group","old_password",
                  "new_password","locked","unlocked","deleted")
 
+# The verifier must demand each actual checked predicate, never just one
+# arbitrary green field sharing a phase-name prefix.
+REQUIRED_CHECKS=(
+    "fresh_disposable_admin", "stock_25_10_7",
+    "primary_group_id", "primary_gid", "eligible_group_id", "eligible_gid",
+    "distinct_primary_and_eligible", "empty_role_privilege",
+    "created_local_user", "supplementary_only_login_group",
+    "removed_group_auth_err", "old_password_auth_err",
+    "locked_auth_err", "deleted_auth_err", "deleted_user_absent",
+)
+for _label in ("supplementary_login", "restored_group", "new_password", "unlocked"):
+    REQUIRED_CHECKS += tuple(_label+"_"+suffix for suffix in (
+        "success", "strict_local_authority", "fresh_me", "logout",
+        "post_logout_typed_denial"))
+for _label in ("restored_group", "new_password", "unlocked"):
+    REQUIRED_CHECKS += (_label+"_same_native_uid",)
+
 
 def evaluate(native: dict, account: dict, guest_absent: bool, head: str) -> dict:
     version=(native.get("target") or {}).get("version")
@@ -36,8 +53,9 @@ def evaluate(native: dict, account: dict, guest_absent: bool, head: str) -> dict
             and account.get("native_login_and_logout_evidence") is True
             and account.get("private_product_tested") is False
             and account.get("credentials_in_receipt") is False
-            and checks
-                        and all(v=="PASS" for v in checks.values())
+            and bool(checks)
+            and all(checks.get(k)=="PASS" for k in REQUIRED_CHECKS)
+            and all(s=="PASS" for s in checks.values())
             and all(cleanup.get(k)=="PASS" for k in ("user","privilege","groups","admin_logout")))
     # Each lifecycle cell has at least one verified per-phase check.
     phase_checks=all(any(k.startswith(p+"_") for k in checks) for p in REQUIRED_PHASES)

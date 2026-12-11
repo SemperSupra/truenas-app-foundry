@@ -22,7 +22,7 @@ def admitted_pair():
              "lifecycle":"EIGHT_STOCK_PHASES_OBSERVED",
              "native_login_and_logout_evidence":True,
              "private_product_tested":False,"credentials_in_receipt":False,
-             "checks":{p+"_oracle":"PASS" for p in mod.REQUIRED_PHASES},
+             "checks":{key:"PASS" for key in mod.REQUIRED_CHECKS},
              "cleanup":{k:"PASS" for k in ("user","privilege","groups","admin_logout")}}
     return native,account
 
@@ -60,8 +60,26 @@ class NativeEvidenceBoundaryTests(unittest.TestCase):
     def test_each_phase_must_exist_and_pass(self):
         for key in mod.REQUIRED_PHASES:
             with self.subTest(phase=key):
-                n,a=admitted_pair();a["checks"].pop(key+"_oracle");self.assert_hold(n,a)
-                n,a=admitted_pair();a["checks"][key+"_oracle"]="FAIL";self.assert_hold(n,a)
+                target=next(k for k in mod.REQUIRED_CHECKS if k.startswith(key+"_"))
+                n,a=admitted_pair();a["checks"].pop(target);self.assert_hold(n,a)
+                n,a=admitted_pair();a["checks"][target]="FAIL";self.assert_hold(n,a)
+
+
+    def test_every_required_native_fact_absent_is_a_hold(self):
+        for key in mod.REQUIRED_CHECKS:
+            with self.subTest(required_fact=key):
+                n,a=admitted_pair()
+                a["checks"].pop(key)
+                self.assert_hold(n,a)
+
+    def test_phase_prefix_without_fresh_me_or_logout_never_passes(self):
+        for phase in ("supplementary_login","restored_group","new_password","unlocked"):
+            for fact in ("fresh_me","logout","post_logout_typed_denial"):
+                with self.subTest(phase=phase,fact=fact):
+                    n,a=admitted_pair()
+                    a["checks"].pop(phase+"_"+fact)
+                    a["checks"][phase+"_other_green_check"]="PASS"
+                    self.assert_hold(n,a)
 
     def test_cleanup_and_guest_residue_hold(self):
         for key in ("user","privilege","groups","admin_logout"):
