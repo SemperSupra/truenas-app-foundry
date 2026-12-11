@@ -39,7 +39,7 @@ class PinnedSourceTests(unittest.TestCase):
 
     def test_missing_container_details(self):
         with self.assertRaisesRegex(r0.ContractError, "APP_FIELD_ABSENT_OR_CHANGED"):
-            r0.verify_app_api(APP.replace("    container_details: list[AppContainerDetails]\n", "").encode())
+            r0.verify_app_api(APP.replace("    container_details: list[AppContainerDetails]\n", "    pass\n").encode())
 
     def test_missing_custom_app(self):
         with self.assertRaisesRegex(r0.ContractError, "APP_FIELD_ABSENT_OR_CHANGED"):
@@ -52,6 +52,11 @@ class PinnedSourceTests(unittest.TestCase):
     def test_new_digest_field_requires_review(self):
         with self.assertRaisesRegex(r0.ContractError, "NEW_DIGEST_FIELD_REQUIRES_INDEPENDENT_REVIEW"):
             r0.verify_app_api(APP.replace("    image: str", "    image: str\n    image_digest: str").encode())
+
+
+    def test_syntactically_invalid_source_denied(self):
+        with self.assertRaisesRegex(r0.ContractError, "INVALID_UPSTREAM_APP_API"):
+            r0.verify_app_api(APP.replace("class AppEntry(BaseModel):", "class AppEntry(BaseModel").encode())
 
     def test_query_source_shape(self):
         r0.verify_query(QUERY.encode())
