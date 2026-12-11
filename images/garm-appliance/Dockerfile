@@ -14,7 +14,34 @@ RUN set -eux; \
     git -C /build/garm checkout --detach FETCH_HEAD; \
     test "$(git -C /build/garm rev-parse HEAD)" = "${GARM_SHA}"
 WORKDIR /build/garm/webapp
-RUN npm ci && npm run build
+RUN <<'SH'
+set -eu
+# SvelteKit otherwise uses build time as its asset version.
+mv svelte.config.js svelte.upstream.config.js
+cat >svelte.config.js <<EOF
+import config from './svelte.upstream.config.js';
+
+export default {
+  ...config,
+  kit: {
+    ...config.kit,
+    version: { ...config.kit?.version, name: '${GARM_SHA}' },
+  },
+};
+EOF
+npm ci
+npm run build
+node --input-type=module - "$GARM_SHA" <<'JS'
+import { readFileSync } from 'node:fs';
+
+const expected = process.argv[2];
+const { version } = JSON.parse(readFileSync('build/_app/version.json', 'utf8'));
+if (version !== expected) {
+  throw new Error('Generated SvelteKit version differs from the locked GARM revision');
+}
+console.log(`Embedded GARM webapp version: ${version}`);
+JS
+SH
 
 FROM ${GO_IMAGE} AS builder
 ARG GARM_SHA
