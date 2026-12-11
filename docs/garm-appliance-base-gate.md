@@ -72,3 +72,11 @@ Those remain independent gates.
 ## Next packaging step
 
 After this baseline is pinned and privately re-intaken, the next bounded controller-image increment is to derive an appliance image from the selected GARM base while **additively** inserting an exact qualified `garm-provider-truenas` executable. Its CI must prove that all pinned upstream provider bytes remain unchanged and that the new TrueNAS provider appears only as an additional entry.
+
+## 2026-12-11 release-path independent requalification
+
+A new bounded public pull-request qualification reruns this **existing** pinned upstream GARM provider-bundle gate on GitHub-hosted Ubuntu without Agent Dispatch. This is deliberately separate from the TrueNAS Apps controller-App/TLS smoke gate, so one failure does not consume or contaminate the other evidence lane. The test fetches only the already-pinned public upstream image and inspects its actual provider executable bytes. It neither requests any private credentials nor installs or changes an appliance.
+
+The runtime digest in the original upstream base profile, a locally computed Docker image **configuration** ID, and a registry manifest/index digest are distinct identities. This baseline proof requires the expected public registry image and provider filenames/hashes; it does not prove a running physical GARM controller App or the image deployed on an operator's TrueNAS host. Any new publication must separately bind its own immutable image digest, source tuple and host HIL before release acceptance.
+
+A successful workflow is evidence for public packaging-byte preservation at its exact commit. An empty/missing provider bundle, unexpected provider removal, image-pull failure, digest drift or hash mismatch must fail the gate rather than be inferred as success from a green repository status elsewhere. Keep the public branch separate from private promotion, VM/Container qualification and capacity-two authorization.
