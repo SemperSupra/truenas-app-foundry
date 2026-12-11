@@ -23,7 +23,9 @@ def der_sha256(pem: bytes) -> str | None:
     try:
         # Keep one certificate only; ambiguous bundles do not establish which
         # certificate was selected for the GARM listener.
-        text = pem.decode("ascii")
+        text = pem.decode("ascii").strip()
+        if not text.startswith("-----BEGIN CERTIFICATE-----") or not text.endswith("-----END CERTIFICATE-----"):
+            return None
         if text.count("-----BEGIN CERTIFICATE-----") != 1 or text.count("-----END CERTIFICATE-----") != 1:
             return None
         der = ssl.PEM_cert_to_DER_cert(text)
