@@ -202,7 +202,7 @@ def receipt_gate(receipt, independent, binding):
         return "PRODUCT_UNVERIFIED"
     expected = {
         "schema": "truenas-garm-controller-f0-f5/v2",
-        "classification": "SUPPORTED",
+        "classification": "PRODUCT_SUPPORTED_MEMBRANE_REQUIRED",
         "target_version": TARGET, "expected_version": SYSTEM_VERSION,
         "foundry_commit": binding["foundry_commit"], "app_name": APP,
         "appliance": IMAGE, "controller_source": CONTROLLER, "provider_source": PROVIDER,

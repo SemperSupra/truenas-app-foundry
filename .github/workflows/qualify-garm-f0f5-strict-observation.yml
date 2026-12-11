@@ -5,6 +5,7 @@ on:
       - 'tools/rdte/vendor/truenas-kvm/scripts/garm_f0f5_strict_observation.py'
       - 'tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_strict_probe.py'
       - 'tools/rdte/test_garm_f0f5_strict_observation.py'
+      - 'tools/rdte/test_garm_f0f5_exact_mock_lifecycle.py'
       - '.github/workflows/qualify-garm-f0f5-strict-observation.yml'
 permissions:
   contents: read
@@ -48,6 +49,8 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text(json.dumps({"classification":"EXACT_CONTROL_BYTES_VERIFIED_NOT_NATIVE","archive_sha256":obs.EXPORT_ZIP_SHA256,"files":obs.CONTROL_FILES,"canonical_compose_sha256":obs.COMPOSE_SHA256,"canonical_deployment_sha256":obs.DEPLOYMENT_SHA256,"native_guest_executed":False},sort_keys=True)+"\n")
           print("EXACT_CONTROL_BYTES_VERIFIED_NOT_NATIVE")
           PY
+          GARM_TEST_EXPORT_ZIP="$RUNNER_TEMP/garm-export.zip" python3 -m unittest -v tools/rdte/test_garm_f0f5_exact_mock_lifecycle.py
+          sha256sum tools/rdte/test_garm_f0f5_exact_mock_lifecycle.py >> "$RUNNER_TEMP/garm-strict-observation/source.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: garm-strict-observation-source

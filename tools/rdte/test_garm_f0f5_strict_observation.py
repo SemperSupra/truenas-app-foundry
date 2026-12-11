@@ -180,7 +180,7 @@ class ReceiptTests(unittest.TestCase):
                       "app_name":obs.APP,"dataset":obs.DATASET,"guest_service_port":30880,
                       "control_file_sha256":obs.CONTROL_SHA256}
         self.absent={"app_absent":True,"fixture_dataset_absent":True,"fixture_mountpoint_absent":True}
-        self.r={"schema":"truenas-garm-controller-f0-f5/v2","classification":"SUPPORTED",
+        self.r={"schema":"truenas-garm-controller-f0-f5/v2","classification":"PRODUCT_SUPPORTED_MEMBRANE_REQUIRED",
                 "target_version":obs.TARGET,"expected_version":obs.SYSTEM_VERSION,
                 "foundry_commit":obs.FOUNDRY_REF,"app_name":obs.APP,"appliance":obs.IMAGE,
                 "controller_source":obs.CONTROLLER,"provider_source":obs.PROVIDER,
@@ -223,7 +223,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(obs.receipt_gate(self.r,self.r,self.binding),"INDEPENDENT_MEMBRANE_REQUIRED")
 
     def test_wrong_identity_or_legacy_schema(self):
-        for k,v in (("schema","truenas-garm-controller-f0-f5/v1"),("appliance","mutable"),
+        for k,v in (("schema","truenas-garm-controller-f0-f5/v1"),("classification","SUPPORTED"),("appliance","mutable"),
                     ("foundry_commit","c"*40),("oracleSatisfied",1),("f0_f5_complete",None),
                     ("github_credentials_present",None)):
             with self.subTest(k=k):

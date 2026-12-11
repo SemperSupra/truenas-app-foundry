@@ -587,7 +587,7 @@ def main() -> int:
             "platform_health_verified": False,
             "cleanup_status": "INDEPENDENT_MEMBRANE_REQUIRED",
         }
-        payload["classification"] = "SUPPORTED"
+        payload["classification"] = "PRODUCT_SUPPORTED_MEMBRANE_REQUIRED"
         payload["oracleSatisfied"] = True
         payload["f0_f5_complete"] = True
         payload["detail"] = (
