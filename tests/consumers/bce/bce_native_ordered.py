@@ -19,6 +19,20 @@ TOKEN = "bce-synthetic-reinstall-1"
 def run_fixture(*, call, read_graph, get, control, apply, image_receipt,
                 expected_graph, session_identity, scope):
     bce.require(scope == SCOPE, "only source fixture execution is permitted")
+
+    def phase_source(phase, baseline, observation_id):
+        result = observer.collect_phase(
+            call, read_graph, get, phase=phase, image_receipt=image_receipt,
+            expected_graph=expected_graph, session_identity=session_identity,
+            observation_id=observation_id, baseline=baseline)
+        return result, control()
+
+    return _run_ordered_fixture(phase_source=phase_source, apply=apply,
+                                image_receipt=image_receipt, expected_graph=expected_graph)
+
+
+def _run_ordered_fixture(*, phase_source, apply, image_receipt, expected_graph):
+    """Single sequence shared by fixture and native-API-shaped fixture adapters."""
     graph_sha, _ = observer.graph_expectation(expected_graph)
     registry = lifecycle.target.load_registry(bce.ROOT / ".foundry/truenas-target-tracks.json")
     configs = {g: bce.guest_fixture(image_receipt, graph_sha, g) for g in (1, 2)}
@@ -28,11 +42,7 @@ def run_fixture(*, call, read_graph, get, control, apply, image_receipt,
 
     def sample(phase):
         nonlocal baseline
-        result = observer.collect_phase(
-            call, read_graph, get, phase=phase, image_receipt=image_receipt,
-            expected_graph=expected_graph, session_identity=session_identity,
-            observation_id="bce-fixture-" + phase, baseline=baseline)
-        snapshot = control()
+        result, snapshot = phase_source(phase, baseline, "bce-fixture-" + phase)
         bce.require(isinstance(snapshot, dict), "missing generic control observation")
         state = result["state"]
         app = snapshot.get("app", {})
