@@ -1,0 +1,42 @@
+name: Export pinned public Go 1.25 toolchain
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-public-go125-toolchain.yml'
+permissions:
+  contents: read
+jobs:
+  public-toolchain:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-go125-toolchain-custody-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and verify official public compiler distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/public-go-toolchain"
+          mkdir -m 700 "$out"
+          archive=go1.25.14.linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 75000000 "https://go.dev/dl/$archive" --output "$out/$archive"
+          (cd "$out" && printf '%s  %s\n' a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712 "$archive" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          python3 - "$out" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          obj = {"schema": "public-toolchain-custody/v1", "version":"go1.25.14",
+                 "platform":"linux/amd64", "publisher":"Go project",
+                 "archive":"go1.25.14.linux-amd64.tar.gz", "sha256":"a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712",
+                 "bytes": (p/"go1.25.14.linux-amd64.tar.gz").stat().st_size,
+                 "private_source_included":False, "compiler_executed":False, "product_tested":False}
+          (p/"receipt.json").write_text(json.dumps(obj,sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Retain original public distribution
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-go125-toolchain
+          path: ${{ runner.temp }}/public-go-toolchain/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
