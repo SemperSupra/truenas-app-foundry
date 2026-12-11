@@ -1,0 +1,63 @@
+name: Export pinned public bbolt runtime dependencies
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-public-bbolt-runtime-deps.yml'
+permissions:
+  contents: read
+jobs:
+  public-modules:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-bbolt-runtime-dependencies-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and authenticate public runtime modules
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+          GOENV: "off"
+          GOWORK: "off"
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ""
+          GONOSUMDB: ""
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/public-modules"
+          export GOMODCACHE="$RUNNER_TEMP/public-module-cache"
+          mkdir -m 700 "$out"
+          cd "$RUNNER_TEMP"
+          python3 - "$out" <<'PY'
+          import json, pathlib, hashlib, shutil, subprocess, sys
+          out = pathlib.Path(sys.argv[1])
+          # Runtime imports and versions from public bbolt v1.5.0 go.mod/go.sum.
+          modules = [
+              ("golang.org/x/sync","v0.20.0","h1:e0PTpb7pjO8GAtTs2dQ6jYa5BWYlMuX047Dco/pItO4=","h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0="),
+              ("golang.org/x/sys","v0.45.0","h1:dO4czNzziLiiXplLQgBCEpCvXQ3dnkn0SdaZSYdQ+FY=","h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw="),
+          ]
+          receipts = []
+          for module, version, expected, expected_mod in modules:
+              d = json.loads(subprocess.check_output(["go","mod","download","-json",module+"@"+version],timeout=180))
+              assert d["Path"] == module and d["Version"] == version and not d.get("Error")
+              assert d["Sum"] == expected and d["GoModSum"] == expected_mod
+              files = {}
+              dest = out/module/"@v"
+              dest.mkdir(parents=True)
+              for field, suffix in (("Info",".info"),("GoMod",".mod"),("Zip",".zip")):
+                  src = pathlib.Path(d[field])
+                  assert src.is_file() and 0 < src.stat().st_size <= 16*1024*1024
+                  target = dest/(version+suffix)
+                  shutil.copyfile(src,target)
+                  files[str(target.relative_to(out))] = hashlib.sha256(target.read_bytes()).hexdigest()
+              receipts.append({"module":module,"version":version,"sum":expected,"go_mod_sum":expected_mod,"files":files})
+          (out/"receipt.json").write_text(json.dumps({"schema":"public-module-batch-custody/v1","modules":receipts,"private_source_included":False,"product_tested":False},sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Retain original authenticated module bytes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-bbolt-runtime-dependencies
+          path: ${{ runner.temp }}/public-modules/
+          if-no-files-found: error
+          retention-days: 7
