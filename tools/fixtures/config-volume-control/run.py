@@ -110,6 +110,11 @@ def case(work, image, item):
         require(bool(re.fullmatch(r"[a-f0-9]{64}",prep_id)), "missing exact helper identity")
         run("docker","wait",prep_id,timeout=90)
         prep = inspect(prep_id)
+        logs = run("docker","logs",prep_id,check=False)
+        print(json.dumps({"case":name,"helper_exit":prep["State"]["ExitCode"],
+                          "helper_log":(logs.stdout+logs.stderr)[-3000:],
+                          "helper_entrypoint":prep["Config"]["Entrypoint"],
+                          "helper_mounts":[{"target":m["Destination"],"rw":m["RW"]} for m in prep["Mounts"]]},sort_keys=True),flush=True)
         probe_id = run(*cmd,"ps","-a","-q","probe").stdout.strip()
         if fail_helper:
             require(up.returncode != 0 and prep["State"]["ExitCode"] == 17, "controlled preparation failure not witnessed")
