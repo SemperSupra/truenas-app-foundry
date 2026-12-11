@@ -1,0 +1,55 @@
+name: Export pinned public WebSocket module
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-public-websocket-module.yml'
+permissions:
+  contents: read
+jobs:
+  public-module:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-websocket-module-custody-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and authenticate public Go module
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          GOENV: "off"
+          GOWORK: "off"
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ""
+          GONOSUMDB: ""
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/public-module"
+          export GOMODCACHE="$RUNNER_TEMP/public-module-cache"
+          mkdir -m 700 "$out"
+          cd "$RUNNER_TEMP"
+          go mod download -json github.com/gorilla/websocket@v1.5.3 > "$out/download.json"
+          python3 - "$out" <<'PY'
+          import json, pathlib, hashlib, shutil, sys
+          out = pathlib.Path(sys.argv[1])
+          d = json.loads((out/"download.json").read_text())
+          assert d["Path"] == "github.com/gorilla/websocket" and d["Version"] == "v1.5.3" and not d.get("Error")
+          assert d["Sum"] == "h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg="
+          assert d["GoModSum"] == "h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE="
+          files = {}
+          for field, name in (("Info","v1.5.3.info"),("GoMod","v1.5.3.mod"),("Zip","v1.5.3.zip")):
+              src = pathlib.Path(d[field])
+              assert src.is_file() and 0 < src.stat().st_size <= 2*1024*1024
+              shutil.copyfile(src,out/name)
+              files[name] = hashlib.sha256((out/name).read_bytes()).hexdigest()
+          (out/"download.json").unlink()
+          (out/"receipt.json").write_text(json.dumps({"schema":"public-module-custody/v1","module":d["Path"],"version":d["Version"],"sum":d["Sum"],"go_mod_sum":d["GoModSum"],"files":files,"private_source_included":False,"product_tested":False},sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Retain original authenticated module bytes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-websocket-module-v1-5-3
+          path: ${{ runner.temp }}/public-module/
+          if-no-files-found: error
+          retention-days: 7
