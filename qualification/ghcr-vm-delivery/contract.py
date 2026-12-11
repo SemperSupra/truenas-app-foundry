@@ -31,6 +31,7 @@ def spec(d):
         with f:
             encrypted=f.read(m.size+1)
         need(len(encrypted)==m.size,"exact public vector length")
+        need(len(encrypted)==348160 and hashlib.sha256(encrypted).hexdigest()=="b0ca82746bb2cd0c1abd711293e2b3548e371f8311caf1284ee87be650a9c78d","exact outer fixture bytes and geometry")
     d.mkdir(parents=True,exist_ok=False)
     s={}
     for name,mb in (("config",16),("dataa",32),("datab",48)):

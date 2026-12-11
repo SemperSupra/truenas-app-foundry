@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/fixed-volume-vm-control-20261211' && github.base_ref == 'rdte/ghcr-vm-delivery-20261130' && github.run_attempt == 1
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/fixed-volume-vm-control-guard-20261211' && github.base_ref == 'rdte/fixed-volume-vm-control-20261211' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -25,6 +25,7 @@ jobs:
           bash -n qualification/ghcr-vm-delivery/build.sh
           bash -n qualification/ghcr-vm-delivery/observe.sh
           python3 -m py_compile qualification/ghcr-vm-delivery/contract.py
+          python3 qualification/ghcr-vm-delivery/test-fixed-preflight.py -v
           curl -fsSL --max-time 120 'https://raw.githubusercontent.com/mbroz/cryptsetup/3c3a8210e4927b5ce06481f91468c6ad9779b3aa/tests/tcrypt-images.tar.xz' -o "$RUNNER_TEMP/public-fixture.tar.xz"
           printf '%s  %s\n' 1ed3b775a6d93ed018299cd30877dc09144ec48791bf9e1c9c70a73ac0528a7f "$RUNNER_TEMP/public-fixture.tar.xz" | sha256sum -c -
           sudo apt-get update -qq
@@ -43,6 +44,8 @@ jobs:
           assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}==names
           spec=json.loads((root/"retained/spec.json").read_text())
           assert set(spec)=={"config","dataa","datab"}
+          assert spec["dataa"]=={"size":348160,"sha256":"b0ca82746bb2cd0c1abd711293e2b3548e371f8311caf1284ee87be650a9c78d"}
+          assert spec["dataa"]["size"] % 4096 == 0 and spec["dataa"]["size"] % 16384 != 0
           files={}
           for n in sorted(names):
               p=root/n
@@ -55,6 +58,7 @@ jobs:
           assert release["envelope"]["artifact"]["sha256"]=="sha256:"+files["v1/system.qcow2"]["sha256"]
           r={"classification":"PUBLIC_FIXED_VOLUME_VM_BUILT_NOT_ADMITTED","files":files,
              "source_sha":release["source_sha"],"materialization_identity":release["materialization_identity"],
+             "native_geometry_candidate":{"dataa":{"volsize":348160,"volblocksize":"4K","native_verified":False}},
              "native_executed":False,"read_only_effect_verified":False,"native_launch_authorized":False,
              "product_acceptance_inferred":False}
           (root/"build-receipt.json").write_text(json.dumps(r,sort_keys=True,indent=2)+"\n")

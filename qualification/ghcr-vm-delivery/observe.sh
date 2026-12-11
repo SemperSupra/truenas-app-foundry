@@ -25,9 +25,16 @@ virt=$(systemd-detect-virt)
 [[ "$virt" == kvm || "$virt" == qemu ]]
 [[ "$nonce" =~ ^fdy[0-9]+\.[0-9]+$ && "$v" =~ ^0\.0\.1-rdte\.[0-9]+\.[0-9]+$ && "$boot" =~ ^[0-9a-f-]{36}$ ]]
 [[ "$v" == "0.0.1-rdte.${nonce#fdy}" ]]
-[[ -z "$(swapon --show --noheadings)" ]]
-! systemctl is-active --quiet smbd.service
-! command -v veracrypt >/dev/null
+check_nonserving() {
+    local swap_state smb_state
+    swap_state=$(swapon --show --noheadings) || return 1
+    [[ -z "$swap_state" ]] || return 1
+    smb_state=$(systemctl show --property=ActiveState --value smbd.service) || return 1
+    [[ "$smb_state" == inactive ]] || return 1
+    if command -v veracrypt >/dev/null; then return 1; fi
+    return 0
+}
+check_nonserving
 test ! -e "/dev/mapper/$mapper" && test ! -L "/dev/mapper/$mapper"
 declare -A devices sizes digests
 phase=retained-enrollment
