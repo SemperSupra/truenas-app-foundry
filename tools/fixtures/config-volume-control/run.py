@@ -15,12 +15,17 @@ HERE = Path(__file__).resolve().parent
 HELPER = "ixsystems/container-utils@sha256:46eba20714c1cc6784f60e245c32c33a2d9f616e47d804694a9854248c89a992"
 UID = 65532
 MARKER = b"public-volume-fixture\n"
+# Directory ownership is an independent prerequisite for populated volumes.
+# The pinned helper deliberately skips nonempty paths even when ownership is wrong.
+# Empty initialization is tested separately; it must not imply file provisioning.
 CASES = (
-    ("owned_read_only", UID, 0o400, True, False, "PASS"),
-    ("foreign_file_owner", 0, 0o400, True, False, "FILE_METADATA"),
-    ("wrong_file_mode", UID, 0o440, True, False, "FILE_METADATA"),
-    ("writable_mount", UID, 0o400, False, False, "MOUNT_WRITABLE"),
-    ("failed_preparation", UID, 0o400, True, True, "NOT_STARTED"),
+    ("owned_read_only", UID, UID, 0o400, True, False, "PASS"),
+    ("populated_wrong_directory", 0, UID, 0o400, True, False, "DIRECTORY_METADATA"),
+    ("foreign_file_owner", UID, 0, 0o400, True, False, "FILE_METADATA"),
+    ("wrong_file_mode", UID, UID, 0o440, True, False, "FILE_METADATA"),
+    ("writable_mount", UID, UID, 0o400, False, False, "MOUNT_WRITABLE"),
+    ("empty_directory", 0, None, 0o400, True, False, "FILE_METADATA"),
+    ("failed_preparation", UID, UID, 0o400, True, True, "NOT_STARTED"),
 )
 ACTION = {
     "read_only": False, "mount_path": "/mnt/permission/config",
@@ -72,16 +77,19 @@ def expected_stat(path, expected):
     require(value == expected, "owned fixture stat mismatch")
 
 def case(work, image, item):
-    name, file_uid, mode, readonly, fail_helper, expected = item
+    name, directory_uid, file_uid, mode, readonly, fail_helper, expected = item
     root = work / name
     root.mkdir(mode=0o700)
     config = root / "config"
     config.mkdir(mode=0o755)
     marker = config / "marker.txt"
-    marker.write_bytes(MARKER)
-    marker.chmod(mode)
-    run("sudo","-n","chown",f"{file_uid}:{UID}",str(marker))
-    run("sudo","-n","chown","0:0",str(config))
+    if file_uid is not None:
+        marker.write_bytes(MARKER)
+        marker.chmod(mode)
+        run("sudo","-n","chown",f"{file_uid}:{UID}",str(marker))
+    directory_mode = "700" if directory_uid == UID else "755"
+    run("sudo","-n","chown",f"{directory_uid}:{directory_uid}",str(config))
+    run("sudo","-n","chmod",directory_mode,str(config))
     actions = root / "actions.json"
     write_json(actions,[ACTION])
     actions.chmod(0o644)
@@ -145,13 +153,18 @@ def case(work, image, item):
             observed = report["status"]
             print(json.dumps({"case":name,"probe_result":report,"exit_code":pr["State"]["ExitCode"],
                               "directory_stat":run("sudo","-n","stat","-c","%u:%g:%a",str(config)).stdout.strip(),
-                              "file_stat":run("sudo","-n","stat","-c","%u:%g:%a",str(marker)).stdout.strip()},sort_keys=True),flush=True)
+                              "file_stat":run("sudo","-n","stat","-c","%u:%g:%a",str(marker)).stdout.strip() if file_uid is not None else "ABSENT"},sort_keys=True),flush=True)
             require(report["uid"] == UID and report["gid"] == UID and 568 in report["groups"]
                     and set(report["groups"]) <= {568,UID}, "observed execution identity")
             require(pr["State"]["ExitCode"] == (0 if expected == "PASS" else 2), "probe exit disposition")
-            expected_stat(config,f"{UID}:{UID}:700")
-            expected_stat(marker,f"{file_uid}:{UID}:{mode:o}")
-            require(run("sudo","-n","sha256sum",str(marker)).stdout.split()[0] == hashlib.sha256(MARKER).hexdigest(), "fixture changed")
+            if file_uid is None:
+                expected_stat(config,f"{UID}:{UID}:700")
+                require(run("sudo","-n","test","!","-e",str(marker),check=False).returncode == 0,"empty fixture unexpectedly populated")
+            else:
+                require("Path is not empty, no changes will be applied" in logs.stdout+logs.stderr,"expected nonempty skip not witnessed")
+                expected_stat(config,f"{directory_uid}:{directory_uid}:{directory_mode}")
+                expected_stat(marker,f"{file_uid}:{UID}:{mode:o}")
+                require(run("sudo","-n","sha256sum",str(marker)).stdout.split()[0] == hashlib.sha256(MARKER).hexdigest(), "fixture changed")
             require(run("sudo","-n","test","!","-e",str(config/".readonly-check"),check=False).returncode == 0,"write residue")
         require(observed == expected, f"unexpected case verdict {name}: {observed}")
     finally:
@@ -203,6 +216,8 @@ def main():
                    "fixture":{"uid":UID,"gid":UID,"supplementary_groups":[568],"directory_mode":"0700",
                    "file_mode":"0400","marker_sha256":hashlib.sha256(MARKER).hexdigest(),"permission_action":ACTION},
                    "proposed_capsule_budget":{"cpus":3,"memory_mib":1536,"minutes":10},
+                   "required_cases":[{"case":c[0],"expected":c[-1]} for c in CASES],
+                   "populated_directory_requires_independent_custody":True,
                    "native_provider":None,"native_target_qualified":False}
         write_json(out/"control.json",control)
         receipt["classification"]="PUBLIC_DOCKER_CONTROL_PASS"
