@@ -5,6 +5,7 @@ on:
     paths:
       - 'candidates/garm-controller-app/**'
       - 'tools/validate_garm_controller_app.py'
+      - 'tools/garm_webui_browser.*'
       - 'tests/test_garm_controller_webui.py'
       - '.github/workflows/qualify-garm-controller-app.yml'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - 'candidates/garm-controller-app/**'
       - 'tools/validate_garm_controller_app.py'
+      - 'tools/garm_webui_browser.*'
       - 'tests/test_garm_controller_webui.py'
       - '.github/workflows/qualify-garm-controller-app.yml'
   workflow_dispatch:
@@ -126,15 +128,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          browser_image="$(python3 -B -c 'from tools.garm_webui_browser import BROWSER_IMAGE; print(BROWSER_IMAGE)')"
+          docker pull "$browser_image"
           # Run the host-side harness as root so its bind-mounted scratch directories
           # model a root-owned TrueNAS ixVolume. The containers themselves still run
           # with the rendered UID/GID, cap_drop: ALL, and no-new-privileges.
           sudo -n python3 tools/validate_garm_controller_app.py \
             --public-pull "$PUBLIC_PULL" \
-            --evidence garm-controller-app-evidence.json
+            --evidence garm-controller-app-evidence.json \
+            --browser-evidence garm-webui-browser-evidence.json
+
+      - name: Retain the sanitized browser and retirement receipt
+        if: always() && hashFiles('garm-webui-browser-evidence.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: garm-rendered-webui-${{ github.run_attempt }}
+          path: garm-webui-browser-evidence.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Capture controller startup diagnostics on qualification failure
-        if: failure()
+        if: failure() && hashFiles('garm-webui-browser-evidence.json') == ''
         env:
           IMAGE: ${{ steps.appliance.outputs.image }}
         shell: bash

@@ -420,7 +420,8 @@ def require_webui_bootstrap(name: str) -> None:
             raise ValidationError("GARM WebUI bootstrap module returned HTML")
 
 
-def controller_smoke(image: str, user: str, root: Path) -> None:
+def controller_smoke(image: str, user: str, root: Path, controller_source: str,
+                     browser_evidence: Path | None) -> None:
     state = root / "controller-state"
     state.mkdir()
     cert = root / "tls.crt"
@@ -479,8 +480,9 @@ db_file = "/etc/garm/garm.db"
         encoding="utf-8",
     )
     name = f"foundry-garm-smoke-{os.getpid()}"
+    controller_id = None
     try:
-        run(
+        started = run(
             [
                 "docker",
                 "run",
@@ -504,8 +506,10 @@ db_file = "/etc/garm/garm.db"
                 image,
             ]
         )
+        controller_id = started.stdout.strip()
         deadline = time.time() + 45
         last = ""
+        ready = False
         while time.time() < deadline:
             status = run(
                 ["docker", "inspect", "-f", "{{.State.Status}}", name], check=False
@@ -531,18 +535,36 @@ db_file = "/etc/garm/garm.db"
             )
             if probe.returncode == 0:
                 require_webui_bootstrap(name)
-                return
+                ready = True
+                break
             last = (probe.stderr or probe.stdout or "")[-1000:]
             time.sleep(2)
-        logs = run(["docker", "logs", "--tail", "80", name], check=False)
-        raise ValidationError(
-            f"controller HTTPS /ui/ smoke probe did not become ready: {last}\n{logs.stdout[-4000:]}"
-        )
+        if not ready:
+            logs = run(["docker", "logs", "--tail", "80", name], check=False)
+            raise ValidationError(
+                f"controller HTTPS /ui/ smoke probe did not become ready: {last}\n{logs.stdout[-4000:]}"
+            )
+        if browser_evidence:
+            from garm_webui_browser import observe_controller
+
+            browser = observe_controller(name, controller_source)
     finally:
-        run(["docker", "rm", "-f", name], check=False)
+        removal = run(["docker", "rm", "-f", controller_id if browser_evidence and controller_id else name], check=False)
+        if browser_evidence and controller_id:
+            from garm_webui_browser import container_absent
+
+            if not container_absent(controller_id):
+                raise ValidationError("Owned GARM controller remains after cleanup")
+    if browser_evidence:
+        browser["controller_container_absent"] = True
+        browser["controller_container_remove_exit"] = removal.returncode
+        browser["appliance"] = image
+        browser_evidence.write_text(json.dumps(browser, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if browser["classification"] != "RENDERED_FIRST_RUN_OBSERVED":
+            raise ValidationError("Rendered WebUI initialization state conflicts with the backend guard")
 
 
-def validate(public_pull: bool) -> dict[str, Any]:
+def validate(public_pull: bool, browser_evidence: Path | None = None) -> dict[str, Any]:
     for tool in ("git", "docker", "python3", "openssl"):
         if not shutil.which(tool):
             raise ValidationError(f"required tool missing: {tool}")
@@ -555,7 +577,7 @@ def validate(public_pull: bool) -> dict[str, Any]:
         compose = render_candidate(checkout, app_dir)
         image, seed_script, seed_user, controller_user = assert_render(compose, manifest)
         seed_behavior(image, seed_script, seed_user, root)
-        controller_smoke(image, controller_user, root)
+        controller_smoke(image, controller_user, root, manifest["appliance"]["controller_source"], browser_evidence)
         canonical = json.dumps(compose, sort_keys=True, separators=(",", ":")).encode()
         return {
             "result": "PASS",
@@ -598,16 +620,17 @@ def validate(public_pull: bool) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--browser-evidence", type=Path)
     parser.add_argument("--public-pull", choices=("true", "false"), default="false")
     args = parser.parse_args()
     try:
-        evidence = validate(args.public_pull == "true")
+        evidence = validate(args.public_pull == "true", args.browser_evidence)
         payload = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
         if args.evidence:
             args.evidence.write_text(payload, encoding="utf-8")
         print(payload, end="")
         return 0
-    except (ValidationError, OSError) as exc:
+    except (ValidationError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
