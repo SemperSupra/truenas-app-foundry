@@ -13,16 +13,23 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 ITEMS = ({"id": "fixture-1", "title": "Sample Atlas"},
          {"id": "fixture-2", "title": "Sample Orchard"})
-PAGE = b'''<!doctype html><html lang="en"><meta charset="utf-8"><title>Fixture portal</title>
+PAGE = b'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fixture portal</title>
+<style>body{font:1rem system-ui;max-width:48rem;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f7f8fa}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}label{display:grid;gap:.3rem;flex:1;min-width:0}input,button{font:inherit;padding:.65rem;border:1px solid #536274;border-radius:.35rem}input{min-width:0}button{background:#223c55;color:white}li{padding:.75rem;background:white;border:1px solid #c9d1db;margin:.5rem 0;border-radius:.35rem}ul{list-style:none;padding:0}#status{min-height:1.5em}button:focus-visible,input:focus-visible{outline:3px solid #1770b5;outline-offset:2px}</style>
 <h1>Fixture portal</h1><form id="form"><label>Search <input id="q" name="q" maxlength="80"></label><button>Search</button></form>
-<p id="status" role="status">Ready</p><ul id="results"></ul>
+<p id="status" role="status" data-state="ready">Ready</p><ul id="results"></ul>
 <script>
 const q=document.querySelector('#q'), status=document.querySelector('#status'), results=document.querySelector('#results');
-async function search(){results.replaceChildren();status.textContent='Searching';try{
-const r=await fetch('/api/search?'+new URLSearchParams({q:q.value}));const d=await r.json();if(!r.ok)throw Error('Request rejected');
+let generation=0;
+async function search(){const current=++generation;const query=q.value;
+results.replaceChildren();status.textContent='Searching';status.dataset.state='searching';delete status.dataset.instance;
+try{
+const r=await fetch('/api/search?'+new URLSearchParams({q:query}));const d=await r.json();
+if(current!==generation)return;
+if(!r.ok)throw Error('Request rejected');
 for(const item of d.items){const li=document.createElement('li');li.dataset.itemId=item.id;li.textContent=item.title;results.append(li);}
-status.textContent=d.items.length+' results';status.dataset.instance=d.instance;
-}catch(e){status.textContent='Search failed';}}
+status.textContent=d.items.length===0?'No matching results':d.items.length+' results';
+status.dataset.state=d.items.length===0?'empty':'success';status.dataset.instance=d.instance;
+}catch(e){if(current!==generation)return;status.textContent='Search failed';status.dataset.state='error';}}
 document.querySelector('#form').addEventListener('submit',e=>{e.preventDefault();search();});
 const initial=new URLSearchParams(location.search).get('q');if(initial!==null){q.value=initial;search();}
 </script></html>'''
