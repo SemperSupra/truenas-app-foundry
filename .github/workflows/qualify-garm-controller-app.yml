@@ -5,12 +5,14 @@ on:
     paths:
       - 'candidates/garm-controller-app/**'
       - 'tools/validate_garm_controller_app.py'
+      - 'tests/test_garm_controller_webui.py'
       - '.github/workflows/qualify-garm-controller-app.yml'
   push:
     branches: [main]
     paths:
       - 'candidates/garm-controller-app/**'
       - 'tools/validate_garm_controller_app.py'
+      - 'tests/test_garm_controller_webui.py'
       - '.github/workflows/qualify-garm-controller-app.yml'
   workflow_dispatch:
 
@@ -42,6 +44,9 @@ jobs:
           git --version
           openssl version
           sudo -n true
+
+      - name: Check GARM WebUI bootstrap response controls
+        run: python3 -m unittest discover -s tests -p test_garm_controller_webui.py
 
       - name: Verify fixed source-schema boundaries
         shell: bash
