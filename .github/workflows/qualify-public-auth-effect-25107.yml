@@ -3,6 +3,13 @@ on:
   push:
     branches:
       - rdte/hlib-public-auth-platform-r78-20261211
+    paths:
+      - '.github/workflows/qualify-public-auth-effect-25107.yml'
+      - 'tools/rdte/fixtures/public-auth-effect/*.go'
+      - 'tools/rdte/fixtures/public-auth-effect/*.py'
+      - 'tools/rdte/fixtures/public-auth-effect/go.mod'
+      - 'tools/rdte/fixtures/public-causal-witness/*.go'
+      - 'tools/rdte/fixtures/public-causal-witness/go.mod'
 
 permissions:
   contents: read

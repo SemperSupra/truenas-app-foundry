@@ -23,6 +23,23 @@ The public GitHub Actions workflow runs:
    the public platform boundary, not a private product, broker binary,
    deployment, catalog, or credential provider.
 
+The stock TrueNAS 25.10.7 guest is **explicit opt-in only**: the exact
+head commit message must contain `[native-t2]`. Ordinary source, test,
+README and workflow changes never authorize an additional guest run.
+The source workflow also restricts push triggers to test and workflow
+files, reducing redundant runs. The GHA workflow itself is public and
+uses no private hosted runner minutes.
+
+The first live public T2 execution passed all four asserted native platform
+oracles and verified owned state removal, but its artifact upload path
+was incorrectly set to `/tmp` instead of `runner.temp`. This was a
+reporting defect, **not** evidence of product acceptance. A later source
+change corrected artifact paths. Several intermediate code commits
+queued duplicate T2 jobs before the explicit opt-in gate was added;
+the existing concurrency group canceled most pending jobs, but
+one extra vendor guest run started. Future duplicates are prevented
+by explicit opt-in and a checked regression test.
+
 The heavyweight guest uses the existing Foundry exclusive
 `foundry-native-truenas-heavyweight` concurrency group. Each job has a
 separate terminal status and nonsecret run artifact. The tests run directly

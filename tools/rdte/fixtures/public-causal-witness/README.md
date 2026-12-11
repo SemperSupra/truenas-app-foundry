@@ -43,3 +43,12 @@ no-late-effect witnessing, use-without-reveal, real TrueNAS identity and
 Foundry deployment remain separate private acceptance gates. Do not
 derive production readiness, a runtime endpoint or real cryptographic
 trust from this public model.
+
+## Repeated-run control
+
+The separate Go-witness job runs on public source changes and the
+workflow's explicit path filter, without starting a TrueNAS guest.
+A native guest is gated by a deliberately authored `[native-t2]`
+commit marker; no default successful Go/provider/evidence outcome may
+implicitly schedule native HIL. The test/fixture signing key is public
+and cannot serve as a real provider attestation root.
