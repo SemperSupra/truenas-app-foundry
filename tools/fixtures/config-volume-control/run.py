@@ -53,6 +53,16 @@ def inspect(cid):
     require(len(rows) == 1 and rows[0]["Id"] == cid, "inspect identity mismatch")
     return rows[0]
 
+def cap_names(values):
+    # Docker Engine may return capability names with the explicit CAP_ prefix.
+    # This is representation normalization, never a broader allowed set.
+    if not isinstance(values, list):
+        return None
+    names = [v.removeprefix("CAP_") for v in values if isinstance(v,str)]
+    if len(names) != len(values) or len(set(names)) != len(names):
+        return None
+    return set(names)
+
 def mount(path, dest, ro):
     return {"type":"bind","source":str(path),"target":dest,"read_only":ro,
             "bind":{"create_host_path":False,"propagation":"rprivate"}}
@@ -114,12 +124,14 @@ def case(work, image, item):
             run("docker","wait",probe_id,timeout=90)
             pr = inspect(probe_id)
             ph = prep["HostConfig"]
+            print(json.dumps({"case":name,"helper_observed":{k:ph.get(k) for k in ("Privileged","NetworkMode","CapDrop","CapAdd")}},sort_keys=True),flush=True)
             require(ph["Privileged"] is False and ph["NetworkMode"] == "none"
-                    and ph["CapDrop"] == ["ALL"] and set(ph["CapAdd"]) == {"CHOWN","FOWNER","DAC_OVERRIDE"}, "helper scope")
+                    and cap_names(ph["CapDrop"]) == {"ALL"} and cap_names(ph["CapAdd"]) == {"CHOWN","FOWNER","DAC_OVERRIDE"}, "helper scope")
             require(prep["State"]["FinishedAt"] <= pr["State"]["StartedAt"], "preparation order")
             hc = pr["HostConfig"]
             require(hc["Privileged"] is False and hc["NetworkMode"] == "none" and hc["ReadonlyRootfs"] is True, "probe isolation")
-            require(hc["CapDrop"] == ["ALL"] and not hc.get("CapAdd") and hc.get("GroupAdd") == ["568"], "probe groups/caps")
+            print(json.dumps({"case":name,"probe_observed":{k:hc.get(k) for k in ("Privileged","NetworkMode","CapDrop","CapAdd","GroupAdd","ReadonlyRootfs","SecurityOpt")}},sort_keys=True),flush=True)
+            require(cap_names(hc["CapDrop"]) == {"ALL"} and not hc.get("CapAdd") and hc.get("GroupAdd") == ["568"], "probe groups/caps")
             require(pr["Config"]["User"] == f"{UID}:{UID}" and "no-new-privileges:true" in hc["SecurityOpt"], "probe identity/security")
             mounts = pr["Mounts"]
             require(len(mounts) == 1 and mounts[0]["Destination"] == "/config" and mounts[0]["Source"] == str(config)
