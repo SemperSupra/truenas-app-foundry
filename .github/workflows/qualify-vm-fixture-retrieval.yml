@@ -1,0 +1,42 @@
+name: Public VM fixture retrieval (no boot)
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - 'qualification/vm-fixture-retrieval/**'
+      - '.github/workflows/qualify-vm-fixture-retrieval.yml'
+permissions:
+  contents: read
+  packages: read
+jobs:
+  retrieve:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/vm-fixture-retrieval-20261211' && github.base_ref == 'rdte/native-vm-storage-substrate-20261130' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5a91bac3795813f5b73ae1282e99cb31c791c8fb
+          path: .rdte-ghcr-producer
+          persist-credentials: false
+      - name: Verify exact source and retrieve one public fixture by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          bash -n qualification/vm-fixture-retrieval/verify.sh
+          bash qualification/vm-fixture-retrieval/verify.sh "$PWD/.rdte-ghcr-producer" "$RUNNER_TEMP/vm-fixture-retrieval.json"
+      - name: Retain minimized retrieval receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm-fixture-retrieval-receipt
+          path: ${{ runner.temp }}/vm-fixture-retrieval.json
+          if-no-files-found: warn
+          retention-days: 7
