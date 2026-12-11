@@ -1,0 +1,177 @@
+"""Conservative source-only observation contract for the disposable GARM oracle.
+
+Wire fields are pinned to the legacy DDP server of TrueNAS 25.04.2.6.
+Never serialize server-supplied exception reasons, traces, or extra fields.
+"""
+import errno
+import re
+
+TARGET = "25.04.2.6"
+SYSTEM_VERSION = "TrueNAS-25.04.2.6"
+MIDDLEWARE = "244b717370fe35fb9eefc3096acfbc25f12b57b6"
+PROFILE = ".foundry/truenas-compatibility/25.04.2.6-materialization.json"
+PROFILE_BLOB = "631467044411c96a0fe6d361688b99a794f07c80"
+APP = "rdte-t6-garm"
+DATASET = "rdtepool/garm-t6"
+ROOT = "/mnt/rdtepool/garm-t6"
+IMAGE = "ghcr.io/sempersupra/garm-appliance@sha256:422d1e14ca7477dc043d0e40d2bdf3bddde8041eadee88d8fa7526632d74ae95"
+CONTROLLER = "59eeda11e81eb6247c75751521dec7a61db17f4b"
+PROVIDER = "9b42592fdf9b1d9b9b9a4f153805b0dfea5bbb90"
+MUTATING_METHODS = frozenset({
+    "app.create", "app.update", "app.redeploy", "app.start", "app.stop",
+    "app.delete", "pool.dataset.create", "pool.dataset.delete", "filesystem.mkdir",
+})
+
+
+class ObservationError(RuntimeError):
+    """Constant-code exception, with no native error payload."""
+
+
+class RemoteError(ObservationError):
+    def __init__(self, method, code, name):
+        super().__init__("REMOTE_METHOD_ERROR")
+        self.method, self.code, self.name = method, code, name
+
+
+def decode_reply(message, request_id, method):
+    if (type(message) is not dict or message.get("msg") != "result"
+            or message.get("id") != request_id
+            or ("result" in message) == ("error" in message)):
+        raise ObservationError("MALFORMED_DDP_REPLY")
+    if "error" in message:
+        error = message["error"]
+        if (type(error) is not dict or type(error.get("error")) is not int
+                or type(error.get("errname")) is not str):
+            raise ObservationError("MALFORMED_DDP_ERROR")
+        raise RemoteError(method, error["error"], error["errname"])
+    return message["result"]
+
+
+def exact_optional(values, identity):
+    if type(values) is not list:
+        raise ObservationError("MALFORMED_QUERY")
+    if not values:
+        return None
+    if len(values) != 1 or type(values[0]) is not dict or values[0].get("id") != identity:
+        raise ObservationError("QUERY_IDENTITY_OR_CARDINALITY")
+    return values[0]
+
+
+def confirmed_mount_absent(call):
+    try:
+        result = call("filesystem.stat", [ROOT])
+    except RemoteError as error:
+        if (error.method == "filesystem.stat" and error.code == errno.ENOENT
+                and error.name == "ENOENT"):
+            return True
+        raise ObservationError("MOUNT_ABSENCE_UNVERIFIED") from None
+    if type(result) is not dict:
+        raise ObservationError("MALFORMED_STAT")
+    return False
+
+
+def namespace_observation(call):
+    """Three separate readbacks; never infer absence from an acknowledgement."""
+    app = exact_optional(call("app.query", [[["id", "=", APP]]]), APP)
+    dataset = exact_optional(call("pool.dataset.query", [[["id", "=", DATASET]]]), DATASET)
+    return {
+        "app_absent": app is None,
+        "fixture_dataset_absent": dataset is None,
+        "fixture_mountpoint_absent": confirmed_mount_absent(call),
+    }
+
+
+def all_absent(witness):
+    return type(witness) is dict and set(witness) == {
+        "app_absent", "fixture_dataset_absent", "fixture_mountpoint_absent",
+    } and all(v is True for v in witness.values())
+
+
+def failure_cleanup(attempted):
+    # A lost response, nonterminal job or malformed read is NOT a clean failure.
+    # No automatic destructive retry; exclusive disposable guest owner reconciles.
+    return {
+        "mutation_attempted": attempted is True,
+        "owned_namespace_absent": False,
+        "zero_residue": False,
+        "cleanup_status": "RECONCILIATION_REQUIRED" if attempted is True else "UNVERIFIED",
+        "automatic_retry_allowed": False,
+        "platform_health_verified": False,
+    }
+
+
+def exact_target(args):
+    return (
+        args.host == "127.0.0.1" and args.target_version == TARGET
+        and args.expected_system_version == SYSTEM_VERSION
+        and args.expected_middleware_commit == MIDDLEWARE
+        and args.expected_profile_path == PROFILE
+        and args.expected_profile_blob == PROFILE_BLOB
+        and re.fullmatch(r"[0-9a-f]{40}", args.foundry_commit) is not None
+    )
+
+
+def receipt_gate(receipt, independent, binding):
+    """Non-actuating contract; no source authentication or admission by this function.
+
+    The caller must acquire the independent observations in a separately trusted
+    session membrane. Mere booleans in a provider receipt cannot satisfy it.
+    """
+    required_binding = {
+        "session_id", "capsule_id", "foundry_commit", "manifest_sha256",
+        "target_version", "appliance", "app_name", "dataset", "guest_service_port",
+    }
+    if type(binding) is not dict or set(binding) != required_binding:
+        return "IDENTITY_UNVERIFIED"
+    if (binding["target_version"] != TARGET or binding["appliance"] != IMAGE
+            or binding["app_name"] != APP or binding["dataset"] != DATASET
+            or type(binding["guest_service_port"]) is not int or binding["guest_service_port"] != 30880
+            or any(type(binding[k]) is not str or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", binding[k])
+                   for k in ("session_id", "capsule_id"))
+            or type(binding["foundry_commit"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{40}", binding["foundry_commit"])
+            or type(binding["manifest_sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", binding["manifest_sha256"])):
+        return "IDENTITY_UNVERIFIED"
+    if type(receipt) is not dict:
+        return "PRODUCT_UNVERIFIED"
+    expected = {
+        "schema": "truenas-garm-controller-f0-f5/v2",
+        "classification": "SUPPORTED",
+        "target_version": TARGET, "expected_version": SYSTEM_VERSION,
+        "foundry_commit": binding["foundry_commit"], "app_name": APP,
+        "appliance": IMAGE, "controller_source": CONTROLLER, "provider_source": PROVIDER,
+    }
+    if any(receipt.get(k) != v for k, v in expected.items()):
+        return "PRODUCT_UNVERIFIED"
+    if any(receipt.get(k) is not True for k in ("oracleSatisfied", "f0_f5_complete")):
+        return "PRODUCT_UNVERIFIED"
+    if any(receipt.get(k) is not False for k in ("github_credentials_present",
+            "github_jit_registration_exercised", "physical_truenas_mutation",
+            "capacity_promotion", "secret_values_recorded")):
+        return "PRODUCT_UNVERIFIED"
+    f0 = receipt.get("f0")
+    if type(f0) is not dict or any(f0.get(k) != v for k, v in {
+        "system_version": SYSTEM_VERSION, "middleware_commit": MIDDLEWARE,
+        "profile_path": PROFILE, "profile_git_blob_sha": PROFILE_BLOB,
+        "foundry_ref": binding["foundry_commit"], "appliance": IMAGE,
+    }.items()) or f0.get("required_methods_present") is not True:
+        return "PRODUCT_UNVERIFIED"
+    if not all(type(receipt.get("f" + str(i))) is dict for i in range(1, 6)):
+        return "PRODUCT_UNVERIFIED"
+    cleanup = receipt.get("cleanup")
+    if (type(cleanup) is not dict or cleanup.get("owned_namespace_absent") is not True
+            or cleanup.get("platform_health_verified") is not False
+            or cleanup.get("zero_residue") is not False
+            or not all_absent(cleanup.get("namespace_readback"))):
+        return "CLEANUP_UNVERIFIED"
+    if type(independent) is not dict or independent.get("binding") != binding:
+        return "INDEPENDENT_MEMBRANE_REQUIRED"
+    if (not all_absent(independent.get("namespace_readback"))
+            or any(independent.get(k) is not True for k in (
+                "no_inflight_jobs", "namespace_exclusive", "resource_guardrail_satisfied",
+                "platform_healthy", "zero_unintended_residue"))
+            or independent.get("source") != "independent-session-membrane"):
+        return "INDEPENDENT_MEMBRANE_REQUIRED"
+    # This still requires the separate source-custody and coordinator review.
+    return "CONSISTENT_READS_NOT_ADMISSION"

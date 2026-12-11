@@ -1,0 +1,32 @@
+name: Qualify GARM F0-F5 strict observation source
+on:
+  pull_request:
+    paths:
+      - 'tools/rdte/vendor/truenas-kvm/scripts/garm_f0f5_strict_observation.py'
+      - 'tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_strict_probe.py'
+      - 'tools/rdte/test_garm_f0f5_strict_observation.py'
+      - '.github/workflows/qualify-garm-f0f5-strict-observation.yml'
+permissions:
+  contents: read
+jobs:
+  source-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test strict observation, mock lost acknowledgements and independent receipt contract
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/vendor/truenas-kvm/scripts/garm_f0f5_strict_observation.py tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_strict_probe.py
+          python3 -m unittest -v tools/rdte/test_garm_f0f5_strict_observation.py tools/rdte/test_garm_public_f0f5_probe.py
+          mkdir -p "$RUNNER_TEMP/garm-strict-observation"
+          sha256sum tools/rdte/vendor/truenas-kvm/scripts/garm_f0f5_strict_observation.py tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_strict_probe.py tools/rdte/test_garm_f0f5_strict_observation.py > "$RUNNER_TEMP/garm-strict-observation/source.sha256"
+          printf '%s\n' '{"classification":"MOCKED_SOURCE_QUALIFICATION_ONLY","native_guest_executed":false,"shared_provider_registered":false,"release_authority":false}' > "$RUNNER_TEMP/garm-strict-observation/receipt.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: garm-strict-observation-source
+          path: ${{ runner.temp }}/garm-strict-observation/
+          if-no-files-found: error
+          retention-days: 7
