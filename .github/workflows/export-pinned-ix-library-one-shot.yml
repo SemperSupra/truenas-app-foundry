@@ -1,0 +1,49 @@
+name: Export pinned public iX source library
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-pinned-ix-library-one-shot.yml'
+permissions:
+  contents: read
+jobs:
+  public-library:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/pinned-ix-library-custody-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: truenas/apps
+          ref: 532236882212e8c5e51d5b49cfe2c6ce3dd5675e
+          persist-credentials: false
+          path: upstream
+          sparse-checkout: |
+            ix-dev/community/ntfy
+            .github/scripts
+            LICENSE
+      - name: Bind and export only public vendor source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          test "$(git rev-parse HEAD)" = 532236882212e8c5e51d5b49cfe2c6ce3dd5675e
+          lib=ix-dev/community/ntfy/templates/library/base_v2_3_4
+          test "$(git cat-file -t HEAD:"$lib")" = tree
+          grep -Fx 'lib_version: 2.3.4' ix-dev/community/ntfy/app.yaml
+          grep -Fx 'lib_version_hash: 2e3a8847308fb2eb0da046018f287c73822c094b5950a10377c3235794ff1242' ix-dev/community/ntfy/app.yaml
+          out="$RUNNER_TEMP/public-ix-source"
+          mkdir -m 700 "$out"
+          git archive --format=tar.gz --prefix=vendor/ HEAD LICENSE .github/scripts/ci.py ix-dev/community/ntfy > "$out/public-vendor-source.tar.gz"
+          git ls-tree -r HEAD -- LICENSE .github/scripts/ci.py ix-dev/community/ntfy > "$out/git-tree.txt"
+          git rev-parse HEAD > "$out/upstream-commit.txt"
+          git rev-parse HEAD:"$lib" > "$out/library-tree.txt"
+          (cd "$out" && sha256sum public-vendor-source.tar.gz git-tree.txt upstream-commit.txt library-tree.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Retain public vendor source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pinned-public-ix-library-2-3-4
+          path: ${{ runner.temp }}/public-ix-source/
+          if-no-files-found: error
+          retention-days: 7
