@@ -1,0 +1,70 @@
+name: Public GARM R0 TLS parity native loopback qualification
+
+on:
+  pull_request:
+    paths:
+      - 'tools/rdte/garm_tls_public_parity.py'
+      - 'tools/rdte/test_garm_tls_public_parity.py'
+      - '.github/workflows/qualify-garm-tls-parity-public.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-garm-tls-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loopback-tls-parity:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: GARM R0 loopback TLS ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - name: Checkout exact public PR without persisted token
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Test real loopback TLS chain and selected/App/served leaf parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/garm_tls_public_parity.py tools/rdte/test_garm_tls_public_parity.py
+          openssl version
+          python3 -m unittest -v tools/rdte/test_garm_tls_public_parity.py
+
+      - name: Retain minimized source and public-only verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/public-tls-receipt"
+          sha256sum tools/rdte/garm_tls_public_parity.py tools/rdte/test_garm_tls_public_parity.py > "$RUNNER_TEMP/public-tls-receipt/source.sha256"
+          python3 - <<'PY' > "$RUNNER_TEMP/public-tls-receipt/verdict.json"
+          import json, os
+          print(json.dumps({
+              'schema':'public-garm-tls-parity/v1',
+              'classification':'HOSTED_TRUSTED_LOOPBACK_PARITY_TESTS_PASS_NOT_TRUENAS',
+              'runner_arch':os.environ.get('RUNNER_ARCH'),
+              'source_commit':os.environ.get('GITHUB_SHA'),
+              'real_loopback_tls':True,
+              'native_truenas_observed':False,
+              'release_authority':False,
+              'site_certificate_read':False,
+          }, sort_keys=True))
+          PY
+          echo 'Real public loopback TLS parity and drift checks PASS; no site certificate or TrueNAS was accessed.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload safe source/verdict only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: garm-public-tls-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-tls-receipt/
+          if-no-files-found: error
+          retention-days: 7

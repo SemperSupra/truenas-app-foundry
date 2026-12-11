@@ -1,0 +1,11 @@
+# Public GARM R0 certificate-parity qualification
+
+This is a deliberately small **public-GitHub-hosted RDT&E** fixture for the certificate identity and TLS trust problem that can otherwise hide behind an apparently healthy GARM WebUI. It does not import any private Foundry evaluator or the protected TrueNAS renewal-observe source, and it does not contact a production service.
+
+The source `tools/rdte/garm_tls_public_parity.py` compares DER SHA-256 identities for three separately supplied values: a selected public certificate, the configured App's public certificate, and a leaf actually received over a **normally verified** TLS connection. Its network helper rejects any destination except numeric `127.0.0.1` with expected hostname `localhost`. This is not a scanner, certificate-renewal actuator, or generic remote connection tool.
+
+The tests generate a one-day dummy test CA and multiple short-lived dummy leaf certificates in a disposable local temporary directory. They launch a single-threaded, loopback-only TLS server, validate the CA chain and SAN through the operating system's standard TLS library, and demonstrate PASS on exact triple equality. Stale selected, stale configured App and stale served leaf identities are separately negative. Wrong CA, wrong hostname, malformed PEM, missing certificate, ambiguous two-PEM bundles and foreign destinations are rejected. Dummy private keys never leave the temporary test directory and are never uploaded.
+
+The existing [public GHA workflow](../../.github/workflows/qualify-garm-tls-parity-public.yml) executes the suite independently on standard Ubuntu x64 and ARM64 hosted runners with `contents:read` only. It retains **source checksums and a minimized public-only verdict**, not certificates, keys, listener addresses or raw TLS packets.
+
+**Claim boundary:** a green result proves the public fixture's trust/identity logic on real loopback TLS. It does not establish a TrueNAS-selected certificate ID, the GARM App's actual Compose configuration, a production listener's certificate, any actual hostname/SAN/CA trust, release/source digest, GitHub Scale Set assignment, or operator authorization. Those remain separate native site gates in the existing Foundry and GARM qualification authority. A private site's certificate, key or token must never be copied into public CI.
