@@ -1,0 +1,22 @@
+name: R079 BCE native read-only collector
+on:
+  push:
+    branches: [rdte/bce-r079-native-readonly-collector-20261211]
+permissions:
+  contents: read
+jobs:
+  collector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise existing harness callback contract and all BCE source checks
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          echo 'READONLY_COLLECTOR_SOURCE_ONLY; actual guest and F2-F6 NOT_RUN'
