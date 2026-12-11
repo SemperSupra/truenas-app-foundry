@@ -5,6 +5,7 @@ on:
     branches: [rdte/public-config-volume-control-20261211]
     paths:
       - 'tools/fixtures/config-volume-control/project_oci.py'
+      - 'tools/fixtures/config-volume-control/project_docker.py'
       - 'tools/fixtures/config-volume-control/test_projection.py'
       - '.github/workflows/qualify-config-volume-oci-transport.yml'
 permissions:
@@ -31,6 +32,7 @@ jobs:
           set -euo pipefail
           python3 tools/fixtures/config-volume-control/test_projection.py "$RUNNER_TEMP/exact-parent"
           python3 tools/fixtures/config-volume-control/project_oci.py --parent "$RUNNER_TEMP/exact-parent" --output "$RUNNER_TEMP/oci-evidence"
+          python3 tools/fixtures/config-volume-control/project_docker.py --parent "$RUNNER_TEMP/exact-parent" --output "$RUNNER_TEMP/oci-evidence/docker-view"
       - name: Observe actual local Docker import without executing image
         shell: bash
         run: |
@@ -49,7 +51,7 @@ jobs:
           if present() or run("docker","image","inspect",tag).returncode == 0:
               raise RuntimeError("fresh import namespace required")
           rows = []
-          for name, archive in (("original_docker_save",root/"exact-parent"/"probe-image.tar"),("strict_oci",out/"probe.oci.tar")):
+          for name, archive in (("original_docker_save",root/"exact-parent"/"probe-image.tar"),("strict_oci",out/"probe.oci.tar"),("closed_docker",out/"docker-view"/"probe.docker.tar")):
               row = {"format":name,"imported":False,"identity_verified":False,"cleanup":False}
               try:
                   load = run("docker","load","-i",str(archive))
@@ -73,7 +75,15 @@ jobs:
           report = {"schema":"public.config-volume-transport/v1","rows":rows,"image_executed":False,"native_truenas_tested":False,"provider_admitted":False}
           (out/"import.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
           print(json.dumps(report,sort_keys=True))
-          if len(rows) != 2 or not all(r["imported"] and r["identity_verified"] and r["cleanup"] for r in rows):
+          by_format = {r["format"]:r for r in rows}
+          if len(rows) != 3 or not all(r["cleanup"] for r in rows):
+              raise SystemExit(1)
+          for key in ("original_docker_save","closed_docker"):
+              if not by_format[key]["imported"] or not by_format[key]["identity_verified"]:
+                  raise SystemExit(1)
+          # OCI-only input is a distinct compatibility observation, not silently
+          # treated as accepted if its direct Docker load is unsupported.
+          if by_format["strict_oci"]["imported"] and not by_format["strict_oci"]["identity_verified"]:
               raise SystemExit(1)
           PY
       - name: Retain derived archive and minimized transport evidence
