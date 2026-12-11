@@ -13,6 +13,7 @@ import bce_native_consumer as bce
 import bce_native_observer as observer
 import bce_native_ordered as ordered
 import bce_native_provider_readback as readback
+import bce_native_retention as retention
 
 SCOPE = "source_native_api_fixture_only"
 METHODS = {"CREATE": "app.create", "UPDATE": "app.update",
@@ -96,16 +97,20 @@ def run_api_fixture(*, call, fetch_download, wait_job, get, operation_observatio
     def phase_source(phase, baseline, observation_id):
         result, snapshot = sample(phase, baseline, observation_id)
         current.update(phase=phase, baseline=result["retained"] if baseline is None else baseline,
-                       snapshot=snapshot)
+                       retained=copy.deepcopy(result["retained"]),
+                       workload=copy.deepcopy(result["native_api_readback"]),
+                       snapshot=copy.deepcopy(snapshot))
         return result, snapshot
 
     def apply(decision, compose):
         # Re-read native-shaped evidence before every simulated method. A new
         # observation ID is used, but the semantic planner snapshot must agree.
         bce.require(compose in configs.values(), "unexpected fixture configuration")
-        _, fresh = sample(current["phase"], None if current["phase"] == "seeded" else current["baseline"],
+        fresh_result, fresh = sample(current["phase"], None if current["phase"] == "seeded" else current["baseline"],
                           "bce-preapply-" + str(len(submitted)))
-        bce.require(fresh == current["snapshot"], "pre-apply observation drift")
+        retention.verify_retained(current["retained"], fresh_result["retained"], digest)
+        bce.require(fresh_result["native_api_readback"] == current["workload"] and
+                    fresh == current["snapshot"], "pre-apply observation drift")
         method, params = binding(decision, fresh, compose, registry)
         jid = call(method, params)
         bce.require(type(jid) is int and jid > 0 and jid not in submitted,

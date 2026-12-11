@@ -110,6 +110,21 @@ class BindingTests(unittest.TestCase):
             f.run()
         self.assertEqual([m for m,_ in f.submissions], ["app.create", "app.stop"])
 
+    def test_seeded_retained_identity_drift_refuses_before_create(self):
+        f = Fixture()
+        original = f.proof
+        seen = []
+        def change_after_first_witness(phase, native):
+            proof = original(phase, native)
+            if not seen:
+                f.readbacks["file_stats"]["graph.json"]["inode"] = 99
+            seen.append(phase)
+            return proof
+        f.proof = change_after_first_witness
+        with self.assertRaisesRegex(bce.ContractError, "retained dataset or file identity drift"):
+            f.run()
+        self.assertEqual(f.submissions, [])
+
     def test_plan_reobserve_and_payload_binding(self):
         f = Fixture()
         cfg = bce.guest_fixture(IMAGE, SHA)
