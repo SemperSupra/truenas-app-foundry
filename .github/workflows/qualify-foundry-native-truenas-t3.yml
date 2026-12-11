@@ -1,4 +1,6 @@
 name: Foundry direct native TrueNAS T3 ZFS (no AD)
+# 2026-12-11 one-PR evidence refresh for existing 25.04.2.6 GARM Apps prerequisite.
+# Retain the immutable upstream, native test oracle, no-AD and cleanup boundaries.
 on:
   pull_request:
     paths:
