@@ -18,7 +18,7 @@ import time
 from truenas_middleware_ddp_probe import WebSocket, wait_for
 from garm_f0f5_strict_observation import (
     MUTATING_METHODS, all_absent, decode_reply, exact_optional, exact_target,
-    failure_cleanup, namespace_observation,
+    CONTROL_SHA256, failure_cleanup, load_pinned_control_file, namespace_observation,
 )
 
 SCHEMA = "semper-supra.garm-truenas-f0-f5-control/1"
@@ -67,10 +67,7 @@ def reconciliation_action(app_state, live_compose, desired_compose):
 
 
 def load_json(path: pathlib.Path) -> dict:
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise RuntimeError(f"{path} must contain an object")
-    return value
+    return load_pinned_control_file(path)
 
 
 def normalize_secret_configs(compose: dict) -> dict:
@@ -142,7 +139,10 @@ def load_control(
 
     if control.get("runtime_compose_sha256") != canonical_sha256(compose):
         raise RuntimeError("GARM runtime Compose identity does not match control")
-    if deployment.get("artifact_sha256") != control.get("deployment_artifact_sha256"):
+    declared_deployment = deployment.get("artifact_sha256")
+    deployment_subject = {k: v for k, v in deployment.items() if k != "artifact_sha256"}
+    if (declared_deployment != control.get("deployment_artifact_sha256")
+            or canonical_sha256(deployment_subject) != declared_deployment):
         raise RuntimeError("GARM deployment artifact identity drifted")
     if deployment.get("materialization_identity") != control.get("materialization_identity"):
         raise RuntimeError("GARM materialization identity drifted")
@@ -322,6 +322,7 @@ def main() -> int:
             "appliance": control["appliance_reference"],
         }
         payload["f1"] = {
+            "control_file_sha256": CONTROL_SHA256,
             "retained_compose_sha256": retained_sha,
             "deployment_artifact_sha256": control["deployment_artifact_sha256"],
             "materialization_identity": control["materialization_identity"],

@@ -8,6 +8,7 @@ on:
       - '.github/workflows/qualify-garm-f0f5-strict-observation.yml'
 permissions:
   contents: read
+  actions: read
 jobs:
   source-only:
     runs-on: ubuntu-24.04
@@ -24,6 +25,29 @@ jobs:
           mkdir -p "$RUNNER_TEMP/garm-strict-observation"
           sha256sum tools/rdte/vendor/truenas-kvm/scripts/garm_f0f5_strict_observation.py tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_strict_probe.py tools/rdte/test_garm_f0f5_strict_observation.py > "$RUNNER_TEMP/garm-strict-observation/source.sha256"
           printf '%s\n' '{"classification":"MOCKED_SOURCE_QUALIFICATION_ONLY","native_guest_executed":false,"shared_provider_registered":false,"release_authority":false}' > "$RUNNER_TEMP/garm-strict-observation/receipt.json"
+      - name: Verify the exact already-published control archive without running the probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/SemperSupra/truenas-app-foundry/actions/artifacts/16502897499/zip > "$RUNNER_TEMP/garm-export.zip"
+          python3 - "$RUNNER_TEMP/garm-export.zip" "$RUNNER_TEMP/garm-strict-observation/control-verification.json" <<'PY'
+          import hashlib,json,pathlib,sys,tempfile,zipfile
+          sys.path.insert(0,"tools/rdte/vendor/truenas-kvm/scripts")
+          import garm_f0f5_strict_observation as obs
+          import truenas_middleware_garm_f0_f5_strict_probe as probe
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          assert hashlib.sha256(data).hexdigest()==obs.EXPORT_ZIP_SHA256
+          with tempfile.TemporaryDirectory() as td, zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None and set(z.namelist())==set(obs.CONTROL_FILES) and len(z.namelist())==3
+              for name in obs.CONTROL_FILES:
+                  (pathlib.Path(td)/name).write_bytes(z.read(name))
+              control,compose=probe.load_control(pathlib.Path(td),obs.FOUNDRY_REF,obs.TARGET,obs.SYSTEM_VERSION,obs.MIDDLEWARE,obs.PROFILE,obs.PROFILE_BLOB)
+              assert probe.canonical_sha256(compose)==obs.COMPOSE_SHA256
+              assert control["deployment_artifact_sha256"]==obs.DEPLOYMENT_SHA256
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"classification":"EXACT_CONTROL_BYTES_VERIFIED_NOT_NATIVE","archive_sha256":obs.EXPORT_ZIP_SHA256,"files":obs.CONTROL_FILES,"canonical_compose_sha256":obs.COMPOSE_SHA256,"canonical_deployment_sha256":obs.DEPLOYMENT_SHA256,"native_guest_executed":False},sort_keys=True)+"\n")
+          print("EXACT_CONTROL_BYTES_VERIFIED_NOT_NATIVE")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: garm-strict-observation-source

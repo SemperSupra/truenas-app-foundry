@@ -32,6 +32,14 @@ class ObservationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(obs.ObservationError):
                 obs.exact_optional(value, obs.APP)
 
+    def test_alternate_control_bytes_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name in obs.CONTROL_FILES:
+                p=Path(td)/name
+                p.write_text("{}")
+                with self.subTest(name=name), self.assertRaises(obs.ObservationError):
+                    obs.load_pinned_control_file(p)
+
     def test_exact_single_identity(self):
         self.assertEqual(obs.exact_optional([{"id":obs.APP}],obs.APP),{"id":obs.APP})
 
@@ -91,7 +99,7 @@ class ProbeFailureTests(unittest.TestCase):
     def fixture(self):
         return {"target":{"profile_id":"synthetic","profile_path":obs.PROFILE,
             "profile_git_blob_sha":obs.PROFILE_BLOB,"middleware_commit":obs.MIDDLEWARE},
-            "foundry_ref":"a"*40,"appliance_reference":obs.IMAGE,
+            "foundry_ref":obs.FOUNDRY_REF,"appliance_reference":obs.IMAGE,
             "deployment_artifact_sha256":"b"*64,"materialization_identity":"synthetic"}, {}
 
     def run_mock(self, fault):
@@ -128,11 +136,12 @@ class ProbeFailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td);(p/"pw").write_text("synthetic")
             args=["probe","--port","1","--service-port","2","--password-file",str(p/"pw"),
-                  "--control-dir",str(p),"--foundry-commit","a"*40,
+                  "--control-dir",str(p),"--foundry-commit",obs.FOUNDRY_REF,
                   "--target-version",obs.TARGET,"--expected-system-version",obs.SYSTEM_VERSION,
                   "--expected-middleware-commit",obs.MIDDLEWARE,"--expected-profile-path",obs.PROFILE,
                   "--expected-profile-blob",obs.PROFILE_BLOB,"--out",str(p/"receipt.json")]
             if fault=="wrong_target": args[args.index("--target-version")+1]="25.10.7"
+            if fault=="wrong_source": args[args.index("--foundry-commit")+1]="a"*40
             with patch.object(sys,"argv",args), patch.object(probe,"WebSocket",Socket), \
                     patch.object(probe,"load_control",return_value=self.fixture()), \
                     patch.object(probe,"build_ephemeral_runtime_compose",return_value=({},{})), \
@@ -149,7 +158,7 @@ class ProbeFailureTests(unittest.TestCase):
             return receipt,events
 
     def test_preconditions_refuse_before_mutation(self):
-        for fault in ("malformed_query","denied_stat","wrong_target"):
+        for fault in ("malformed_query","denied_stat","wrong_target","wrong_source"):
             with self.subTest(fault=fault):
                 receipt,events=self.run_mock(fault)
                 self.assertFalse(receipt["cleanup"]["mutation_attempted"])
@@ -166,24 +175,28 @@ class ProbeFailureTests(unittest.TestCase):
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
         self.binding={"session_id":"fixture-session","capsule_id":"fixture-garm",
-                      "foundry_commit":"a"*40,"manifest_sha256":"b"*64,
+                      "foundry_commit":obs.FOUNDRY_REF,"manifest_sha256":"b"*64,
                       "target_version":obs.TARGET,"appliance":obs.IMAGE,
-                      "app_name":obs.APP,"dataset":obs.DATASET,"guest_service_port":30880}
+                      "app_name":obs.APP,"dataset":obs.DATASET,"guest_service_port":30880,
+                      "control_file_sha256":obs.CONTROL_SHA256}
         self.absent={"app_absent":True,"fixture_dataset_absent":True,"fixture_mountpoint_absent":True}
         self.r={"schema":"truenas-garm-controller-f0-f5/v2","classification":"SUPPORTED",
                 "target_version":obs.TARGET,"expected_version":obs.SYSTEM_VERSION,
-                "foundry_commit":"a"*40,"app_name":obs.APP,"appliance":obs.IMAGE,
+                "foundry_commit":obs.FOUNDRY_REF,"app_name":obs.APP,"appliance":obs.IMAGE,
                 "controller_source":obs.CONTROLLER,"provider_source":obs.PROVIDER,
                 "oracleSatisfied":True,"f0_f5_complete":True,
                 "github_credentials_present":False,"github_jit_registration_exercised":False,
                 "physical_truenas_mutation":False,"capacity_promotion":False,"secret_values_recorded":False,
                 "f0":{"system_version":obs.SYSTEM_VERSION,"middleware_commit":obs.MIDDLEWARE,
+                      "profile_id":"truenas-scale-25.04.2.6-materialization",
                       "profile_path":obs.PROFILE,"profile_git_blob_sha":obs.PROFILE_BLOB,
-                      "foundry_ref":"a"*40,"appliance":obs.IMAGE,"required_methods_present":True},
+                      "foundry_ref":obs.FOUNDRY_REF,"appliance":obs.IMAGE,"required_methods_present":True},
                 "ui_tls_identity_verified":False,
                 "namespace_before":self.absent.copy(),
-                "f1":{"retained_compose_sha256":"c"*64,"deployment_artifact_sha256":"d"*64,
-                      "materialization_identity":"synthetic"},
+                "f1":{"control_file_sha256":obs.CONTROL_SHA256,
+                      "retained_compose_sha256":obs.COMPOSE_SHA256,
+                      "deployment_artifact_sha256":obs.DEPLOYMENT_SHA256,
+                      "materialization_identity":obs.MATERIALIZATION_ID},
                 "f2":{"app_running":True,"compose_readback_exact":True,
                       "persistent_state":{"config_toml_size_positive":True,"garm_db_size_positive":True},
                       "https_ui_status":200},
@@ -242,7 +255,8 @@ class ReceiptTests(unittest.TestCase):
 
     def test_fixed_resource_identity_and_session_binding(self):
         for k,v in (("app_name","other"),("dataset","other"),("guest_service_port",30881),
-                    ("target_version","25.10.7"),("manifest_sha256","invalid")):
+                    ("target_version","25.10.7"),("manifest_sha256","invalid"),
+                    ("control_file_sha256","e"*64),("foundry_commit","c"*40)):
             with self.subTest(k=k):
                 self.assertEqual(obs.receipt_gate(self.r,self.ind,{**self.binding,k:v}),"IDENTITY_UNVERIFIED")
         self.assertEqual(obs.receipt_gate(self.r,{**self.ind,"binding":{**self.binding,"session_id":"other"}},self.binding),"INDEPENDENT_MEMBRANE_REQUIRED")

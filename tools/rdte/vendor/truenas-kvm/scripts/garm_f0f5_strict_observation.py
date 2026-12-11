@@ -4,9 +4,22 @@ Wire fields are pinned to the legacy DDP server of TrueNAS 25.04.2.6.
 Never serialize server-supplied exception reasons, traces, or extra fields.
 """
 import errno
+import hashlib
+import json
 import re
 
 TARGET = "25.04.2.6"
+FOUNDRY_REF = "6c75264ec6bf13bf42fc2b377fa990c28f7b7cfa"
+CONTROL_SHA256 = "45612dcb24ff2a1a0724eb0fd14cc9940f960f081068bcd07f3aabac0ebae344"
+COMPOSE_SHA256 = "006b589da0cd2e9268ad895308a70eb8e196b0a1dc891d6bb4da93bfd8450601"
+DEPLOYMENT_SHA256 = "64dc083edaacf48c9982878eb61cb0f8fd3f4c4dafde930ebc45b7efe07e50c2"
+EXPORT_ZIP_SHA256 = "236c5727df26c44d89f1022b845d0b3774f7c9746628aad61f6afadeaa250375"
+MATERIALIZATION_ID = "sha256:" + COMPOSE_SHA256
+CONTROL_FILES = {
+    "control.json": CONTROL_SHA256,
+    "compose.json": "6f2ef290d5c22d0085fce272e92e2c210264df5f8b670d5274a448e113139d0f",
+    "deployment.json": "6360e71407693f12400d57f9c464d3f14bc868c24d3fee7357a720f6401e5c90",
+}
 SYSTEM_VERSION = "TrueNAS-25.04.2.6"
 MIDDLEWARE = "244b717370fe35fb9eefc3096acfbc25f12b57b6"
 PROFILE = ".foundry/truenas-compatibility/25.04.2.6-materialization.json"
@@ -100,6 +113,22 @@ def failure_cleanup(attempted):
     }
 
 
+def load_pinned_control_file(path):
+    if path.name not in CONTROL_FILES or path.is_symlink() or not path.is_file():
+        raise ObservationError("CONTROL_FILE_IDENTITY_UNVERIFIED")
+    with path.open("rb") as source:
+        data = source.read(65537)
+    if len(data) > 65536 or hashlib.sha256(data).hexdigest() != CONTROL_FILES[path.name]:
+        raise ObservationError("CONTROL_FILE_DIGEST_UNVERIFIED")
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeError):
+        raise ObservationError("CONTROL_FILE_UNVERIFIED") from None
+    if type(value) is not dict:
+        raise ObservationError("CONTROL_FILE_UNVERIFIED")
+    return value
+
+
 def exact_target(args):
     return (
         args.host == "127.0.0.1" and args.target_version == TARGET
@@ -107,7 +136,7 @@ def exact_target(args):
         and args.expected_middleware_commit == MIDDLEWARE
         and args.expected_profile_path == PROFILE
         and args.expected_profile_blob == PROFILE_BLOB
-        and re.fullmatch(r"[0-9a-f]{40}", args.foundry_commit) is not None
+        and args.foundry_commit == FOUNDRY_REF
     )
 
 
@@ -125,12 +154,11 @@ def phase_evidence(receipt):
     if not all(type(receipt.get("f" + str(i))) is dict for i in range(1, 6)):
         return False
     f1, f2, f3, f4, f5 = (receipt["f" + str(i)] for i in range(1, 6))
-    sha = lambda v: type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None
     return (
-        sha(f1.get("retained_compose_sha256"))
-        and sha(f1.get("deployment_artifact_sha256"))
-        and type(f1.get("materialization_identity")) is str
-        and bool(f1["materialization_identity"])
+        f1.get("control_file_sha256") == CONTROL_SHA256
+        and f1.get("retained_compose_sha256") == COMPOSE_SHA256
+        and f1.get("deployment_artifact_sha256") == DEPLOYMENT_SHA256
+        and f1.get("materialization_identity") == MATERIALIZATION_ID
         and all(f2.get(k) is True for k in ("app_running", "compose_readback_exact"))
         and positive_state(f2.get("persistent_state"))
         and ui_status(f2.get("https_ui_status"))
@@ -156,7 +184,7 @@ def receipt_gate(receipt, independent, binding):
     """
     required_binding = {
         "session_id", "capsule_id", "foundry_commit", "manifest_sha256",
-        "target_version", "appliance", "app_name", "dataset", "guest_service_port",
+        "target_version", "appliance", "app_name", "dataset", "guest_service_port", "control_file_sha256",
     }
     if type(binding) is not dict or set(binding) != required_binding:
         return "IDENTITY_UNVERIFIED"
@@ -165,8 +193,8 @@ def receipt_gate(receipt, independent, binding):
             or type(binding["guest_service_port"]) is not int or binding["guest_service_port"] != 30880
             or any(type(binding[k]) is not str or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", binding[k])
                    for k in ("session_id", "capsule_id"))
-            or type(binding["foundry_commit"]) is not str
-            or not re.fullmatch(r"[0-9a-f]{40}", binding["foundry_commit"])
+            or binding["foundry_commit"] != FOUNDRY_REF
+            or binding["control_file_sha256"] != CONTROL_SHA256
             or type(binding["manifest_sha256"]) is not str
             or not re.fullmatch(r"[0-9a-f]{64}", binding["manifest_sha256"])):
         return "IDENTITY_UNVERIFIED"
@@ -190,6 +218,7 @@ def receipt_gate(receipt, independent, binding):
     f0 = receipt.get("f0")
     if type(f0) is not dict or any(f0.get(k) != v for k, v in {
         "system_version": SYSTEM_VERSION, "middleware_commit": MIDDLEWARE,
+        "profile_id": "truenas-scale-25.04.2.6-materialization",
         "profile_path": PROFILE, "profile_git_blob_sha": PROFILE_BLOB,
         "foundry_ref": binding["foundry_commit"], "appliance": IMAGE,
     }.items()) or f0.get("required_methods_present") is not True:
