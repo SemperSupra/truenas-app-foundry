@@ -1,0 +1,85 @@
+name: GARM disposable native T6 public source-readiness preflight
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-garm-disposable-t6-preflight.yml'
+      - 'tools/rdte/validate_garm_disposable_t6_source.py'
+      - 'tools/rdte/test_garm_disposable_t6_source.py'
+      - 'tools/rdte/qualify_garm_f0f5_harness_delta.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-readiness:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout candidate public source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Qualify contract fail-closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/validate_garm_disposable_t6_source.py tools/rdte/test_garm_disposable_t6_source.py
+          python3 -m unittest -v tools/rdte/test_garm_disposable_t6_source.py
+      - name: Fetch exact published public GARM candidate source (no site data)
+        shell: bash
+        env:
+          CANDIDATE_COMMIT: 6c75264ec6bf13bf42fc2b377fa990c28f7b7cfa
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/garm-t6-candidate"
+          git -C "$RUNNER_TEMP/garm-t6-candidate" init -q
+          git -C "$RUNNER_TEMP/garm-t6-candidate" remote add origin https://github.com/SemperSupra/truenas-app-foundry.git
+          git -C "$RUNNER_TEMP/garm-t6-candidate" fetch -q --depth=1 origin "$CANDIDATE_COMMIT"
+          git -C "$RUNNER_TEMP/garm-t6-candidate" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/garm-t6-candidate" rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+      - name: Fetch exact recovered public probe and qualify two-site source delta only
+        shell: bash
+        env:
+          PROBE_COMMIT: 8605bbff1160ffd71f4dd34fff47be8a9e7a782e
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/garm-t6-probe" "$RUNNER_TEMP/garm-t6-public"
+          git -C "$RUNNER_TEMP/garm-t6-probe" init -q
+          git -C "$RUNNER_TEMP/garm-t6-probe" remote add origin https://github.com/SemperSupra/truenas-app-foundry.git
+          git -C "$RUNNER_TEMP/garm-t6-probe" fetch -q --depth=1 origin "$PROBE_COMMIT"
+          git -C "$RUNNER_TEMP/garm-t6-probe" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/garm-t6-probe" rev-parse HEAD)" = "$PROBE_COMMIT"
+          python3 -m tools.rdte.qualify_garm_f0f5_harness_delta --root . --probe "$RUNNER_TEMP/garm-t6-probe/tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py" --candidate "$RUNNER_TEMP/garm-t6-candidate/candidates/garm-controller-app/candidate.json" --out "$RUNNER_TEMP/garm-t6-public/source-delta.json"
+          python3 -m unittest -v tools/rdte/test_foundry_vendored_truenas_t2.py
+          jq -e '.classification == "SOURCE_DELTA_VERIFIED_NOT_ADMITTED" and .requested_app_comparisons == 105 and .unchanged_subjects == 104 and .native_guest_executed == false and .shared_provider_registered == false and .release_authority == false' "$RUNNER_TEMP/garm-t6-public/source-delta.json"
+          cat "$RUNNER_TEMP/garm-t6-public/source-delta.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Execute exact public T6 source blocker preflight
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/garm-t6-public"
+          set +e
+          python3 tools/rdte/validate_garm_disposable_t6_source.py --root . --candidate "$RUNNER_TEMP/garm-t6-candidate/candidates/garm-controller-app/candidate.json" --out "$RUNNER_TEMP/garm-t6-public/source-readiness.json"
+          result=$?
+          set -e
+          sha256sum "$RUNNER_TEMP/garm-t6-public/source-readiness.json" > "$RUNNER_TEMP/garm-t6-public/source-readiness.sha256"
+          cat "$RUNNER_TEMP/garm-t6-public/source-readiness.json" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$result" -eq 2 ]]; then
+            echo '::error::Real GARM T6 is BLOCKED by public source prerequisites. No guest attempted.'
+            exit 1
+          fi
+          test "$result" -eq 0
+          jq -e '.classification == "SOURCE_PREREQUISITES_PRESENT_NOT_NATIVE" and .native_guest_executed == false and .release_authority == false' "$RUNNER_TEMP/garm-t6-public/source-readiness.json"
+      - name: Retain sanitized source blocker evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: garm-public-native-t6-readiness-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/garm-t6-public/
+          if-no-files-found: warn
+          retention-days: 7
