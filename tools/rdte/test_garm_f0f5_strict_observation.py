@@ -180,7 +180,21 @@ class ReceiptTests(unittest.TestCase):
                 "f0":{"system_version":obs.SYSTEM_VERSION,"middleware_commit":obs.MIDDLEWARE,
                       "profile_path":obs.PROFILE,"profile_git_blob_sha":obs.PROFILE_BLOB,
                       "foundry_ref":"a"*40,"appliance":obs.IMAGE,"required_methods_present":True},
-                **{"f"+str(i):{} for i in range(1,6)},
+                "ui_tls_identity_verified":False,
+                "namespace_before":self.absent.copy(),
+                "f1":{"retained_compose_sha256":"c"*64,"deployment_artifact_sha256":"d"*64,
+                      "materialization_identity":"synthetic"},
+                "f2":{"app_running":True,"compose_readback_exact":True,
+                      "persistent_state":{"config_toml_size_positive":True,"garm_db_size_positive":True},
+                      "https_ui_status":200},
+                "f3":{"stop_start_pass":True,"update_redeploy_pass":True,"compose_identity_preserved":True,
+                      "restart_persistent_state":{"config_toml_size_positive":True,"garm_db_size_positive":True},
+                      "redeploy_persistent_state":{"config_toml_size_positive":True,"garm_db_size_positive":True},
+                      "https_ui_status":200},
+                "f4":{"second_plan_action":"NOOP","inflight_policy":"WAIT","ambiguous_policy":"FAIL_CLOSED"},
+                "f5":{"external_dataset_retained_across_app_delete":True,
+                      "persistent_state_after_reinstall":{"config_toml_size_positive":True,"garm_db_size_positive":True},
+                      "https_ui_status":200,"post_reinstall_action":"NOOP"},
                 "cleanup":{"namespace_readback":self.absent.copy(),"owned_namespace_absent":True,
                            "zero_residue":False,"platform_health_verified":False}}
         self.ind={"binding":self.binding.copy(),"namespace_readback":self.absent.copy(),
@@ -211,6 +225,20 @@ class ReceiptTests(unittest.TestCase):
         for key in self.absent:
             bad=copy.deepcopy(self.r);bad["cleanup"]["namespace_readback"][key]=False
             self.assertEqual(obs.receipt_gate(bad,self.ind,self.binding),"CLEANUP_UNVERIFIED")
+
+    def test_no_empty_phase_or_incomplete_positive_evidence(self):
+        for i in range(1,6):
+            with self.subTest(i=i):
+                self.assertEqual(obs.receipt_gate({**self.r,"f"+str(i):{}},self.ind,self.binding),"PRODUCT_UNVERIFIED")
+        for phase,key,value in (("f1","retained_compose_sha256","invalid"),("f2","app_running",1),
+                                ("f3","https_ui_status",503),("f4","second_plan_action","UPDATE"),
+                                ("f5","post_reinstall_action","CREATE")):
+            with self.subTest(phase=phase):
+                bad=copy.deepcopy(self.r);bad[phase][key]=value
+                self.assertEqual(obs.receipt_gate(bad,self.ind,self.binding),"PRODUCT_UNVERIFIED")
+
+    def test_ui_liveness_not_identity(self):
+        self.assertEqual(obs.receipt_gate({**self.r,"ui_tls_identity_verified":True},self.ind,self.binding),"PRODUCT_UNVERIFIED")
 
     def test_fixed_resource_identity_and_session_binding(self):
         for k,v in (("app_name","other"),("dataset","other"),("guest_service_port",30881),

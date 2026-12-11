@@ -111,6 +111,43 @@ def exact_target(args):
     )
 
 
+def positive_state(value):
+    return type(value) is dict and all(value.get(k) is True for k in (
+        "config_toml_size_positive", "garm_db_size_positive",
+    ))
+
+
+def ui_status(value):
+    return type(value) is int and 200 <= value < 400
+
+
+def phase_evidence(receipt):
+    if not all(type(receipt.get("f" + str(i))) is dict for i in range(1, 6)):
+        return False
+    f1, f2, f3, f4, f5 = (receipt["f" + str(i)] for i in range(1, 6))
+    sha = lambda v: type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+    return (
+        sha(f1.get("retained_compose_sha256"))
+        and sha(f1.get("deployment_artifact_sha256"))
+        and type(f1.get("materialization_identity")) is str
+        and bool(f1["materialization_identity"])
+        and all(f2.get(k) is True for k in ("app_running", "compose_readback_exact"))
+        and positive_state(f2.get("persistent_state"))
+        and ui_status(f2.get("https_ui_status"))
+        and all(f3.get(k) is True for k in ("stop_start_pass", "update_redeploy_pass", "compose_identity_preserved"))
+        and positive_state(f3.get("restart_persistent_state"))
+        and positive_state(f3.get("redeploy_persistent_state"))
+        and ui_status(f3.get("https_ui_status"))
+        and f4.get("second_plan_action") == "NOOP"
+        and f4.get("inflight_policy") == "WAIT"
+        and f4.get("ambiguous_policy") == "FAIL_CLOSED"
+        and f5.get("external_dataset_retained_across_app_delete") is True
+        and positive_state(f5.get("persistent_state_after_reinstall"))
+        and ui_status(f5.get("https_ui_status"))
+        and f5.get("post_reinstall_action") == "NOOP"
+    )
+
+
 def receipt_gate(receipt, independent, binding):
     """Non-actuating contract; no source authentication or admission by this function.
 
@@ -148,7 +185,7 @@ def receipt_gate(receipt, independent, binding):
         return "PRODUCT_UNVERIFIED"
     if any(receipt.get(k) is not False for k in ("github_credentials_present",
             "github_jit_registration_exercised", "physical_truenas_mutation",
-            "capacity_promotion", "secret_values_recorded")):
+            "capacity_promotion", "secret_values_recorded", "ui_tls_identity_verified")):
         return "PRODUCT_UNVERIFIED"
     f0 = receipt.get("f0")
     if type(f0) is not dict or any(f0.get(k) != v for k, v in {
@@ -157,7 +194,7 @@ def receipt_gate(receipt, independent, binding):
         "foundry_ref": binding["foundry_commit"], "appliance": IMAGE,
     }.items()) or f0.get("required_methods_present") is not True:
         return "PRODUCT_UNVERIFIED"
-    if not all(type(receipt.get("f" + str(i))) is dict for i in range(1, 6)):
+    if not phase_evidence(receipt) or not all_absent(receipt.get("namespace_before")):
         return "PRODUCT_UNVERIFIED"
     cleanup = receipt.get("cleanup")
     if (type(cleanup) is not dict or cleanup.get("owned_namespace_absent") is not True
