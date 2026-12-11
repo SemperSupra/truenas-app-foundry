@@ -65,7 +65,7 @@ func TestExpiredOrStaleEvidenceDenied(t *testing.T) {
   {"stale-read",200,30,100,500},
   {"future-read",99,30,100,500},
   {"expired-auth",500,30,499,500},
-  {"observer-after-expiry",600,400,501,800},
+  {"observer-after-expiry",502,400,501,500},
  } {t.Run(tc.name,func(t *testing.T){
   e:=exp;e.AuthorizationExpires=tc.expires
   x:=o;x.ObservedAt=tc.observedAt
