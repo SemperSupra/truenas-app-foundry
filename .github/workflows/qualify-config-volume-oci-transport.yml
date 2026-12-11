@@ -1,0 +1,96 @@
+name: Exact public configuration-volume OCI transport
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [rdte/public-config-volume-control-20261211]
+    paths:
+      - 'tools/fixtures/config-volume-control/project_oci.py'
+      - 'tools/fixtures/config-volume-control/project_docker.py'
+      - 'tools/fixtures/config-volume-control/test_projection.py'
+      - '.github/workflows/qualify-config-volume-oci-transport.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  public-transport:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/config-volume-oci-projection-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: public-config-volume-control
+          path: ${{ runner.temp }}/exact-parent
+          run-id: 48759559259
+          github-token: ${{ github.token }}
+      - name: Verify and derive only the exact public artifact
+        run: |
+          set -euo pipefail
+          python3 tools/fixtures/config-volume-control/test_projection.py "$RUNNER_TEMP/exact-parent"
+          python3 tools/fixtures/config-volume-control/project_oci.py --parent "$RUNNER_TEMP/exact-parent" --output "$RUNNER_TEMP/oci-evidence"
+          python3 tools/fixtures/config-volume-control/project_docker.py --parent "$RUNNER_TEMP/exact-parent" --output "$RUNNER_TEMP/oci-evidence/docker-view"
+      - name: Observe actual local Docker import without executing image
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          out = root / "oci-evidence"
+          tag = "foundry-config-volume-control:afbb5d919a1b4de9"
+          expected = "sha256:67defdf6ff45d222ad5ed6373fb8dddf3d32c006f96f04dd0d1a3ddde1d95b73"
+          diff = "sha256:a2bfe04968cc743a254a11fb75e52817d0773c29eadc249803773da7aff32e8c"
+          def run(*cmd):
+              return subprocess.run(cmd, text=True, capture_output=True, timeout=90)
+          def present():
+              return run("docker","image","inspect",expected).returncode == 0
+          if present() or run("docker","image","inspect",tag).returncode == 0:
+              raise RuntimeError("fresh import namespace required")
+          rows = []
+          for name, archive in (("original_docker_save",root/"exact-parent"/"probe-image.tar"),("strict_oci",out/"probe.oci.tar"),("closed_docker",out/"docker-view"/"probe.docker.tar")):
+              row = {"format":name,"imported":False,"identity_verified":False,"cleanup":False}
+              try:
+                  load = run("docker","load","-i",str(archive))
+                  row["import_exit"] = load.returncode
+                  row["imported"] = load.returncode == 0
+                  row["diagnostic"] = (load.stderr or load.stdout)[-1000:]
+                  if row["imported"]:
+                      read = run("docker","image","inspect",expected)
+                      if read.returncode == 0:
+                          image = json.loads(read.stdout)[0]
+                          row["identity_verified"] = image["Id"] == expected and image["RootFS"]["Layers"] == [diff] and image["Config"]["User"] == "65532:65532" and image["Config"]["Entrypoint"] == ["/probe"]
+              finally:
+                  if run("docker","image","inspect",tag).returncode == 0:
+                      run("docker","image","rm",tag)
+                  if present():
+                      run("docker","image","rm",expected)
+                  row["cleanup"] = not present() and run("docker","image","inspect",tag).returncode != 0
+                  rows.append(row)
+                  if not row["cleanup"]:
+                      break
+          report = {"schema":"public.config-volume-transport/v1","rows":rows,"image_executed":False,"native_truenas_tested":False,"provider_admitted":False}
+          (out/"import.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
+          print(json.dumps(report,sort_keys=True))
+          by_format = {r["format"]:r for r in rows}
+          if len(rows) != 3 or not all(r["cleanup"] for r in rows):
+              raise SystemExit(1)
+          for key in ("original_docker_save","closed_docker"):
+              if not by_format[key]["imported"] or not by_format[key]["identity_verified"]:
+                  raise SystemExit(1)
+          # OCI-only input is a distinct compatibility observation, not silently
+          # treated as accepted if its direct Docker load is unsupported.
+          if by_format["strict_oci"]["imported"] and not by_format["strict_oci"]["identity_verified"]:
+              raise SystemExit(1)
+          PY
+      - name: Retain derived archive and minimized transport evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: config-volume-oci-transport
+          path: ${{ runner.temp }}/oci-evidence/
+          if-no-files-found: warn
+          retention-days: 7
