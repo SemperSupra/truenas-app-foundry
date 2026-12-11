@@ -1,0 +1,68 @@
+name: R077 BCE retention and differential source qualification
+on:
+  push:
+    branches: [rdte/bce-r077-retention-and-differential-20261211]
+permissions:
+  contents: read
+jobs:
+  retention:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Existing harness exactness and BCE source-only contracts
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          echo 'RETENTION_SOURCE_ONLY; native and apply NOT_RUN'
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Execute identical R076 tests against exact predecessor and correction
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          before=c2ea628b41827da9ec232d20733f77c65a324de7
+          after=a11803fa0dd0314ceee6cd2ba2b3218f25359380
+          test "$(git rev-parse HEAD^)" = "$after"
+          test "$(git rev-parse "$after^")" = "$before"
+          git worktree add --detach "$RUNNER_TEMP/bce-red" "$before"
+          git worktree add --detach "$RUNNER_TEMP/bce-green" "$after"
+          p=tests/consumers/bce/test_bce_native_consumer.py
+          git show "$after:$p" > "$RUNNER_TEMP/bce-red/$p"
+          cmp "$RUNNER_TEMP/bce-red/$p" "$RUNNER_TEMP/bce-green/$p"
+          for variant in red green; do
+            (
+              cd "$RUNNER_TEMP/bce-$variant"
+              export PYTHONPATH="$PWD/tests/consumers/bce" BCE_VARIANT="$variant"
+              python3 - <<'PY'
+          import os
+          import unittest
+          import test_bce_native_consumer as t
+          methods = ("test_native_config_preserves_json_types",
+                     "test_untyped_http_or_missing_expected_identity_refused")
+          for method in methods:
+              result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([t.ContractTests(method)]))
+              assert result.testsRun == 1 and not result.errors and not result.skipped
+              if os.environ["BCE_VARIANT"] == "red":
+                  assert result.failures and all("ContractError not raised" in trace for _, trace in result.failures)
+                  print("EXPECTED_PREDECESSOR_FAILURE", method, len(result.failures))
+              else:
+                  assert result.wasSuccessful()
+                  print("CORRECTED_PASS", method)
+          PY
+            )
+          done
+          git worktree remove --force "$RUNNER_TEMP/bce-red"
+          git worktree remove "$RUNNER_TEMP/bce-green"
