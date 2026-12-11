@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Public stock TrueNAS 25.10.7 account HIL; disposable synthetic guest only."""
+# R81 native opt-in: one disposable stock 25.10.7 account lifecycle qualification.
 from __future__ import annotations
 
 import argparse
