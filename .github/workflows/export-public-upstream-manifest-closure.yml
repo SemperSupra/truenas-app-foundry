@@ -1,0 +1,89 @@
+name: Export exact public upstream manifest requirements
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-public-upstream-manifest-closure.yml'
+permissions:
+  contents: read
+jobs:
+  public-upstream:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-upstream-module-manifest-closure-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: go.etcd.io/bbolt
+            version: v1.5.0
+            artifact: bbolt
+          - module: golang.org/x/oauth2
+            version: v0.35.0
+            artifact: oauth2
+    steps:
+      - name: Fetch public root and exact requirements declared by its manifest
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+          GOENV: "off"
+          GOWORK: "off"
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ""
+          GONOSUMDB: ""
+          ROOT_MODULE: ${{ matrix.module }}
+          ROOT_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/public-upstream"
+          export GOMODCACHE="$RUNNER_TEMP/public-upstream-cache"
+          mkdir -m 700 "$out" "$RUNNER_TEMP/public-upstream-input"
+          cd "$RUNNER_TEMP/public-upstream-input"
+          printf 'module example.invalid/public-upstream-custody\n\ngo 1.25.0\n' > go.mod
+          python3 - "$out" <<'PY'
+          import hashlib, json, os, pathlib, re, shutil, subprocess, sys
+          out = pathlib.Path(sys.argv[1])
+          def download(module, version):
+              result = subprocess.check_output(["go","mod","download","-json",module+"@"+version],timeout=180)
+              d = json.loads(result)
+              assert d["Path"] == module and d["Version"] == version and not d.get("Error")
+              assert re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",d["Sum"])
+              assert re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",d["GoModSum"])
+              return d
+          root = download(os.environ["ROOT_MODULE"],os.environ["ROOT_VERSION"])
+          upstream = json.loads(subprocess.check_output(["go","mod","edit","-json",root["GoMod"]],timeout=30))
+          assert upstream["Module"]["Path"] == root["Path"] and not upstream.get("Replace")
+          req = [(x["Path"],x["Version"]) for x in upstream.get("Require",[])]
+          assert 0 < len(req) <= 48 and len(req) == len(set(req))
+          downloads = [root] + [download(module,version) for module,version in req]
+          def escape_go(s):
+              return ''.join('!'+c.lower() if 'A'<=c<='Z' else c for c in s)
+          receipts, total = [], 0
+          for d in downloads:
+              module,version = d["Path"],d["Version"]
+              assert re.fullmatch(r"[A-Za-z0-9._~/-]+",module)
+              assert all(x not in ('','.','..') for x in module.split('/'))
+              assert re.fullmatch(r"v[A-Za-z0-9.+-]+",version)
+              dest = out/escape_go(module)/"@v"
+              dest.mkdir(parents=True,exist_ok=True)
+              files = {}
+              for field,suffix in (("Info",".info"),("GoMod",".mod"),("Zip",".zip")):
+                  src=pathlib.Path(d[field])
+                  assert src.is_file() and 0 < src.stat().st_size <= 32*1024*1024
+                  total += src.stat().st_size
+                  assert total <= 128*1024*1024
+                  target=dest/(escape_go(version)+suffix)
+                  shutil.copyfile(src,target)
+                  files[str(target.relative_to(out))]={"size":target.stat().st_size,"sha256":hashlib.sha256(target.read_bytes()).hexdigest()}
+              receipts.append({"module":module,"version":version,"sum":d["Sum"],"go_mod_sum":d["GoModSum"],"files":files})
+          (out/"receipt.json").write_text(json.dumps({"schema":"public-upstream-manifest-custody/v1","root":root["Path"]+"@"+root["Version"],"modules":receipts,"module_bytes":total,"private_source_included":False,"product_tested":False},sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Retain original authenticated dependency files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-upstream-${{ matrix.artifact }}-manifest-closure
+          path: ${{ runner.temp }}/public-upstream/
+          if-no-files-found: error
+          retention-days: 7
