@@ -80,7 +80,7 @@ jobs:
           retention-days: 7
 
   public-stock-truenas-t2:
-    if: ${{ !contains(github.event.head_commit.message, '[no-native]') }}
+    if: ${{ contains(github.event.head_commit.message, '[native-t2]') }}
     name: Exact stock TrueNAS 25.10.7 public KVM T2 only
     runs-on: ubuntu-24.04
     timeout-minutes: 80
