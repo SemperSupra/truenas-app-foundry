@@ -32,7 +32,8 @@ jobs:
           test "$(git -C upstream hash-object "$root/ix_values.yaml")" = cf903c69c25b279296ac18ccc0b9da47a3797b29
           python3 -m venv "$RUNNER_TEMP/searxng-ioc"
           "$RUNNER_TEMP/searxng-ioc/bin/python" -m pip install --disable-pip-version-check --quiet 'PyYAML==6.0.2'
-          "$RUNNER_TEMP/searxng-ioc/bin/python" -m unittest -v tests/test_qualify_searxng_ioc_catalog.py
+          "$RUNNER_TEMP/searxng-ioc/bin/python" -m unittest discover -s tests -p test_qualify_searxng_ioc_catalog.py -v
+          rm -rf upstream/ix-dev/community/searxng
           cp -a "upstream/$root" upstream/ix-dev/community/searxng
           "$RUNNER_TEMP/searxng-ioc/bin/python" tools/qualify_searxng_native_ingress.py prepare upstream/ix-dev/community/searxng/templates/test_values
           for spec in exposed loopback; do
