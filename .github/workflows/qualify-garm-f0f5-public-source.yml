@@ -1,0 +1,73 @@
+name: Qualify GARM F0-F5 public donor source intake
+
+on:
+  pull_request:
+    paths:
+      - 'tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py'
+      - 'tools/rdte/test_garm_public_f0f5_probe.py'
+      - '.github/workflows/qualify-garm-f0f5-public-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-donor-parity:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate public source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Qualify exact GARM native-probe source and conservative behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py tools/rdte/test_garm_public_f0f5_probe.py
+          python3 -m unittest -v tools/rdte/test_garm_public_f0f5_probe.py
+      - name: Fetch immutable public source-donor for three-field constructive diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          donor=8744304c3c0a332460b1c5db97a2fb1e9562b222
+          mkdir -p "$RUNNER_TEMP/garm-donor"
+          git -C "$RUNNER_TEMP/garm-donor" init -q
+          git -C "$RUNNER_TEMP/garm-donor" remote add origin https://github.com/SemperSupra/agent-dispatch.git
+          git -C "$RUNNER_TEMP/garm-donor" fetch -q --depth=1 origin "$donor"
+          git -C "$RUNNER_TEMP/garm-donor" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/garm-donor" rev-parse HEAD)" = "$donor"
+          test "$(git -C "$RUNNER_TEMP/garm-donor" rev-parse "$donor:scripts/truenas_middleware_garm_f0_f5_probe.py")" = 5b7d1b218af0099b631932a85d181b1085df72cd
+          python3 - "$RUNNER_TEMP/garm-donor/scripts/truenas_middleware_garm_f0_f5_probe.py" tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py <<'PY'
+          import pathlib,sys
+          source=pathlib.Path(sys.argv[1]).read_text()
+          current=pathlib.Path(sys.argv[2]).read_text()
+          changes={
+            'ghcr.io/sempersupra/garm-appliance@sha256:1af67841ddd4589e3798dcda8be49230565c849d07ab57fd05899432dcdabca9': 'ghcr.io/sempersupra/garm-appliance@sha256:422d1e14ca7477dc043d0e40d2bdf3bddde8041eadee88d8fa7526632d74ae95',
+            'EXPECTED_CONTROLLER_SOURCE = "8a72cb23deacc712786945ac5e7ee63f8b4976d6"': 'EXPECTED_CONTROLLER_SOURCE = "59eeda11e81eb6247c75751521dec7a61db17f4b"',
+            'EXPECTED_PROVIDER_SOURCE = "14535745dc3aa3c0b5466da7c704bca4d23dcec5"': 'EXPECTED_PROVIDER_SOURCE = "9b42592fdf9b1d9b9b9a4f153805b0dfea5bbb90"',
+          }
+          for old,new in changes.items():
+            assert source.count(old)==1, 'donor source unexpected'
+            source=source.replace(old,new)
+          assert source==current, 'unreviewed source delta detected'
+          print('GARM_PUBLIC_EXACT_DONOR_THREE_PIN_PARITY_PASS')
+          PY
+      - name: Record non-native source-intake evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/garm-f0f5-source"
+          sha256sum tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py > "$RUNNER_TEMP/garm-f0f5-source/source.sha256"
+          python3 - <<'PY' > "$RUNNER_TEMP/garm-f0f5-source/receipt.json"
+          import json,os
+          print(json.dumps({'schema':'public-garm-f0f5-source-intake/v1','source_commit':os.environ['GITHUB_SHA'],'donor_blob':'5b7d1b218af0099b631932a85d181b1085df72cd','source_differences':'THREE_IMMUTABLE_PUBLIC_PINS_ONLY','native_guest_executed':False,'release_authority':False},sort_keys=True))
+          PY
+      - name: Upload source-only provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: garm-public-f0f5-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/garm-f0f5-source/
+          retention-days: 7
+          if-no-files-found: error
