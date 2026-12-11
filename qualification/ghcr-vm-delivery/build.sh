@@ -4,6 +4,7 @@ umask 077
 export LC_ALL=C
 test "${GITHUB_ACTIONS:-}" = true
 out="$1"; here="$(cd "$(dirname "$0")" && pwd)"
+test ! -e "$out" && test ! -L "$out"
 mkdir -p "$out"
 work="$(mktemp -d "$RUNNER_TEMP/ghcr-vm-build.XXXXXX")"
 cid=""
@@ -37,7 +38,7 @@ truncate -s 64M "$work/esp.img"
 mkfs.vfat -F 32 "$work/esp.img" >/dev/null
 mmd -i "$work/esp.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$work/esp.img" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-for i in 1 2; do
+for i in 1; do
   v="0.0.$i-rdte.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
   dest="$out/v$i"; mkdir "$dest"
   printf '%s\n' "$v" | sudo -n tee "$work/root/etc/fdy-fixture-version" >/dev/null
@@ -56,3 +57,7 @@ for i in 1 2; do
   python3 "$here/contract.py" verify "$dest" "$work/retained/spec.json" "$v" "$source_sha"
   echo "BUILT_VERSION $v bytes=$(stat -c %s "$dest/system.qcow2")"
 done
+# Export the exact separate synthetic retained slots, not a second SYSTEM.
+mkdir "$out/retained"
+cp "$work/retained/"{config.raw,dataa.raw,datab.raw,spec.json,spec.tsv} "$out/retained/"
+python3 "$here/contract.py" verify "$out/v1" "$out/retained/spec.json" "0.0.1-rdte.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" "$source_sha" >/dev/null

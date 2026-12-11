@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Public synthetic delivery contract, using existing Foundry identity inspectors."""
-import hashlib, json, os, pathlib, re, sys
+import hashlib, json, os, pathlib, re, sys, tarfile
 from tools.foundry_workload_artifact import canonical_digest
 from tools.foundry_retained_state import state_contract, inspect_layout
 
@@ -15,12 +15,27 @@ def write(p,x): p.write_text(json.dumps(x,indent=2,sort_keys=True)+"\n")
 def sha(p):
     with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
 def spec(d):
-    d.mkdir(exist_ok=True,parents=True)
+    # Fixed published synthetic compatibility vector, not a user volume.
+    archive=pathlib.Path(os.environ["FDY_PUBLIC_VECTOR_ARCHIVE"])
+    need(archive.is_file() and not archive.is_symlink(),"regular public vector archive")
+    need(0 < archive.stat().st_size <= 64*1024**2,"bounded public vector archive")
+    need(sha(archive)=="1ed3b775a6d93ed018299cd30877dc09144ec48791bf9e1c9c70a73ac0528a7f","exact public vector archive")
+    member_name="tcrypt-images/vc_1-sha512-xts-aes-hidden"
+    with tarfile.open(archive,mode="r:xz") as tar:
+        matches=[m for m in tar if m.name.removeprefix("./")==member_name]
+        need(len(matches)==1 and matches[0].isfile(),"exact outer-profile fixture member")
+        m=matches[0]
+        need(0 < m.size <= 64*1024**2 and m.size%512==0 and m.size not in (16*1024**2,48*1024**2),"bounded distinct retained size")
+        f=tar.extractfile(m)
+        need(f is not None,"public vector member")
+        with f:
+            encrypted=f.read(m.size+1)
+        need(len(encrypted)==m.size,"exact public vector length")
+    d.mkdir(parents=True,exist_ok=False)
     s={}
     for name,mb in (("config",16),("dataa",32),("datab",48)):
-        size=mb*1024*1024
-        data=hashlib.shake_256(("foundry-fixture-"+name).encode()).digest(size)
-        s[name]={"size":size,"sha256":hashlib.sha256(data).hexdigest()}
+        data=encrypted if name=="dataa" else hashlib.shake_256(("foundry-fixture-"+name).encode()).digest(mb*1024*1024)
+        s[name]={"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}
         (d/(name+".raw")).write_bytes(data)
     write(d/"spec.json",s)
     (d/"spec.tsv").write_text("".join(f"{n} {v['size']} {v['sha256']}\n" for n,v in s.items()))

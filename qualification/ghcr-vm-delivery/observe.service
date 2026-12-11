@@ -1,11 +1,13 @@
 [Unit]
-Description=Disposable native boot and retained-byte observer
+Description=One-shot disposable fixed-volume read-only control
 After=local-fs.target systemd-udev-trigger.service
 [Service]
-Type=simple
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=240
 ExecStart=/usr/local/sbin/fdy-observe
 StandardOutput=journal+console
 StandardError=journal+console
-Restart=on-failure
+Restart=no
 [Install]
 WantedBy=multi-user.target
