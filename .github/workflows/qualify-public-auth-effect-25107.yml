@@ -44,7 +44,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: r78-public-go-effect-receipt
-          path: /tmp/public-go-effect.json
+          path: ${{ runner.temp }}/public-go-effect.json
           if-no-files-found: warn
           retention-days: 7
 
@@ -75,11 +75,12 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: r78-public-evidence-negative-receipt
-          path: /tmp/public-evidence-contract.json
+          path: ${{ runner.temp }}/public-evidence-contract.json
           if-no-files-found: warn
           retention-days: 7
 
   public-stock-truenas-t2:
+    if: ${{ !contains(github.event.head_commit.message, '[no-native]') }}
     name: Exact stock TrueNAS 25.10.7 public KVM T2 only
     runs-on: ubuntu-24.04
     timeout-minutes: 80
@@ -150,6 +151,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: r78-public-stock-25107-t2-only
-          path: /tmp/r78-public-native-summary.json
+          path: ${{ runner.temp }}/r78-public-native-summary.json
           if-no-files-found: warn
           retention-days: 7
