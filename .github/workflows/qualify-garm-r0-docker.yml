@@ -1,0 +1,77 @@
+name: Public GARM R0 real Docker metadata qualification
+
+on:
+  pull_request:
+    paths:
+      - 'tools/rdte/garm_r0_docker_native.py'
+      - 'tools/rdte/test_garm_r0_docker_native.py'
+      - 'tools/rdte/garm_r0_docker_drift.py'
+      - 'tools/rdte/test_garm_r0_docker_drift.py'
+      - '.github/workflows/qualify-garm-r0-docker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-garm-r0-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted-docker:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Hosted Docker metadata ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - name: Checkout public candidate, no persisted token
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test public Docker observation source and safety cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/garm_r0_docker_native.py tools/rdte/test_garm_r0_docker_native.py
+          python3 -m unittest -v tools/rdte/test_garm_r0_docker_native.py
+          python3 -m unittest -v tools/rdte/test_garm_r0_docker_drift.py
+          test -x /usr/bin/docker
+          test "$(id -u)" -ne 0
+      - name: Inspect isolated real public Docker image and retain bounded evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) platform=linux/amd64 ;;
+            ARM64) platform=linux/arm64 ;;
+            *) exit 1 ;;
+          esac
+          docker pull --platform "$platform" alpine:3.21
+          ref="$(docker image inspect alpine:3.21 --format '{{index .RepoDigests 0}}')"
+          [[ "$ref" =~ ^((docker\.io/)?(library/)?alpine)@sha256:[0-9a-f]{64}$ ]]
+          cid=""
+          cleanup() { if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi; }
+          trap cleanup EXIT
+          cid="$(docker run -d --rm --pull never --platform "$platform" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --pids-limit 32 --memory 128m --cpus 0.5 --entrypoint /bin/sh "$ref" -c 'sleep 90')"
+          python3 tools/rdte/garm_r0_docker_native.py --observe --container-id "$cid" --expected-ref "$ref" --out "$RUNNER_TEMP/garm-r0-hosted-docker.json"
+          python3 tools/rdte/garm_r0_docker_native.py --validate "$RUNNER_TEMP/garm-r0-hosted-docker.json"
+          # Induce a controlled stop of a second disposable hosted container,
+          # after image inspection but before the final container read.
+          python3 -m tools.rdte.garm_r0_docker_drift --expected-ref "$ref"
+          sha256sum "$RUNNER_TEMP/garm-r0-hosted-docker.json" > "$RUNNER_TEMP/garm-r0-hosted-docker.sha256"
+          echo 'Real public Docker metadata observed; NOT TrueNAS native acceptance or release authority.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload public-only Docker metadata evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: garm-r0-docker-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/garm-r0-hosted-docker.json
+            ${{ runner.temp }}/garm-r0-hosted-docker.sha256
+          retention-days: 7
+          if-no-files-found: warn

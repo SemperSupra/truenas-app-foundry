@@ -7,6 +7,8 @@ on:
       - 'tools/validate_truenas_source_contract.py'
       - 'tools/prepare_truenas_platform_values.py'
       - 'tools/test_prepare_truenas_platform_values.py'
+      - 'tools/rdte/validate_garm_r0_middleware_shape.py'
+      - 'tools/rdte/test_garm_r0_middleware_shape.py'
       - '.github/workflows/validate-truenas-source-contract.yml'
       - 'docs/catalog-materialization-parity.md'
       - 'docs/testing-strategy.md'
@@ -87,6 +89,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/validate_truenas_source_contract.py             --profile "$PROFILE"             --source-root .cache/truenas-middleware             --evidence source-contract-evidence.json
+
+      - name: Verify GARM R0 App-readback source shape at exact middleware commit
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools/rdte/test_garm_r0_middleware_shape.py
+          python3 tools/rdte/validate_garm_r0_middleware_shape.py --profile "$PROFILE" --source-root .cache/truenas-middleware
 
       - name: Record public-safe compatibility evidence
         if: always()

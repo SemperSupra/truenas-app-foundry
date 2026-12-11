@@ -1,0 +1,60 @@
+name: Public GARM R0 synthetic qualification
+
+on:
+  pull_request:
+    paths:
+      - 'tools/rdte/garm_r0_synthetic.py'
+      - 'tools/rdte/test_garm_r0_synthetic.py'
+      - '.github/workflows/qualify-garm-r0-synthetic.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-garm-r0-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-contract:
+    name: Synthetic host R0 ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout public candidate, no persisted token
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Compile and run independent public-only R0 checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/rdte/garm_r0_synthetic.py tools/rdte/test_garm_r0_synthetic.py
+          python3 -m unittest -v tools/rdte/test_garm_r0_synthetic.py
+
+      - name: Emit and independently validate synthetic evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/rdte/garm_r0_synthetic.py --emit "$RUNNER_TEMP/garm-r0-synthetic.json"
+          python3 tools/rdte/garm_r0_synthetic.py --validate "$RUNNER_TEMP/garm-r0-synthetic.json"
+          sha256sum "$RUNNER_TEMP/garm-r0-synthetic.json" > "$RUNNER_TEMP/garm-r0-synthetic.sha256"
+          echo "### Public synthetic host observation" >> "$GITHUB_STEP_SUMMARY"
+          echo "R0 synthetic contract PASS on $RUNNER_ARCH; no TrueNAS native read, authority or mutation." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain synthetic-only evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: garm-r0-public-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/garm-r0-synthetic.json
+            ${{ runner.temp }}/garm-r0-synthetic.sha256
+          retention-days: 7
+          if-no-files-found: error
