@@ -160,12 +160,55 @@ def correlate(expected, index, payload):
     return out
 
 
+PROJECTION_FLAGS = ("source_custody_attested", "native_execution_proven",
+                    "resource_admission_inferred", "native_launch_authorized",
+                    "mutation_authorized", "release_admitted")
+PROJECTION_FIELDS = set(PROJECTION_FLAGS) | {
+    "schema", "classification", "phase", "workload_state", "attempt_sha256",
+    "observation_id", "product_payload_sha256", "runtime_witness_payload_sha256",
+    "runtime_properties", "workload_retirement", "native_F2_F6",
+}
+
+
+def validate_projection(receipt):
+    """Guard the external/retained receipt boundary before rendering any view.
+
+    Consistency only: no signature, provenance, independent effect or admission
+    inferred from a well-formed retained receipt.
+    """
+    bce.require(type(receipt) is dict and set(receipt) == PROJECTION_FIELDS,
+                "projection receipt shape")
+    bce.require(receipt["schema"] == "bce-runtime-observation-projection/v1" and
+                all(receipt[k] is False for k in PROJECTION_FLAGS) and
+                receipt["native_F2_F6"] == "NOT_RUN" and
+                receipt["workload_retirement"] == "UNKNOWN", "non-authorizing projection required")
+    phase = receipt["phase"]
+    bce.require(isinstance(phase, str) and phase in observer.PHASES and
+                receipt["workload_state"] == observer.PHASES[phase][0],
+                "projection phase/state mismatch")
+    bce.require(valid_hash(receipt["attempt_sha256"]) and
+                valid_hash(receipt["product_payload_sha256"]) and
+                isinstance(receipt["observation_id"], str) and
+                0 < len(receipt["observation_id"]) <= 128 and
+                bool(receipt["observation_id"].strip()), "projection identity mismatch")
+    classification = receipt["classification"]
+    witness = receipt["runtime_witness_payload_sha256"]
+    runtime = receipt["runtime_properties"]
+    if classification == "INDEPENDENT_RUNTIME_WITNESS_REQUIRED":
+        bce.require(witness is None and runtime == "UNKNOWN",
+                    "missing witness projection mismatch")
+    elif classification == "PARTIAL_EVIDENCE_CONSISTENT_NOT_ADMITTED":
+        expected = ("MATCHED_MINIMIZED_WITNESS" if receipt["workload_state"] == "RUNNING"
+                    else "NO_RUNNING_WORKLOAD_REPORTED")
+        bce.require(valid_hash(witness) and witness != receipt["product_payload_sha256"] and
+                    runtime == expected, "joined witness projection mismatch")
+    else:
+        raise bce.ContractError("unknown projection classification")
+
+
 def project_views(receipt):
-    """Three views of one immutable result; no actions or credentials."""
-    bce.require(receipt.get("schema") == "bce-runtime-observation-projection/v1" and
-                receipt.get("mutation_authorized") is False and
-                receipt.get("native_launch_authorized") is False and
-                receipt.get("release_admitted") is False, "non-authorizing projection required")
+    """Three views of one validated immutable result; no actions or credentials."""
+    validate_projection(receipt)
     text = ("Runtime witness consistent; native admission not established."
             if receipt["classification"] == "PARTIAL_EVIDENCE_CONSISTENT_NOT_ADMITTED"
             else "Independent runtime witness missing; runtime properties unknown.")
