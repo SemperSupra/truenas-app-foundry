@@ -1,0 +1,70 @@
+name: Public fixed-volume VM control artifact (build only)
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/build-fixed-volume-vm-control.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/fixed-volume-vm-control-20261211' && github.base_ref == 'rdte/ghcr-vm-delivery-20261130' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Validate source and acquire public fixture only
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          bash -n qualification/ghcr-vm-delivery/build.sh
+          bash -n qualification/ghcr-vm-delivery/observe.sh
+          python3 -m py_compile qualification/ghcr-vm-delivery/contract.py
+          curl -fsSL --max-time 120 'https://raw.githubusercontent.com/mbroz/cryptsetup/3c3a8210e4927b5ce06481f91468c6ad9779b3aa/tests/tcrypt-images.tar.xz' -o "$RUNNER_TEMP/public-fixture.tar.xz"
+          printf '%s  %s\n' 1ed3b775a6d93ed018299cd30877dc09144ec48791bf9e1c9c70a73ac0528a7f "$RUNNER_TEMP/public-fixture.tar.xz" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-utils grub-common grub-efi-amd64-bin gdisk dosfstools mtools e2fsprogs
+      - name: Build one exact synthetic SYSTEM and retained fixtures without boot
+        run: |
+          set -euo pipefail
+          if docker image inspect fdy-minimal-rootfs:local >/dev/null 2>&1; then exit 1; fi
+          trap 'docker image rm fdy-minimal-rootfs:local >/dev/null 2>&1 || true; rm -f "$RUNNER_TEMP/public-fixture.tar.xz"' EXIT
+          export FDY_PUBLIC_VECTOR_ARCHIVE="$RUNNER_TEMP/public-fixture.tar.xz"
+          bash qualification/ghcr-vm-delivery/build.sh "$RUNNER_TEMP/fixed-volume-control"
+          python3 - "$RUNNER_TEMP/fixed-volume-control" <<'PY'
+          import hashlib,json,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          names={"v1/system.qcow2","v1/release.json","v1/packages.tsv","retained/config.raw","retained/dataa.raw","retained/datab.raw","retained/spec.json","retained/spec.tsv"}
+          assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}==names
+          spec=json.loads((root/"retained/spec.json").read_text())
+          assert set(spec)=={"config","dataa","datab"}
+          files={}
+          for n in sorted(names):
+              p=root/n
+              assert p.is_file() and not p.is_symlink()
+              with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+              files[n]={"sha256":digest,"bytes":p.stat().st_size}
+          for n,s in spec.items():
+              assert files["retained/"+n+".raw"]=={"sha256":s["sha256"],"bytes":s["size"]}
+          release=json.loads((root/"v1/release.json").read_text())
+          assert release["envelope"]["artifact"]["sha256"]=="sha256:"+files["v1/system.qcow2"]["sha256"]
+          r={"classification":"PUBLIC_FIXED_VOLUME_VM_BUILT_NOT_ADMITTED","files":files,
+             "source_sha":release["source_sha"],"materialization_identity":release["materialization_identity"],
+             "native_executed":False,"read_only_effect_verified":False,"native_launch_authorized":False,
+             "product_acceptance_inferred":False}
+          (root/"build-receipt.json").write_text(json.dumps(r,sort_keys=True,indent=2)+"\n")
+          print(json.dumps(r,sort_keys=True))
+          PY
+      - name: Retain immutable build-only synthetic artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fixed-volume-vm-control
+          path: ${{ runner.temp }}/fixed-volume-control/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
