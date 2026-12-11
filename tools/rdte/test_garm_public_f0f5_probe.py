@@ -73,7 +73,7 @@ class PublishedImageProbeIntake(unittest.TestCase):
     def test_missing_control_cannot_start_native(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises((OSError, RuntimeError)):
-                mod.load_control(pathlib.Path(td), CONTROLLER, "25.04.2.6", "", "", "")
+                mod.load_control(pathlib.Path(td), CONTROLLER, "25.04.2.6", "", "", "", "")
 
     def test_product_client_is_source_only_in_this_test(self):
         self.assertTrue(PROBE.is_file())
