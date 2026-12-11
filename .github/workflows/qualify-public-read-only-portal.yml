@@ -1,0 +1,113 @@
+name: Public read-only portal behavior and lifecycle
+on:
+  pull_request:
+    paths:
+      - 'tools/fixtures/read-only-portal/**'
+      - '.github/workflows/qualify-public-read-only-portal.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-interface:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise local HTTP and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/fixtures/read-only-portal
+          work="$(mktemp -d)"
+          mkdir "$work/state"
+          python3 -m py_compile portal.py
+          python3 portal.py serve --state "$work/state" > "$work/port" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+          for n in $(seq 1 50); do test ! -s "$work/port" || break; sleep .1; done
+          test -s "$work/port"
+          python3 --version
+          python3 portal.py check --port "$(cat "$work/port")"
+  browser-interface:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install public pinned browser test client in scratch
+        run: |
+          python3 -m venv "$RUNNER_TEMP/portal-browser-venv"
+          "$RUNNER_TEMP/portal-browser-venv/bin/pip" install 'playwright==1.56.0'
+      - name: Execute actual browser search and compare HTTP and CLI identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/fixtures/read-only-portal
+          work="$(mktemp -d)"
+          mkdir "$work/state"
+          py="$RUNNER_TEMP/portal-browser-venv/bin/python"
+          "$py" portal.py serve --state "$work/state" > "$work/port" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+          for n in $(seq 1 50); do test ! -s "$work/port" || break; sleep .1; done
+          test -s "$work/port"
+          google-chrome --version || chromium --version
+          "$py" portal.py check --port "$(cat "$work/port")" --browser
+  compose-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Pull public image and qualify retained state
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/fixtures/read-only-portal
+          work="$(mktemp -d)"
+          export FIXTURE_STATE="$work/state"
+          mkdir "$FIXTURE_STATE"
+          sudo chown 65532:65532 "$FIXTURE_STATE"
+          export FIXTURE_IMAGE=""
+          cleanup() {
+            if [[ -n "$FIXTURE_IMAGE" ]]; then docker compose -p portalfixture down --remove-orphans || true; fi
+            sudo rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          docker pull python:3.13-slim
+          FIXTURE_IMAGE="$(docker image inspect python:3.13-slim --format '{{index .RepoDigests 0}}')"
+          [[ "$FIXTURE_IMAGE" =~ ^(docker.io/library/)?python@sha256:[0-9a-f]{64}$ ]]
+          echo "PUBLIC_BASE_IMAGE=$FIXTURE_IMAGE"
+          docker compose -p portalfixture config --format json > "$work/rendered.json"
+          python3 - "$work/rendered.json" <<'PY'
+          import json, os, sys
+          x = json.load(open(sys.argv[1]))['services']['portal']
+          assert x['image'] == os.environ['FIXTURE_IMAGE']
+          assert x['user'] == '65532:65532' and x['read_only'] is True
+          assert x['cap_drop'] == ['ALL'] and 'no-new-privileges:true' in x['security_opt']
+          assert sorted((v['target'],v.get('read_only',False)) for v in x['volumes']) == [('/fixture/portal.py', True),('/state',False)]
+          assert x['ports'][0]['host_ip'] == '127.0.0.1'
+          PY
+          first=""
+          for generation in 1 2; do
+            docker compose -p portalfixture up -d
+            port="$(docker compose -p portalfixture port portal 8080 | awk -F: '{print $NF}')"
+            for n in $(seq 1 50); do
+              curl -fsS --max-time 1 "http://127.0.0.1:$port/healthz" > "$work/health" && break
+              sleep .2
+            done
+            python3 portal.py check --port "$port"
+            id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["instance"])' "$work/health")"
+            if [[ "$generation" == 1 ]]; then first="$id"; else [[ "$id" == "$first" ]]; fi
+            [[ "$(sudo cat "$FIXTURE_STATE/instance.txt")" == "$first" ]]
+            container="$(docker compose -p portalfixture ps -q portal)"
+            docker inspect "$container" --format '{{json .HostConfig}}' | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ReadonlyRootfs"] and not x["Privileged"] and "ALL" in x["CapDrop"]'
+            docker compose -p portalfixture down --remove-orphans
+            echo "GENERATION_$generation PASS"
+          done
+          echo "PUBLIC_SYNTHETIC_OCI_RECREATE_PASS"
+          echo "NOT_NATIVE_TRUENAS_NOT_PRODUCT"

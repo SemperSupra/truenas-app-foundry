@@ -1,0 +1,25 @@
+services:
+  portal:
+    image: ${FIXTURE_IMAGE:?exact public image digest required}
+    user: "65532:65532"
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 1.0
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "/fixture/portal.py", "serve", "--host", "0.0.0.0", "--port", "8080", "--state", "/state"]
+    ports: ["127.0.0.1::8080"]
+    volumes:
+      - type: bind
+        source: ./portal.py
+        target: /fixture/portal.py
+        read_only: true
+      - type: bind
+        source: ${FIXTURE_STATE:?disposable state directory required}
+        target: /state
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
