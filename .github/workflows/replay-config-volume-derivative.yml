@@ -1,0 +1,47 @@
+name: Replay exact imported public configuration control
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [rdte/config-volume-oci-projection-20261211]
+    paths:
+      - 'tools/fixtures/config-volume-control/replay_derivative.py'
+      - '.github/workflows/replay-config-volume-derivative.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  public-imported-effects:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/config-volume-imported-effects-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: public-config-volume-control
+          path: ${{ runner.temp }}/exact-parent
+          run-id: 48759559259
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: config-volume-oci-transport
+          path: ${{ runner.temp }}/exact-transport
+          run-id: 48761347684
+          github-token: ${{ github.token }}
+      - name: Read-only exact-byte preflight
+        run: |
+          python3 tools/fixtures/config-volume-control/replay_derivative.py --parent "$RUNNER_TEMP/exact-parent" --transport "$RUNNER_TEMP/exact-transport"
+      - name: Replay exact imported public fixture without rebuilding
+        run: |
+          python3 tools/fixtures/config-volume-control/replay_derivative.py --parent "$RUNNER_TEMP/exact-parent" --transport "$RUNNER_TEMP/exact-transport" --out "$RUNNER_TEMP/imported-effects"
+      - name: Retain minimized replay evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: config-volume-imported-effects
+          path: ${{ runner.temp }}/imported-effects/
+          if-no-files-found: warn
+          retention-days: 7
