@@ -1,0 +1,10 @@
+{
+  "schema": "foundry-native-truenas-platform-t5-request/v1",
+  "request_id": "fndry-t5-25-04-2-6-20261211-qual01",
+  "version": "25.04.2.6",
+  "rung": "t5",
+  "t3_run_id": 48752871025,
+  "t3_head_sha": "6de7fb249209415ed462a0b1d4d7af324e6f7fa0",
+  "t3_artifact_id": 16503748139,
+  "scope": "public-disposable-platform-nginx-only"
+}
