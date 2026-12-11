@@ -64,6 +64,12 @@ def collect_storage(call, read_graph, *, expected_graph, session_identity, obser
     # Verify both observations around a bounded actual byte read. Comparing the
     # expected digest alone would be circular. Password bytes are never read.
     before = storage_sample(call)
+    # First validate scope and owned file metadata without reading any bytes.
+    # The expected digest is only a placeholder for this precheck.
+    precheck = readback.map_readbacks(**before, graph_sha256=graph_sha,
+                 session_identity=session_identity, observation_id=observation_id)
+    bce.require(precheck["files"]["graph.json"]["size"] == len(expected_graph),
+                "graph stat size mismatch before read")
     raw = read_graph(bce.MOUNT + "/graph.json", GRAPH_LIMIT)
     bce.require(type(raw) is bytes and 0 < len(raw) <= GRAPH_LIMIT and raw == expected_graph,
                 "observed synthetic graph bytes drift")
@@ -75,6 +81,8 @@ def collect_storage(call, read_graph, *, expected_graph, session_identity, obser
     bce.require(retention.normalized_state(mapped[0], graph_sha) ==
                 retention.normalized_state(mapped[1], graph_sha),
                 "retained metadata changed during graph read")
+    bce.require(mapped[1]["files"]["graph.json"]["size"] == len(raw),
+                "graph stat size mismatch after read")
     return mapped[1]
 
 

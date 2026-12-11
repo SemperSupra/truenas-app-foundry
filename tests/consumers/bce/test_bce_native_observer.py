@@ -18,6 +18,7 @@ class Harness:
         self.state = state
         self.generation = generation
         self.readbacks = fixture()
+        self.readbacks["file_stats"]["graph.json"]["size"] = len(GRAPH)
         self.calls = []
         self.reads = []
         self.requests = []
@@ -125,6 +126,19 @@ class ObserverTests(unittest.TestCase):
         h.read_graph = read
         with self.assertRaisesRegex(bce.ContractError, "metadata changed"):
             h.phase("created", self.baseline())
+
+    def test_precheck_refuses_foreign_scope_before_reading_graph(self):
+        for kind in ("owner", "mount", "size"):
+            h = Harness()
+            if kind == "owner":
+                h.readbacks["dataset_rows"][0]["user_properties"] = {}
+            elif kind == "mount":
+                h.readbacks["file_stats"]["graph.json"]["mount_id"] = 99
+            else:
+                h.readbacks["file_stats"]["graph.json"]["size"] += 1
+            with self.subTest(kind=kind), self.assertRaises(bce.ContractError):
+                h.phase("seeded")
+            self.assertEqual(h.reads, [])
 
     def test_api_status_concepts_and_capability_drift(self):
         baseline = self.baseline()
