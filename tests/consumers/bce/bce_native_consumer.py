@@ -88,7 +88,15 @@ def identity(compose):
 
 def observed_config_matches(compose, actual):
     """Require the independent observed service configuration to match our bounded fixture."""
-    require(isinstance(actual, dict) and actual == compose, "native config or fixture scope drift")
+    require(isinstance(compose, dict) and isinstance(actual, dict), "missing normalized config")
+    # Python structural equality conflates booleans and numbers (True == 1).
+    # Compare canonical JSON representations to preserve the observed JSON types.
+    try:
+        expected_json = json.dumps(compose, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        actual_json = json.dumps(actual, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ContractError("non-JSON normalized config") from exc
+    require(actual_json == expected_json, "native config or fixture scope drift")
     return identity(actual)
 
 
@@ -108,10 +116,14 @@ def intent(compose, operation, token=None):
 
 def plan_only(observed, compose, operation, registry, token=None):
     """Delegate decisions to the existing planners; outer native authority stays HELD."""
-    require(observed.get("system", {}).get("version") in (TARGET, "TrueNAS-" + TARGET), "wrong exact target")
-    app = observed.get("app", {})
-    require(not app.get("present") or app.get("name") == APP, "foreign App name")
-    require(observed.get("operation", {}).get("state") == "stable", "ambiguous prior operation")
+    require(isinstance(observed, dict), "missing normalized observation")
+    for key in ("system", "app", "ownership", "operation", "capabilities"):
+        require(isinstance(observed.get(key), dict), "missing normalized " + key)
+    require(observed["system"].get("version") in (TARGET, "TrueNAS-" + TARGET), "wrong exact target")
+    app = observed["app"]
+    require(type(app.get("present")) is bool, "unknown App presence")
+    require(not app["present"] or app.get("name") == APP, "foreign App name")
+    require(observed["operation"].get("state") == "stable", "ambiguous prior operation")
     if operation == "MATERIALIZE":
         decision = lifecycle.target.plan(observed, desired(compose), registry)
     else:
@@ -123,14 +135,23 @@ def plan_only(observed, compose, operation, registry, token=None):
 
 def verify_http_evidence(observation, graph_sha256, expected_graph_identity):
     """Check normalized independent synthetic API evidence, never self-assert native PASS."""
-    require(observation.get("health_status") == 200, "missing healthy endpoint")
-    require(observation.get("unauthenticated_status") == 401, "anonymous access not rejected")
-    require(observation.get("wrong_password_status") == 401, "incorrect password not rejected")
-    require(observation.get("authenticated_status") == 200, "authenticated graph unavailable")
+    require(isinstance(observation, dict), "missing HTTP observation")
+    require(isinstance(graph_sha256, str) and SHA256.fullmatch(graph_sha256), "expected graph SHA256 required")
+    require(isinstance(expected_graph_identity, str) and bool(expected_graph_identity.strip()),
+            "expected graph identity required")
+    for key, expected, reason in (
+        ("health_status", 200, "missing healthy endpoint"),
+        ("unauthenticated_status", 401, "anonymous access not rejected"),
+        ("wrong_password_status", 401, "incorrect password not rejected"),
+        ("authenticated_status", 200, "authenticated graph unavailable"),
+    ):
+        status = observation.get(key)
+        require(type(status) is int and status == expected, reason)
     require(observation.get("authority_status") == "pinned-preview-not-normative", "authority promotion")
     require(observation.get("graph_sha256") == graph_sha256, "retained graph file digest drift")
     require(observation.get("graph_identity") == expected_graph_identity, "retained graph API content drift")
-    require(observation.get("file_secret_uid") == 65532 and observation.get("file_secret_mode") == "0400", "insecure secret")
+    uid = observation.get("file_secret_uid")
+    require(type(uid) is int and uid == 65532 and observation.get("file_secret_mode") == "0400", "insecure secret")
     require(observation.get("product_mounts_read_only") is True, "mutable product mount")
     require(observation.get("external_engine_configured") is False, "external research not disabled")
     return {"classification": "OBSERVATION_CONTRACT_MATCH", "native_F2_F6": "NOT_RUN"}

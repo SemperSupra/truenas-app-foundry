@@ -1,7 +1,7 @@
-name: R075 BCE native consumer contract (source-only)
+name: R076 BCE native observation contract (source-only)
 on:
   push:
-    branches: [rdte/bce-r075-disposable-native-consumer-contract-20261211]
+    branches: [rdte/bce-r076-native-observation-contract-20261211]
 permissions:
   contents: read
 jobs:

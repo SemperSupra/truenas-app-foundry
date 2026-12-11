@@ -88,6 +88,45 @@ class ContractTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(bce.ContractError):
                 bce.verify_http_evidence(dict(evidence, **{key: value}), GRAPH, "fixture-graph")
 
+    def test_native_config_preserves_json_types(self):
+        for field, value in (("read_only", 1), ("pids_limit", 64.0), ("mem_limit", float("nan"))):
+            drift = copy.deepcopy(self.compose)
+            drift["services"][bce.SERVICE][field] = value
+            with self.subTest(field=field), self.assertRaises(bce.ContractError):
+                bce.observed_config_matches(self.compose, drift)
+        self.assertEqual(bce.observed_config_matches(self.compose, copy.deepcopy(self.compose)),
+                         bce.identity(self.compose))
+
+    def test_incomplete_or_untyped_planning_observation(self):
+        for key in ("system", "app", "ownership", "operation", "capabilities"):
+            missing = copy.deepcopy(self.observed)
+            missing.pop(key)
+            with self.subTest(key=key), self.assertRaises(bce.ContractError):
+                bce.plan_only(missing, self.compose, "MATERIALIZE", self.registry)
+        for presence in (None, 0, 1, "false"):
+            malformed = copy.deepcopy(self.observed)
+            malformed["app"]["present"] = presence
+            with self.subTest(presence=presence), self.assertRaises(bce.ContractError):
+                bce.plan_only(malformed, self.compose, "MATERIALIZE", self.registry)
+
+    def test_untyped_http_or_missing_expected_identity_refused(self):
+        evidence = {"health_status": 200, "unauthenticated_status": 401, "wrong_password_status": 401,
+                    "authenticated_status": 200, "authority_status": "pinned-preview-not-normative",
+                    "graph_sha256": GRAPH, "graph_identity": "fixture-graph", "file_secret_uid": 65532,
+                    "file_secret_mode": "0400", "product_mounts_read_only": True, "external_engine_configured": False}
+        for key in ("health_status", "unauthenticated_status", "wrong_password_status",
+                    "authenticated_status", "file_secret_uid"):
+            for value in (float(evidence[key]), str(evidence[key]), None):
+                with self.subTest(key=key, value=value), self.assertRaises(bce.ContractError):
+                    bce.verify_http_evidence(dict(evidence, **{key: value}), GRAPH, "fixture-graph")
+        for digest, graph_identity in ((None, "fixture-graph"), ("", "fixture-graph"),
+                                       ("x" * 64, "fixture-graph"), (GRAPH, None), (GRAPH, " ")):
+            # An absent expected value must not match an equally absent observed value.
+            with self.subTest(digest=digest, identity=graph_identity), self.assertRaises(bce.ContractError):
+                bce.verify_http_evidence(dict(evidence, graph_sha256=digest, graph_identity=graph_identity),
+                                         digest, graph_identity)
+        self.assertEqual(bce.verify_http_evidence(evidence, GRAPH, "fixture-graph")["native_F2_F6"], "NOT_RUN")
+
 
 if __name__ == "__main__":
     unittest.main()
