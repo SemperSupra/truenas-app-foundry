@@ -1,0 +1,22 @@
+name: R085 BCE independent runtime evidence projection
+on:
+  push:
+    branches: [rdte/bce-r085-independent-runtime-evidence-20261211]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise existing BCE readback and independent witness consumer
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
