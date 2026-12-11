@@ -1,0 +1,38 @@
+name: GARM exact published appliance hosted resource measurement
+on:
+  pull_request:
+    branches:
+      - rdte/garm-f0f5-strict-observation-20261211
+    paths:
+      - 'tools/rdte/measure_garm_hosted_resource.py'
+      - '.github/workflows/qualify-garm-hosted-resource.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hosted-only:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch exact public archive and run isolated host-only measurement
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/garm-resource"
+          gh api repos/SemperSupra/truenas-app-foundry/actions/artifacts/16502897499/zip > "$RUNNER_TEMP/garm-control.zip"
+          # The subprocess does not receive GitHub credentials. No guest or host ports.
+          sudo -n env -i PATH="$PATH" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" python3 tools/rdte/measure_garm_hosted_resource.py --archive "$RUNNER_TEMP/garm-control.zip" --out "$RUNNER_TEMP/garm-resource/receipt.json"
+          jq -e '.classification == "HOSTED_DOCKER_MEASURED_NOT_ADMITTED" and (.trials | length) == 3 and .native_guest_executed == false and .resource_admission_inferred == false and .release_authority == false' "$RUNNER_TEMP/garm-resource/receipt.json"
+          sha256sum tools/rdte/measure_garm_hosted_resource.py > "$RUNNER_TEMP/garm-resource/source.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: garm-hosted-resource-measurement
+          path: ${{ runner.temp }}/garm-resource/
+          if-no-files-found: warn
+          retention-days: 7
