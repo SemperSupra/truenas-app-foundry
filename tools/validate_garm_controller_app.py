@@ -562,6 +562,8 @@ db_file = "/etc/garm/garm.db"
         browser_evidence.write_text(json.dumps(browser, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if browser["classification"] != "RENDERED_FIRST_RUN_OBSERVED":
             raise ValidationError("Rendered WebUI initialization state conflicts with the backend guard")
+        if browser["authentication"] != "AUTHENTICATED_READ_ONLY_OBSERVED":
+            raise ValidationError("Authenticated controller read was not observed and correlated")
 
 
 def validate(public_pull: bool, browser_evidence: Path | None = None) -> dict[str, Any]:
@@ -615,6 +617,12 @@ def validate(public_pull: bool, browser_evidence: Path | None = None) -> dict[st
         }
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        if browser_evidence and browser_evidence.is_file():
+            browser = load_json(browser_evidence)
+            browser["controller_state_scratch_absent"] = not root.exists()
+            browser_evidence.write_text(json.dumps(browser, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            if not browser["controller_state_scratch_absent"]:
+                raise ValidationError("Disposable controller state remains after cleanup")
 
 
 def main() -> int:
