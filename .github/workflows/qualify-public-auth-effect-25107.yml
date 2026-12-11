@@ -1,0 +1,155 @@
+name: Public auth-effect contract and stock TrueNAS 25.10.7 T2
+on:
+  push:
+    branches:
+      - rdte/hlib-public-auth-platform-r78-20261211
+
+permissions:
+  contents: read
+
+jobs:
+  public-go-control:
+    name: Go 1.25 independent synthetic effect + race control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tools/rdte/fixtures/public-auth-effect
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Test original Go synthetic causal fence and race envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          GOTOOLCHAIN=local GOPROXY=off go vet ./...
+          GOTOOLCHAIN=local GOPROXY=off go test -race -v -count=1 ./...
+          python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"public-go-effect.json"
+          v={"schema":"public-auth-effect-go/v1","source_head":os.environ["GITHUB_SHA"],
+             "classification":"SYNTHETIC_GO_RACE_PASS_NOT_PRIVATE_PRODUCT",
+             "go_major_minor":"1.25","private_source_used":False,
+             "native_trueNAS_exercised":False,"provider_effect_verified":False}
+          p.write_text(json.dumps(v,indent=2,sort_keys=True)+"\n")
+          PY
+      - name: Preserve bounded Go source-test receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r78-public-go-effect-receipt
+          path: /tmp/public-go-effect.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  public-evidence-negative:
+    name: Python negative evidence/authority boundary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Adversarial synthetic product-acceptance regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools/rdte/fixtures/public-auth-effect -p 'test_*.py' -v
+          python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"public-evidence-contract.json"
+          v={"schema":"public-evidence-negative/v1","source_head":os.environ["GITHUB_SHA"],
+             "classification":"PUBLIC_SYNTHETIC_EVIDENCE_SHAPE_NOT_AUTHORITY",
+             "tests":"python-stdlib-unittest", "historical_private_verdict_untouched":True,
+             "private_source_used":False, "actual_native_acceptance":False}
+          p.write_text(json.dumps(v,indent=2,sort_keys=True)+"\n")
+          PY
+      - name: Preserve bounded negative-control receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r78-public-evidence-negative-receipt
+          path: /tmp/public-evidence-contract.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  public-stock-truenas-t2:
+    name: Exact stock TrueNAS 25.10.7 public KVM T2 only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    concurrency:
+      group: foundry-native-truenas-heavyweight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Bind exact public vendor source and guest version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh
+          test "$(git hash-object tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh)" = "aee419c4a97829da4d2d7e833aa070d943b2f66e"
+          python3 -m unittest -v tools/rdte/test_foundry_vendored_truenas_t2.py
+          test -c /dev/kvm
+          python3 - <<'PY'
+          import json,pathlib
+          d=json.loads(pathlib.Path("tools/rdte/vendor/truenas-kvm/config/truenas-rdte-targets.json").read_text())
+          matches=[x for x in d["targets"] if x["version"]=="25.10.7"]
+          assert len(matches)==1
+          v=matches[0]
+          assert v["system_version"]=="TrueNAS-25.10.7"
+          assert v["iso_name"]=="TrueNAS-SCALE-25.10.7.iso"
+          assert v["sha256_url"]==v["iso_url"]+".sha256"
+          print("PUBLIC_STOCK_25107_NATIVE_T2_SOURCE_BOUND")
+          PY
+      - name: Install disposable public vendor KVM dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Verify native stock installer and middleware T2
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/r78-stock-25107-state"
+          out="$RUNNER_TEMP/r78-stock-25107-native.json"
+          bash tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh \
+            --target-version 25.10.7 --rung t2 --out "$out" --state-dir "$state"
+          python3 - "$out" "$state" <<'PY'
+          import json,os,pathlib,sys
+          r=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert r["contract"]=="gha-kvm-system-lab/v1"
+          assert r["target"]["version"]=="25.10.7"
+          assert r["target"]["rung"]=="T2"
+          assert r["classification"]=="SUPPORTED" and r["oracleSatisfied"] is True
+          needed=("vendor_iso_digest","installer_rpc_readonly","installer_install_completed","installed_middleware_authenticated")
+          assert all(r["oracles"].get(x) is True for x in needed)
+          assert not pathlib.Path(sys.argv[2]).exists(), "guest residue"
+          receipt={"schema":"public-stock-25107-t2-gate/v1","source_head":os.environ["GITHUB_SHA"],
+                   "classification":"STOCK_PLATFORM_T2_ONLY_NOT_BROKER_PRODUCT",
+                   "version":"25.10.7","rung":"T2",
+                   "platform_oracles":{x:True for x in needed},
+                   "guest_cleanup":"OWNED_STATE_ABSENT",
+                   "private_source_used":False,"private_binary_tested":False,
+                   "private_identity_broker_accepted":False,"provider_effect_verified":False}
+          summary=pathlib.Path(os.environ["RUNNER_TEMP"])/"r78-public-native-summary.json"
+          summary.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
+          print("STOCK_TRUE_NAS_25107_T2_ONLY_PASS")
+          print("PRIVATE_BROKER_PRODUCT_NOT_TESTED")
+          PY
+      - name: Preserve sanitized native result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r78-public-stock-25107-t2-only
+          path: /tmp/r78-public-native-summary.json
+          if-no-files-found: warn
+          retention-days: 7
