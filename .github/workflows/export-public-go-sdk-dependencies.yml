@@ -1,0 +1,97 @@
+name: Export pinned public Go SDK dependency closure
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/export-public-go-sdk-dependencies.yml'
+permissions:
+  contents: read
+jobs:
+  public-modules:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-go-sdk-dependency-custody-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch and authenticate public upstream module graph
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+          GOENV: "off"
+          GOWORK: "off"
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ""
+          GONOSUMDB: ""
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/public-sdk-modules"
+          export GOMODCACHE="$RUNNER_TEMP/public-sdk-cache"
+          mkdir -m 700 "$out" "$RUNNER_TEMP/public-sdk-input"
+          cd "$RUNNER_TEMP/public-sdk-input"
+          # The only root is the original public SDK; no private checkout or graph.
+          printf 'module example.invalid/public-sdk-custody\n\ngo 1.25.0\n\nrequire github.com/modelcontextprotocol/go-sdk v1.7.0\n' > go.mod
+          go mod download -json all > "$out/download.jsonl"
+          go list -m -json all > "$out/graph.jsonl"
+          go mod verify
+          python3 - "$out" <<'PY'
+          import hashlib, json, pathlib, re, shutil, sys, zipfile
+          out = pathlib.Path(sys.argv[1])
+          def objects(path):
+              data = path.read_text()
+              decoder = json.JSONDecoder()
+              items = []
+              while data.strip():
+                  data = data.lstrip()
+                  item, end = decoder.raw_decode(data)
+                  items.append(item)
+                  data = data[end:]
+              return items
+          downloads = objects(out/"download.jsonl")
+          graph = objects(out/"graph.jsonl")
+          assert 0 < len(downloads) <= 64
+          expected = {(d["Path"],d["Version"]) for d in graph if not d.get("Main")}
+          assert len(expected) == len(downloads)
+          assert expected == {(d["Path"],d["Version"]) for d in downloads}
+          assert ("github.com/modelcontextprotocol/go-sdk","v1.7.0") in expected
+          receipts, total = [], 0
+          def escape_go(s):
+              return ''.join('!'+c.lower() if 'A'<=c<='Z' else c for c in s)
+          for d in sorted(downloads,key=lambda x:(x["Path"],x["Version"])):
+              assert not d.get("Error") and not d.get("Replace")
+              module, version = d["Path"], d["Version"]
+              assert re.fullmatch(r"[A-Za-z0-9._~/-]+",module)
+              assert all(x not in ('','.','..') for x in module.split('/'))
+              assert re.fullmatch(r"v[A-Za-z0-9.+-]+",version)
+              assert re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",d["Sum"])
+              assert re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",d["GoModSum"])
+              dest = out/escape_go(module)/"@v"
+              dest.mkdir(parents=True,exist_ok=True)
+              files = {}
+              for field, suffix in (("Info",".info"),("GoMod",".mod"),("Zip",".zip")):
+                  src = pathlib.Path(d[field])
+                  assert src.is_file() and 0 < src.stat().st_size <= 32*1024*1024
+                  total += src.stat().st_size
+                  assert total <= 128*1024*1024
+                  target = dest/(escape_go(version)+suffix)
+                  shutil.copyfile(src,target)
+                  files[str(target.relative_to(out))] = {"size":target.stat().st_size,"sha256":hashlib.sha256(target.read_bytes()).hexdigest()}
+              receipts.append({"module":module,"version":version,"sum":d["Sum"],"go_mod_sum":d["GoModSum"],"files":files})
+          # Bind the direct dependencies to the original public SDK manifest.
+          sdk = out/"github.com/modelcontextprotocol/go-sdk/@v/v1.7.0.zip"
+          with zipfile.ZipFile(sdk) as z:
+              for name in ("go.mod","go.sum"):
+                  data = z.read("github.com/modelcontextprotocol/go-sdk@v1.7.0/"+name)
+                  assert len(data) < 128*1024
+                  (out/("upstream-"+name)).write_bytes(data)
+          (out/"download.jsonl").unlink()
+          (out/"graph.jsonl").unlink()
+          (out/"receipt.json").write_text(json.dumps({"schema":"public-module-closure-custody/v1","root":"github.com/modelcontextprotocol/go-sdk@v1.7.0","modules":receipts,"module_bytes":total,"private_source_included":False,"product_tested":False},sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Retain original authenticated public dependency files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-go-sdk-v1-7-0-dependency-closure
+          path: ${{ runner.temp }}/public-sdk-modules/
+          if-no-files-found: error
+          retention-days: 7
