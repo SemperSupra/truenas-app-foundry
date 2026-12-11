@@ -26,7 +26,7 @@ TLS_KEY_PATH = "/garm-tls.key"
 WEBUI_ROOT = "/ui/"
 WEBUI_MAX_BYTES = 512 * 1024
 BOOTSTRAP_IMPORT = re.compile(
-    r"""\bimport\(\s*(['"])(?:\./|/ui/)?(_app/immutable/entry/(start|app)\.[A-Za-z0-9_-]+\.js)\1\s*\)"""
+    r"""\bimport\(\s*(['"])(?:\./|/ui/)(_app/immutable/entry/(start|app)\.[A-Za-z0-9_-]+\.js)\1\s*\)"""
 )
 
 

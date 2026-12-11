@@ -42,6 +42,13 @@ class WebUIBootstrapTests(unittest.TestCase):
                 app.require_webui_bootstrap("fixture")
         self.assertEqual(run.call_count, 1)
 
+    def test_rejects_bare_module_specifier_without_fetching_it(self):
+        bare = SHELL.replace("./_app", "_app")
+        with patch.object(app, "run", return_value=response(bare, "text/html")) as run:
+            with self.assertRaisesRegex(app.ValidationError, "one local start"):
+                app.require_webui_bootstrap("fixture")
+        self.assertEqual(run.call_count, 1)
+
     def test_rejects_html_fallback_for_module_despite_200(self):
         with patch.object(app, "run", side_effect=[
             response(SHELL, "text/html"), response(SHELL, "text/html; charset=utf-8"),
