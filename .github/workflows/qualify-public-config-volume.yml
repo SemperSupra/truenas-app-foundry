@@ -1,0 +1,30 @@
+name: Public configuration-volume control
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [main]
+    paths:
+      - 'tools/fixtures/config-volume-control/**'
+      - '.github/workflows/qualify-public-config-volume.yml'
+permissions:
+  contents: read
+jobs:
+  public-docker:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'rdte/public-config-volume-control-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build and verify generic public control
+        run: python3 tools/fixtures/config-volume-control/run.py
+      - name: Retain public qualification and control bytes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-config-volume-control
+          path: ${{ runner.temp }}/config-volume-evidence/
+          if-no-files-found: warn
+          retention-days: 7
