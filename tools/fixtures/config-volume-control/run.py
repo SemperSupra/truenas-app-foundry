@@ -138,6 +138,9 @@ def case(work, image, item):
                     and mounts[0]["RW"] is (not readonly), "independent mount observation")
             report = json.loads(run("docker","logs",probe_id).stdout)
             observed = report["status"]
+            print(json.dumps({"case":name,"probe_result":report,"exit_code":pr["State"]["ExitCode"],
+                              "directory_stat":run("sudo","-n","stat","-c","%u:%g:%a",str(config)).stdout.strip(),
+                              "file_stat":run("sudo","-n","stat","-c","%u:%g:%a",str(marker)).stdout.strip()},sort_keys=True),flush=True)
             require(report["uid"] == UID and report["gid"] == UID and 568 in report["groups"]
                     and set(report["groups"]) <= {568,UID}, "observed execution identity")
             require(pr["State"]["ExitCode"] == (0 if expected == "PASS" else 2), "probe exit disposition")
