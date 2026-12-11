@@ -1,0 +1,13 @@
+# GENERATED PUBLIC IOC RDT&E ONLY. NOT AN OPERATOR SECRET OR LIVE CONFIG.
+# Disabling JSON or BCE include_web is insufficient: native SearXNG
+# must have an explicit empty effective engine roster before egress approval.
+use_default_settings:
+  engines:
+    keep_only: []
+server:
+  secret_key: "PUBLIC-FIXTURE-ONLY-DO-NOT-DEPLOY-IOC-20261211"
+  bind_address: "0.0.0.0"
+  limiter: false
+  public_instance: false
+search:
+  formats: [html, json]
