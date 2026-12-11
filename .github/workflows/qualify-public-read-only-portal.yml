@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install public pinned browser test client in scratch
         run: |
           python3 -m venv "$RUNNER_TEMP/portal-browser-venv"
@@ -56,6 +57,16 @@ jobs:
           test -s "$work/port"
           google-chrome --version || chromium --version
           "$py" portal.py check --port "$(cat "$work/port")" --browser
+          git show 3fcaf7792cc5c178a42d0dc11a9eecc0c48dd8f7:tools/fixtures/read-only-portal/portal.py > "$work/baseline_portal.py"
+          "$py" ui_states.py --baseline "$work/baseline_portal.py" --current portal.py --screenshots "$RUNNER_TEMP/portal-ui-screenshots"
+      - name: Retain synthetic browser screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-portal-ui-screenshots
+          path: ${{ runner.temp }}/portal-ui-screenshots
+          if-no-files-found: warn
+          retention-days: 7
   compose-lifecycle:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
