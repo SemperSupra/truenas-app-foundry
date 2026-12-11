@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,11 @@ DUMMY_JWT_SECRET = "N4vR8xK2mQ7pL5sD9wF3cH6yT1jB0zUa"
 DUMMY_DATABASE_PASSPHRASE = "Y7cD2mQ9vK4sR8pL1xF6nH3wT5jB0zUa"
 TLS_CERT_PATH = "/garm-tls.crt"
 TLS_KEY_PATH = "/garm-tls.key"
+WEBUI_ROOT = "/ui/"
+WEBUI_MAX_BYTES = 512 * 1024
+BOOTSTRAP_IMPORT = re.compile(
+    r"""\bimport\(\s*(['"])(?:\./|/ui/)(_app/immutable/entry/(start|app)\.[A-Za-z0-9_-]+\.js)\1\s*\)"""
+)
 
 
 class ValidationError(RuntimeError):
@@ -383,6 +389,37 @@ def seed_behavior(image: str, seed_script: str, user: str, root: Path) -> None:
     invoke(seed_b, expected=42)
 
 
+def webui_get(name: str, path: str, media_type: str) -> str:
+    response = run(
+        [
+            "docker", "exec", name, "/bin/sh", "-ec",
+            'set -o pipefail; wget -S -T 5 --no-check-certificate -O - "$1" | head -c "$2"',
+            "garm-webui-smoke", f"https://127.0.0.1:8080{path}", str(WEBUI_MAX_BYTES + 1),
+        ],
+        check=False,
+    )
+    statuses = re.findall(r"^\s*HTTP/\d(?:\.\d)?[ \t]+(\d{3})\b", response.stderr, re.MULTILINE)
+    media_types = re.findall(r"^[ \t]*Content-Type:[ \t]*([^;\r\n]+)", response.stderr, re.MULTILINE | re.IGNORECASE)
+    if response.returncode != 0 or statuses != ["200"]:
+        raise ValidationError("GARM WebUI bootstrap requires one successful direct response")
+    if [value.strip().lower() for value in media_types] != [media_type]:
+        raise ValidationError(f"GARM WebUI bootstrap expected exactly one {media_type} Content-Type")
+    if not response.stdout.strip() or len(response.stdout.encode("utf-8")) > WEBUI_MAX_BYTES:
+        raise ValidationError("GARM WebUI bootstrap response was empty or out of bounds")
+    return response.stdout
+
+
+def require_webui_bootstrap(name: str) -> None:
+    shell = webui_get(name, WEBUI_ROOT, "text/html")
+    entries = BOOTSTRAP_IMPORT.findall(shell)
+    if len(entries) != 2 or {entry for _, _, entry in entries} != {"start", "app"}:
+        raise ValidationError("GARM WebUI shell did not reference one local start and one local app module")
+    for _, path, _ in entries:
+        javascript = webui_get(name, WEBUI_ROOT + path, "application/javascript")
+        if javascript.lstrip().lower().startswith(("<!doctype html", "<html")):
+            raise ValidationError("GARM WebUI bootstrap module returned HTML")
+
+
 def controller_smoke(image: str, user: str, root: Path) -> None:
     state = root / "controller-state"
     state.mkdir()
@@ -450,6 +487,8 @@ db_file = "/etc/garm/garm.db"
                 "-d",
                 "--name",
                 name,
+                "--network",
+                "none",
                 "--user",
                 user,
                 "--cap-drop",
@@ -491,6 +530,7 @@ db_file = "/etc/garm/garm.db"
                 check=False,
             )
             if probe.returncode == 0:
+                require_webui_bootstrap(name)
                 return
             last = (probe.stderr or probe.stdout or "")[-1000:]
             time.sleep(2)
@@ -540,6 +580,7 @@ def validate(public_pull: bool) -> dict[str, Any]:
             "seed_behavior": "PASS:create-once/preserve/fail-empty",
             "certificate_rendering": "PASS:ix_certificates->Compose configs",
             "controller_smoke": "PASS:self-signed loopback HTTPS /ui/",
+            "controller_webui_bootstrap": "PASS:HTML shell and two same-origin JavaScript modules",
             "external_tls_nonclaim": "external trust/SAN/chain remains a TrueNAS HIL gate",
             "ghcr_anonymous_pull": public_pull,
             "non_claims": [
