@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-from types import SimpleNamespace
 
 from tools.rdte.validate_garm_disposable_t6_source import (
     HARNESS, PROBE, LEGACY_IMAGE, assess,
@@ -92,24 +91,35 @@ def app_expression(text):
 
 
 def evaluate_app(expr, rung, selector):
-    # Evaluate only the extracted, pinned expression; forbid arbitrary Python,
-    # including imports, names other than these two, and calls other than get.
-    allowed = (ast.Expression, ast.IfExp, ast.Dict, ast.List, ast.Set,
-               ast.Constant, ast.BoolOp, ast.And, ast.Compare, ast.Eq, ast.In,
-               ast.Call, ast.Attribute, ast.Name, ast.Load)
-    for node in ast.walk(expr):
-        if not isinstance(node, allowed):
-            raise ValueError("unrecognized expression syntax")
-        if isinstance(node, ast.Name) and node.id not in {"os", "foliorelay_images"}:
-            raise ValueError("unrecognized expression name")
-        if isinstance(node, ast.Call) and ast.unparse(node.func) != "os.environ.get":
-            raise ValueError("unrecognized expression call")
-        if isinstance(node, ast.Attribute) and ast.unparse(node) not in {"os.environ", "os.environ.get"}:
-            raise ValueError("unrecognized expression attribute")
-    context = SimpleNamespace(environ={"R_RUNG": rung, "R_T6_PRODUCT": selector})
-    return eval(compile(ast.Expression(expr), "<pinned-app-expression>", "eval"),
-                {"__builtins__": {}}, {"os": context, "foliorelay_images": ["fixture-a", "fixture-b"]})
+    """Interpret only the small AST vocabulary in the pinned app expression."""
+    env = {"R_RUNG": rung, "R_T6_PRODUCT": selector}
 
+    def value(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Dict):
+            return {value(k): value(v) for k, v in zip(node.keys, node.values)}
+        if isinstance(node, ast.List):
+            return [value(v) for v in node.elts]
+        if isinstance(node, ast.Set):
+            return {value(v) for v in node.elts}
+        if isinstance(node, ast.Name) and node.id == "foliorelay_images":
+            return ["fixture-a", "fixture-b"]
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "os.environ.get" and len(node.args) == 1 and not node.keywords:
+            return env.get(value(node.args[0]))
+        if isinstance(node, ast.IfExp):
+            return value(node.body if value(node.test) else node.orelse)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            return all(value(v) for v in node.values)
+        if isinstance(node, ast.Compare) and len(node.ops) == len(node.comparators) == 1:
+            left, right = value(node.left), value(node.comparators[0])
+            if isinstance(node.ops[0], ast.Eq):
+                return left == right
+            if isinstance(node.ops[0], ast.In):
+                return left in right
+        raise ValueError("unrecognized expression syntax")
+
+    return value(expr)
 
 def verify(root, probe, candidate):
     base_bytes = (root / HARNESS).read_bytes()

@@ -24,9 +24,9 @@ def harness(image=IMAGE_A):
         '  :\n'
         'fi\n'
         '{"name": "rdte-t6-garm", "image": "' + image + '"}\n'
-        'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm-controller-f0f5"\n'
+        '  if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm-controller-f0f5"\n'
         '{"name": "rdte-t6-garm", "image": "' + LEGACY_IMAGE + '"}\n'
-        'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm"\n'
+        '  if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm"\n'
     )
 
 
@@ -102,7 +102,7 @@ class ProductT6Preflight(unittest.TestCase):
         self.probe()
         text = harness().split('{"name": "rdte-t6-garm"')[0]
         text += ('{"name": "rdte-t6-garm", "image": "' + IMAGE_A + '"}\n'
-                 'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") in {"garm", "garm-controller-f0f5"}\n')
+                 '  if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") in {"garm", "garm-controller-f0f5"}\n')
         (self.root / HARNESS).write_text(text)
         self.assertIn("GARM_T6_IMAGE_SELECTOR_NOT_ISOLATED", self.gate()["blockers"])
 
