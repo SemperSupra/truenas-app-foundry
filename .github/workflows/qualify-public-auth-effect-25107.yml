@@ -154,3 +154,46 @@ jobs:
           path: ${{ runner.temp }}/r78-public-native-summary.json
           if-no-files-found: warn
           retention-days: 7
+
+  public-provider-witness:
+    name: Go 1.25 separate signed-provider-observer causality test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tools/rdte/fixtures/public-causal-witness
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Run independent provider terminality/freshness/binding negatives
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          GOTOOLCHAIN=local GOPROXY=off go vet ./...
+          GOTOOLCHAIN=local GOPROXY=off go test -race -v -count=1 ./...
+          python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"public-provider-witness.json"
+          v={"schema":"public-synthetic-causal-witness/v1",
+             "source_head":os.environ["GITHUB_SHA"],
+             "classification":"ED25519_SYNTHETIC_PROOF_SHAPE_NOT_PROVIDER_TRUTH",
+             "signature_key":"DETERMINISTIC_PUBLIC_FIXTURE_NOT_A_REAL_TRUST_ANCHOR",
+             "factorial_cells":32,"real_provider_observed":False,
+             "real_no_late_effect_proved":False,"real_secret_or_private_source_used":False,
+             "real_identity_broker_accepted":False}
+          p.write_text(json.dumps(v,indent=2,sort_keys=True)+"\n")
+          PY
+      - name: Retain signed-witness source-test receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r79-public-synthetic-signed-provider-witness
+          path: ${{ runner.temp }}/public-provider-witness.json
+          if-no-files-found: warn
+          retention-days: 7
