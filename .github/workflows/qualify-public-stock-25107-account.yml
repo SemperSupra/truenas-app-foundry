@@ -1,0 +1,104 @@
+name: Public stock TrueNAS 25.10.7 synthetic account lifecycle
+on:
+  push:
+    branches:
+      - rdte/hlib-stock-native-account-r81-20261211
+    paths:
+      - '.github/workflows/qualify-public-stock-25107-account.yml'
+      - 'tools/rdte/fixtures/public-stock-25107-account/*.py'
+
+permissions:
+  contents: read
+
+jobs:
+  source-only:
+    name: Offline exact-source and fail-closed account contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Run public source pin and independent negative tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools/rdte/fixtures/public-stock-25107-account -p 'test_*.py' -v
+          vendor="tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh"
+          test "$(git hash-object "$vendor")" = "aee419c4a97829da4d2d7e833aa070d943b2f66e"
+          patched="tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte_r81.sh"
+          python3 tools/rdte/fixtures/public-stock-25107-account/patch_vendor.py \
+            --vendor "$vendor" --out "$patched"
+          bash -n "$patched"
+          test "$(git hash-object "$vendor")" = "aee419c4a97829da4d2d7e833aa070d943b2f66e"
+          rm -- "$patched"
+          python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"r81-public-source.json"
+          p.write_text(json.dumps({"schema":"public.stock-25107-r81-source/v1",
+                                    "source_head":os.environ["GITHUB_SHA"],
+                                    "source_only":True,"native_guest_started":False,
+                                    "private_product_tested":False,
+                                    "classification":"PUBLIC_SOURCE_CHECK_PASS"},sort_keys=True)+"\n")
+          PY
+      - name: Retain exact-source negative-control receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r81-public-source-negative-receipt
+          path: ${{ runner.temp }}/r81-public-source.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  stock-account-native:
+    name: Exact stock TrueNAS 25.10.7 native ordinary-account matrix
+    needs: source-only
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[native-account]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    concurrency:
+      group: foundry-native-truenas-heavyweight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Bind exact public vendor and temporary account-patched source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          vendor="tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh"
+          test "$(git hash-object "$vendor")" = "aee419c4a97829da4d2d7e833aa070d943b2f66e"
+          python3 tools/rdte/fixtures/public-stock-25107-account/patch_vendor.py \
+            --vendor "$vendor" \
+            --out tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte_r81.sh
+          bash -n tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte_r81.sh
+      - name: Install disposable public vendor KVM tooling
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Native stock account lifecycle and explicit independent receipt check
+        shell: bash
+        env:
+          R81_STOCK_ACCOUNT_PROBE: exact-public-25107
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r81-stock-t2.json"
+          state="$RUNNER_TEMP/r81-stock-t2-owned"
+          vendor="tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte_r81.sh"
+          bash "$vendor" --target-version 25.10.7 --rung t2 \
+             --out "$out" --state-dir "$state"
+          python3 tools/rdte/fixtures/public-stock-25107-account/verify_native.py \
+             --native "$out" --account "$out.account.json" \
+             --state-dir "$state" --out "$RUNNER_TEMP/r81-public-sanitized.json"
+          rm -f -- "$vendor"
+      - name: Preserve sanitized terminal/first-failure receipt only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r81-public-stock-25107-account-qualification
+          path: ${{ runner.temp }}/r81-public-sanitized.json
+          if-no-files-found: warn
+          retention-days: 7
