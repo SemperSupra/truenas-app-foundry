@@ -41,7 +41,7 @@ def browser_observation(controller_id, marker):
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     buffer = bytearray()
 
-    def rpc(method, params=None, request_id=None):
+    def rpc(method, params=None, request_id=None, timeout=40):
         packet = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             packet["params"] = params
@@ -51,7 +51,7 @@ def browser_observation(controller_id, marker):
         process.stdin.flush()
         if request_id is None:
             return None
-        deadline = time.monotonic() + 40
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if b"\n" in buffer:
                 line, _, remaining = buffer.partition(b"\n")
@@ -88,7 +88,7 @@ def browser_observation(controller_id, marker):
         if browser["HostConfig"]["NetworkMode"] != f"container:{controller_id}":
             raise ValueError("Browser did not share the exact disposable controller network")
         source = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
-        reply = rpc("tools/call", {"name": runner, "arguments": {"code": source.replace("__GARM_WITNESS__", marker)}}, 4)
+        reply = rpc("tools/call", {"name": runner, "arguments": {"code": source.replace("__GARM_WITNESS__", marker)}}, 4, timeout=75)
         text = "\n".join(item["text"] for item in reply["content"] if item["type"] == "text")
         if reply.get("isError"):
             raise ValueError(f"Fixed browser observation failed: {text.splitlines()[0][:200]}")
@@ -139,20 +139,35 @@ def observe_controller(controller_id, controller_source):
             record = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
             record = {key: value.strip('"') for key, value in record.items()}
         agent = record.get("user_agent", "")
-        if record.get("msg") == "access_log" and agent in {marker + "-normal", marker + "-fault"}:
+        if record.get("msg") == "access_log" and agent in {marker + "-normal", marker + "-fault", marker + "-auth"}:
             observed.setdefault((agent, record.get("uri")), []).append((record.get("method"), int(record["code"])))
     actual_status = evidence["normal"]["initialization_route_status"]
     expected = {(marker + "-normal", "/ui/"): [("GET", 200)],
+                (marker + "-normal", "/api/v1/login"): [("GET", actual_status)],
                 (marker + "-normal", "/api/v1/controller"): [("GET", 409)],
                 (marker + "-fault", "/ui/"): [("GET", 200)]}
     if any(observed.get(key) != value for key, value in expected.items()):
         raise ValueError("Controller access witnesses did not match the same-instance browser requests")
     if any(agent == marker + "-fault" and path.startswith("/api/") for agent, path in observed):
         raise ValueError("Controller observed an API request from the failed-bootstrap browser")
-    native_init_probe = observed.get((marker + "-normal", "/api/v1/login"))
-    if native_init_probe and native_init_probe != [("GET", actual_status)]:
-        raise ValueError("Controller initialization request differed from browser observation")
+    authenticated = evidence["authenticated"]
+    agent = marker + "-auth"
+    routes = {
+        "first_run_status": ("POST", "/api/v1/first-run"),
+        "unauthenticated_read_status": ("GET", "/api/v1/controller?foundry_observation=before-login"),
+        "browser_login_status": ("POST", "/api/v1/auth/login"),
+        "authenticated_read_status": ("GET", "/api/v1/controller?foundry_observation=after-login"),
+    }
+    authenticated["native_witness_fields"] = [field for field, (method, path) in routes.items()
+        if field in authenticated and observed.get((agent, path)) == [(method, authenticated[field])]]
+    non_read_routes = sorted(path for (sender, path), events in observed.items()
+                             for method, _ in events if sender == agent and method != "GET")
+    authenticated["native_mutations_match_fixture_prefix"] = non_read_routes == ["/api/v1/auth/login", "/api/v1/first-run"]
+    if evidence["authentication"] == "AUTHENTICATED_READ_ONLY_OBSERVED" and (
+            len(authenticated["native_witness_fields"]) != len(routes) or
+            not authenticated["native_mutations_match_fixture_prefix"]):
+        evidence["authentication"] = "AUTHENTICATED_READ_ONLY_NOT_CORRELATED"
     evidence.update(controller_id=controller_id, controller_image_config=before["Image"],
                     controller_source=label, controller_stable=True, native_access_witnesses=len(expected),
-                    browser_initialization_request_logged=bool(native_init_probe))
+                    browser_initialization_request_logged=True)
     return evidence

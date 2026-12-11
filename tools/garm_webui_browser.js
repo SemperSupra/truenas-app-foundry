@@ -68,10 +68,100 @@ async (initialPage) => {
     }
   }
 
+  async function observeAuthenticated() {
+    const userAgent = '__GARM_WITNESS__-auth';
+    const context = await browser.newContext({ userAgent, ignoreHTTPSErrors: true, serviceWorkers: 'block' });
+    const receipt = { user_agent: userAgent, result: 'AUTHENTICATED_READ_ONLY_NOT_OBSERVED', phase: 'first-run' };
+    try {
+      const username = 'foundry-' + crypto.randomUUID().slice(0, 8);
+      const password = 'Fixture!' + crypto.randomUUID();
+      const provision = await context.request.post(`${origin}/api/v1/first-run`, {
+        data: { username, password, full_name: 'Disposable Foundry fixture', email: 'garm-fixture@example.invalid' },
+        maxRedirects: 0, timeout: 5000,
+      });
+      receipt.first_run_status = provision.status();
+      check(receipt.first_run_status === 200, 'product first-run prefix failed');
+
+      receipt.phase = 'unauthenticated-read';
+      const denied = await context.request.get(`${origin}/api/v1/controller?foundry_observation=before-login`,
+        { maxRedirects: 0, timeout: 5000 });
+      receipt.unauthenticated_read_status = denied.status();
+      check(receipt.unauthenticated_read_status === 401, 'protected controller read was not denied before login');
+
+      receipt.phase = 'browser-login';
+      const page = await context.newPage();
+      let loginWindow = false;
+      let loginAttempts = 0;
+      let blockedAttempts = 0;
+      await page.routeWebSocket('**/*', socket => socket.close({ code: 1008, reason: 'outside the fixed read-only witness' }));
+      await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin === origin && request.method() === 'GET') return route.continue();
+        if (loginWindow && loginAttempts === 0 && url.origin === origin &&
+            request.method() === 'POST' && url.pathname === '/api/v1/auth/login' && !url.search) {
+          loginAttempts += 1;
+          const response = await route.fetch({ maxRedirects: 0, timeout: 6000 });
+          if (response.status() >= 300 && response.status() < 400) return route.abort('blockedbyclient');
+          return route.fulfill({ response });
+        }
+        blockedAttempts += 1;
+        return route.abort('blockedbyclient');
+      });
+      await page.goto(`${origin}/ui/login`, { waitUntil: 'domcontentloaded', timeout: 12000 });
+      await page.getByRole('heading', { name: 'Sign in to GARM', exact: true }).waitFor({ timeout: 7000 });
+      await page.getByLabel('Username', { exact: true }).fill(username);
+      await page.getByLabel('Password', { exact: true }).fill(password);
+      loginWindow = true;
+      const [loginResponse] = await Promise.all([
+        page.waitForResponse(item => item.url() === `${origin}/api/v1/auth/login` && item.request().method() === 'POST', { timeout: 7000 }),
+        page.getByRole('button', { name: 'Sign in', exact: true }).click({ timeout: 7000 }),
+      ]);
+      loginWindow = false;
+      receipt.browser_login_status = loginResponse.status();
+      receipt.browser_login_posts = loginAttempts;
+      check(receipt.browser_login_status === 200 && loginAttempts === 1, 'one browser login did not succeed');
+      await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor({ timeout: 7000 });
+      check(new URL(page.url()).pathname === '/ui/', 'authenticated dashboard route differed');
+      receipt.dashboard_rendered = true;
+
+      receipt.phase = 'authenticated-read';
+      const readback = await page.evaluate(async () => {
+        const response = await fetch('/api/v1/controller?foundry_observation=after-login', {
+          credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
+        });
+        const media = response.headers.get('content-type')?.split(';')[0];
+        if (response.status !== 200 || media !== 'application/json') return { status: response.status, media };
+        const data = await response.json();
+        const id = data.controller_id;
+        if (typeof id !== 'string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+          return { status: response.status, media };
+        }
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+        return { status: response.status, media,
+          controller_id_sha256: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') };
+      });
+      receipt.authenticated_read_status = readback.status;
+      receipt.controller_id_sha256 = readback.controller_id_sha256;
+      receipt.blocked_page_requests = blockedAttempts;
+      check(readback.status === 200 && readback.controller_id_sha256 && blockedAttempts === 0,
+        'authenticated controller read or outbound policy did not match');
+      receipt.phase = 'complete';
+      receipt.result = 'AUTHENTICATED_READ_ONLY_OBSERVED';
+    } catch {
+      // Playwright failures can include the account values used in a fill. Retain the phase and status only.
+    } finally {
+      await context.close();
+    }
+    return receipt;
+  }
+
   const normal = await observe(false);
   const failed = await observe(true);
+  const authenticated = normal.rendered === 'FIRST_RUN' && normal.initialization_route_status === 409 ?
+    await observeAuthenticated() : { result: 'AUTH_NOT_TESTED', phase: 'cold-state-mismatch' };
   return { schema: 'foundry.garm-rendered-webui.v1', chromium: browser.version(), normal, failed,
-    authentication: 'AUTH_NOT_TESTED',
+    authentication: authenticated.result, authenticated,
     classification: normal.rendered === 'FIRST_RUN' && normal.initialization_route_status === 409 ?
       'RENDERED_FIRST_RUN_OBSERVED' : 'RENDERED_INITIALIZATION_STATE_MISMATCH' };
 }
