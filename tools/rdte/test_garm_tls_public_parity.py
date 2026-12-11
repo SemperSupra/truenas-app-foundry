@@ -133,6 +133,9 @@ class PublicTLSParityTests(unittest.TestCase):
         self.assertEqual(classify(b"SYNTHETIC_SECRET_MUST_NOT_LEAK",
                                   self.cert_a.read_bytes(), b"\x30\x01"), UNKNOWN)
 
+    def test_certificate_with_non_whitespace_prefix_rejected(self):
+        self.assertIsNone(der_sha256(b"SYNTHETIC_GARBAGE" + self.cert_a.read_bytes()))
+
     def test_valid_certificate_hash_is_der_not_pem(self):
         raw = self.cert_a.read_bytes()
         self.assertEqual(len(der_sha256(raw)), 64)
