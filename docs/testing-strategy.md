@@ -31,6 +31,16 @@ A full TrueNAS VM inside GitHub-hosted CI is an experimental possibility, not a 
 
 A future diagnostic experiment may explore this, but it is explicitly outside the current required test path.
 
+## Public, host-independent R0 evidence qualification
+
+A narrow public-safe GARM R0 synthetic contract can run directly on standard GitHub-hosted CI, independently of any private dispatch or physical TrueNAS operator. The contract deliberately uses fictional resource identities and image digests, and checks whether typed observations distinguish missing evidence, unexpected identity changes, unsupported routing labels, mutable image references, and a stable read from an authorized release decision.
+
+Public Go safety/race tests and standard Docker runner smoke are separate from synthetic host-read tests; together they provide useful lower-cost qualification before scarce native HIL. For additional portability evidence, the synthetic host contract runs independently on hosted Linux x64 and ARM64, each retaining a short-lived synthetic-only receipt.
+
+**The public boundary is strict:** a TrueNAS `app.query` container image reference does not by itself prove the immutable digest of a running container, and a synthetic source field cannot authenticate its own provenance. GARM controller local IDs and GitHub registration-service numeric Scale Set IDs must be separately observed in production. A successfully executed public CI job is not a native TrueNAS App observation, TLS validation, runner placement/retirement proof, or operator authorization.
+
+Reuse the pinned, release-specific middleware source-compatibility workflow to check actual API field assumptions before site qualification. Physical HIL and the existing owner-controlled read-only observation authority remain the final gates for the installed appliance; **do not** introduce a second scheduler or reveal private site evidence in public CI.
+
 ## Current testing pyramid
 
 ### 1. Upstream source compatibility
