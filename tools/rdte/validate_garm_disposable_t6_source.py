@@ -14,6 +14,17 @@ HARNESS = Path("tools/rdte/vendor/truenas-kvm/scripts/gha_kvm_truenas_rdte.sh")
 PROBE = Path("tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py")
 PATTERN = re.compile(r"^ghcr[.]io/sempersupra/garm-appliance@sha256:[0-9a-f]{64}$")
 HARNESS_IMAGE_PATTERN = re.compile(r'\{"name": "rdte-t6-garm", "image": "([^"]+)"\}')
+GARM_ROW = re.compile(
+    r'\{"name": "rdte-t6-garm", "image": "([^"]+)"\}\n[ \t]+'
+    r'if os\.environ\.get\("R_RUNG"\) == "t6" and '
+    r'os\.environ\.get\("R_T6_PRODUCT"\) == "(garm|garm-controller-f0f5)"'
+)
+LEGACY_SHARED_ROW = re.compile(
+    r'\{"name": "rdte-t6-garm", "image": "([^"]+)"\}\n[ \t]+'
+    r'if os\.environ\.get\("R_RUNG"\) == "t6" and '
+    r'os\.environ\.get\("R_T6_PRODUCT"\) in \{"garm", "garm-controller-f0f5"\}'
+)
+LEGACY_IMAGE = "ghcr.io/sempersupra/garm-appliance@sha256:1af67841ddd4589e3798dcda8be49230565c849d07ab57fd05899432dcdabca9"
 
 
 SOURCE_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -79,7 +90,19 @@ def assess(root: Path, candidate: dict) -> dict:
         text = ""
         problems.append("PINNED_T6_HARNESS_MISSING")
     found = HARNESS_IMAGE_PATTERN.findall(text)
-    declared_image = found[0] if len(found) == 1 else None
+    rows = GARM_ROW.findall(text)
+    shared = LEGACY_SHARED_ROW.findall(text)
+    declared_image = None
+    legacy_image = None
+    if len(found) == 2 and len(rows) == 2 and {selector for _, selector in rows} == {"garm", "garm-controller-f0f5"} and not shared:
+        by_selector = {selector: ref for ref, selector in rows}
+        declared_image = by_selector["garm-controller-f0f5"]
+        legacy_image = by_selector["garm"]
+        if legacy_image != LEGACY_IMAGE:
+            problems.append("LEGACY_GARM_T6_IMAGE_DRIFT")
+    elif len(found) == 1 and len(shared) == 1 and not rows:
+        declared_image = legacy_image = shared[0]
+        problems.append("GARM_T6_IMAGE_SELECTOR_NOT_ISOLATED")
     if declared_image is None or not PATTERN.fullmatch(declared_image):
         problems.append("GARM_T6_IMAGE_METADATA_MISSING_OR_AMBIGUOUS")
     elif isinstance(image, str) and PATTERN.fullmatch(image) and declared_image != image:
@@ -104,6 +127,7 @@ def assess(root: Path, candidate: dict) -> dict:
         "blockers": sorted(set(problems)),
         "candidate_image": image if isinstance(image, str) and PATTERN.fullmatch(image) else None,
         "harness_declared_image": declared_image,
+        "legacy_garm_declared_image": legacy_image,
         "required_probe": str(PROBE),
         "probe_exists": probe_exists,
         "probe_literal_source_tuple_matches": pins_match,

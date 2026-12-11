@@ -3,7 +3,7 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from tools.rdte.validate_garm_disposable_t6_source import HARNESS, PROBE, SCHEMA, assess
+from tools.rdte.validate_garm_disposable_t6_source import HARNESS, PROBE, SCHEMA, LEGACY_IMAGE, assess
 
 IMAGE_A = "ghcr.io/sempersupra/garm-appliance@sha256:" + "a"*64
 IMAGE_B = "ghcr.io/sempersupra/garm-appliance@sha256:" + "b"*64
@@ -24,6 +24,9 @@ def harness(image=IMAGE_A):
         '  :\n'
         'fi\n'
         '{"name": "rdte-t6-garm", "image": "' + image + '"}\n'
+        'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm-controller-f0f5"\n'
+        '{"name": "rdte-t6-garm", "image": "' + LEGACY_IMAGE + '"}\n'
+        'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") == "garm"\n'
     )
 
 
@@ -88,6 +91,24 @@ class ProductT6Preflight(unittest.TestCase):
     def test_duplicate_image_source_blocks(self):
         self.probe()
         (self.root / HARNESS).write_text(harness() + '{"name": "rdte-t6-garm", "image": "' + IMAGE_A + '"}\n')
+        self.assertIn("GARM_T6_IMAGE_METADATA_MISSING_OR_AMBIGUOUS", self.gate()["blockers"])
+
+    def test_legacy_image_drift_blocks(self):
+        self.probe()
+        (self.root / HARNESS).write_text(harness().replace(LEGACY_IMAGE, IMAGE_B))
+        self.assertIn("LEGACY_GARM_T6_IMAGE_DRIFT", self.gate()["blockers"])
+
+    def test_shared_selector_cannot_be_accepted(self):
+        self.probe()
+        text = harness().split('{"name": "rdte-t6-garm"')[0]
+        text += ('{"name": "rdte-t6-garm", "image": "' + IMAGE_A + '"}\n'
+                 'if os.environ.get("R_RUNG") == "t6" and os.environ.get("R_T6_PRODUCT") in {"garm", "garm-controller-f0f5"}\n')
+        (self.root / HARNESS).write_text(text)
+        self.assertIn("GARM_T6_IMAGE_SELECTOR_NOT_ISOLATED", self.gate()["blockers"])
+
+    def test_wrong_selector_pair_blocks(self):
+        self.probe()
+        (self.root / HARNESS).write_text(harness().replace('== "garm"\n', '== "garm-controller-f0f5"\n'))
         self.assertIn("GARM_T6_IMAGE_METADATA_MISSING_OR_AMBIGUOUS", self.gate()["blockers"])
 
     def test_mutable_image_blocks(self):

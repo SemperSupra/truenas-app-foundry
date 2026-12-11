@@ -6,6 +6,7 @@ on:
       - '.github/workflows/qualify-garm-disposable-t6-preflight.yml'
       - 'tools/rdte/validate_garm_disposable_t6_source.py'
       - 'tools/rdte/test_garm_disposable_t6_source.py'
+      - 'tools/rdte/qualify_garm_f0f5_harness_delta.py'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +41,22 @@ jobs:
           git -C "$RUNNER_TEMP/garm-t6-candidate" fetch -q --depth=1 origin "$CANDIDATE_COMMIT"
           git -C "$RUNNER_TEMP/garm-t6-candidate" checkout -q --detach FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/garm-t6-candidate" rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+      - name: Fetch exact recovered public probe and qualify two-site source delta only
+        shell: bash
+        env:
+          PROBE_COMMIT: 8605bbff1160ffd71f4dd34fff47be8a9e7a782e
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/garm-t6-probe" "$RUNNER_TEMP/garm-t6-public"
+          git -C "$RUNNER_TEMP/garm-t6-probe" init -q
+          git -C "$RUNNER_TEMP/garm-t6-probe" remote add origin https://github.com/SemperSupra/truenas-app-foundry.git
+          git -C "$RUNNER_TEMP/garm-t6-probe" fetch -q --depth=1 origin "$PROBE_COMMIT"
+          git -C "$RUNNER_TEMP/garm-t6-probe" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/garm-t6-probe" rev-parse HEAD)" = "$PROBE_COMMIT"
+          python3 -m tools.rdte.qualify_garm_f0f5_harness_delta --root . --probe "$RUNNER_TEMP/garm-t6-probe/tools/rdte/vendor/truenas-kvm/scripts/truenas_middleware_garm_f0_f5_probe.py" --candidate "$RUNNER_TEMP/garm-t6-candidate/candidates/garm-controller-app/candidate.json" --out "$RUNNER_TEMP/garm-t6-public/source-delta.json"
+          python3 -m unittest -v tools/rdte/test_foundry_vendored_truenas_t2.py
+          jq -e '.classification == "SOURCE_DELTA_VERIFIED_NOT_ADMITTED" and .requested_app_comparisons == 105 and .unchanged_subjects == 104 and .native_guest_executed == false and .shared_provider_registered == false and .release_authority == false' "$RUNNER_TEMP/garm-t6-public/source-delta.json"
+          cat "$RUNNER_TEMP/garm-t6-public/source-delta.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Execute exact public T6 source blocker preflight
         id: preflight
         shell: bash
