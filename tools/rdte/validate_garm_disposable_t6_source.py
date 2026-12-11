@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 from pathlib import Path
 import re
@@ -15,12 +16,62 @@ PATTERN = re.compile(r"^ghcr[.]io/sempersupra/garm-appliance@sha256:[0-9a-f]{64}
 HARNESS_IMAGE_PATTERN = re.compile(r'\{"name": "rdte-t6-garm", "image": "([^"]+)"\}')
 
 
+SOURCE_SHA = re.compile(r"^[0-9a-f]{40}$")
+PIN_FIELDS = {
+    "EXPECTED_IMAGE": "reference",
+    "EXPECTED_CONTROLLER_SOURCE": "controller_source",
+    "EXPECTED_PROVIDER_SOURCE": "truenas_provider_source",
+}
+SELECTOR_BRANCH = re.compile(
+    r'(?m)^[ \t]*elif \[\[ "\$T6_PRODUCT" == "garm-controller-f0f5" \]\]; then[ \t]*\n'
+)
+
+
+def exact_probe_pins(path: Path, appliance: dict) -> bool:
+    """Static literal binding only; never import or execute the probe."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError, ValueError):
+        return False
+    values = {name: [] for name in PIN_FIELDS}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in values:
+                    values[target.id].append(
+                        node.value.value if isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str) else None
+                    )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in values:
+                values[node.target.id].append(None)
+    return all(values[name] == [appliance.get(field)] and values[name][0] is not None
+               for name, field in PIN_FIELDS.items())
+
+
+def dedicated_host_preflight(text: str) -> bool:
+    """Recognize the explicit vendor selector's own host prerequisite branch."""
+    for match in SELECTOR_BRANCH.finditer(text):
+        rest = text[match.end():]
+        boundary = re.search(r"(?m)^[ \t]*(?:elif\b|else\b|fi\b)", rest)
+        body = rest[:boundary.start()] if boundary else rest
+        if ('-f "$SCRIPT_DIR/truenas_middleware_garm_f0_f5_probe.py"' in body
+                and "command -v openssl" in body
+                and "fail_evidence" in body):
+            return True
+    return False
+
+
 def assess(root: Path, candidate: dict) -> dict:
     problems = []
-    app = (candidate.get("appliance") or {}) if isinstance(candidate, dict) else {}
+    raw_app = candidate.get("appliance") if isinstance(candidate, dict) else None
+    app = raw_app if isinstance(raw_app, dict) else {}
     image = app.get("reference")
     if not isinstance(image, str) or not PATTERN.fullmatch(image):
         problems.append("PINNED_GARM_IMAGE_MISSING_OR_INVALID")
+    if any(not isinstance(app.get(key), str) or not SOURCE_SHA.fullmatch(app[key])
+           for key in ("controller_source", "truenas_provider_source")):
+        problems.append("PINNED_GARM_SOURCE_TUPLE_MISSING_OR_INVALID")
     source = root / HARNESS
     try:
         text = source.read_text(encoding="utf-8")
@@ -36,8 +87,15 @@ def assess(root: Path, candidate: dict) -> dict:
     # T6 advertises this selector but the actual product client must exist.
     if 'elif [[ "$T6_PRODUCT" == "garm-controller-f0f5" ]]' not in text:
         problems.append("GARM_T6_SELECTOR_NOT_BOUND")
-    if not (root / PROBE).is_file():
+    probe_exists = (root / PROBE).is_file()
+    pins_match = probe_exists and exact_probe_pins(root / PROBE, app)
+    host_preflight = dedicated_host_preflight(text)
+    if not probe_exists:
         problems.append("NATIVE_GARM_F0F5_PROBE_NOT_PRESENT")
+    elif not pins_match:
+        problems.append("NATIVE_GARM_F0F5_PROBE_SOURCE_TUPLE_UNVERIFIED")
+    if not host_preflight:
+        problems.append("GARM_F0F5_DEDICATED_HOST_PREFLIGHT_MISSING")
     if '--foundry-control-dir' not in text or '--foundry-commit' not in text:
         problems.append("T6_SOURCE_CONTROL_ARGUMENT_MISSING")
     return {
@@ -47,7 +105,9 @@ def assess(root: Path, candidate: dict) -> dict:
         "candidate_image": image if isinstance(image, str) and PATTERN.fullmatch(image) else None,
         "harness_declared_image": declared_image,
         "required_probe": str(PROBE),
-        "probe_exists": (root / PROBE).is_file(),
+        "probe_exists": probe_exists,
+        "probe_literal_source_tuple_matches": pins_match,
+        "dedicated_host_preflight_present": host_preflight,
         "native_guest_executed": False,
         "release_authority": False,
     }
