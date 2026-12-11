@@ -73,10 +73,10 @@ async (initialPage) => {
     const context = await browser.newContext({ userAgent, ignoreHTTPSErrors: true, serviceWorkers: 'block' });
     const receipt = { user_agent: userAgent, result: 'AUTHENTICATED_READ_ONLY_NOT_OBSERVED', phase: 'first-run' };
     try {
-      const username = 'foundry-' + crypto.randomUUID().slice(0, 8);
+      const username = 'foundry' + crypto.randomUUID().slice(0, 8);
       const password = 'Fixture!' + crypto.randomUUID();
       const provision = await context.request.post(`${origin}/api/v1/first-run`, {
-        data: { username, password, full_name: 'Disposable Foundry fixture', email: 'garm-fixture@example.invalid' },
+        data: { username, password, full_name: 'Disposable Foundry fixture', email: 'admin@example.com' },
         maxRedirects: 0, timeout: 5000,
       });
       receipt.first_run_status = provision.status();
