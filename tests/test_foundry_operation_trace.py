@@ -47,6 +47,37 @@ class TraceTests(unittest.TestCase):
         self.assertEqual("CONTIGUOUS", state["continuity"])
         self.assertEqual("UNKNOWN", state["heartbeat_freshness"])
 
+    def test_gap_redelivery_does_not_refresh_heartbeat_or_progress(self):
+        lines = fixture()
+        for delivery in ("live", "replay"):
+            with self.subTest(delivery=delivery):
+                trace = tr.Trace([ctx()])
+                # Receive heartbeat and progress before the initial event.
+                self.assertEqual("GAP", trace.ingest(lines[1], 0, delivery=delivery))
+                self.assertEqual("GAP", trace.ingest(lines[2], 1, delivery=delivery))
+                trace.ingest(lines[0], 2, delivery="replay")
+                # Much later a transport labels both redeliveries live.
+                trace.ingest(lines[1], 20*10**9, delivery="live")
+                trace.ingest(lines[2], 20*10**9+1, delivery="live")
+                state = trace.project(20*10**9+2)["streams"][0]
+                self.assertEqual("CONTIGUOUS", state["continuity"])
+                self.assertEqual("UNKNOWN", state["heartbeat_freshness"])
+                self.assertIsNone(state["heartbeat_age_ns"])
+                self.assertIsNone(state["progress_age_ns"])
+                self.assertEqual("b"*64, state["progress_digest"])
+                self.assertIsNone(state["execution_outcome"])
+
+    def test_projection_policy_is_detached_from_receiver(self):
+        lines = fixture()
+        trace = tr.Trace([ctx()])
+        trace.ingest(lines[0], 0, delivery="live")
+        trace.ingest(lines[1], 1, delivery="live")
+        view = trace.project(2)
+        view["streams"][0]["effective_policy"]["stale_after_s"] = 86400
+        state = trace.project(20*10**9)["streams"][0]
+        self.assertEqual(15, state["effective_policy"]["stale_after_s"])
+        self.assertEqual("SUSPECT", state["heartbeat_freshness"])
+
     def test_conflicting_future_sequence_and_pending_budget(self):
         lines = fixture()
         trace = tr.Trace([ctx()], max_events=3)
