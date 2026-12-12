@@ -40,5 +40,6 @@ jobs:
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_transport_binding.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_method_binding.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_provider_readback.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_http_readback.py' -v
           rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
