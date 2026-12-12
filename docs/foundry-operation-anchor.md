@@ -28,3 +28,7 @@ does not authenticate its own callbacks or guarantee physical storage
 durability; no production CAS backend, automatic retention/rotation,
 native storage or deployment is included. The test adapter is an owned
 local-file fixture in a separate directory.
+
+## Independent historical readers
+
+Use `read_timeline(path, contexts, read=authorized_existing_anchor_reader, after=cursor, through=snapshot, limit=64)` in an authorized host-side adapter. The reader needs no publication callback, writer lock or policy replay, and checks only the committed prefix of the independently supplied anchor. Keep path/context selection and authorization with the owner, not untrusted remote callers. A later uncommitted suffix is deliberately unexamined, not certified absent. A historical page does not renew liveness or establish origin, effect, admission or retry authority. A fixed through-cursor remains a stable historical view across later append. Production storage, authenticated read path and deployed access controls remain separate qualification gates.
