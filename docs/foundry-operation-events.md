@@ -43,3 +43,27 @@ Events go to stderr as JSONL; existing stdout result remains unchanged.
 The caller owns durable capture/rotation, authenticated access and any replay.
 For existing callers telemetry is opt-in until their admission/dispatch adapters
 are migrated. Do not treat this compatibility bridge as full-system acceptance.
+
+## Revision-bound in-flight policy changes
+
+The host adapter may configure an explicit existing-authority callback when
+constructing `Emitter` and `Trace`. The default refuses policy changes. Use
+`Emitter.update_policy(phase, full_policy, expected_revision=revision, grant_sha256=receipt_digest)`.
+Both producer and receiver require the exact old and new complete policy,
+successor revision, context and external verification of the receipt. The
+digest is not authority. Changes and refusals are mandatory audit records.
+Ambiguous sink results hold rather than retry. Accepted changes reset
+receiver heartbeat freshness; a longer threshold cannot revive an earlier
+pulse. Historical replay requires the matching historical decision evidence.
+The short lifecycle CLI still uses startup configuration; no deployed
+management API or remote RBAC is implied.
+
+## Receiver and custody
+
+Use the existing `Trace` for bounded sequence, replay and correlation checks.
+Use the [journal](foundry-operation-journal.md) and
+[anchor adapter](foundry-operation-anchor.md) for retained evidence and
+independently committed historical views. External source/receipt
+authentication remains with the owning adapter; see
+[execution binding](foundry-operation-binding.md). No telemetry grants
+admission, effect or retry authority.
