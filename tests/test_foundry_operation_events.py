@@ -2,6 +2,8 @@
 import json
 import pathlib
 import sys
+import subprocess
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
@@ -146,6 +148,37 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(a["span_id"], b["parent_span_id"])
         self.assertNotEqual(a["attempt_id"], b["attempt_id"])
         self.assertEqual((1, 1), (a["sequence"], b["sequence"]))
+
+    def test_existing_lifecycle_cli_compatibility_and_event_stream(self):
+        script = pathlib.Path(__file__).resolve().parents[1] / "tools/foundry_lifecycle.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            context = pathlib.Path(tmp) / "context.json"
+            context.write_text(json.dumps({"context": ctx("control"), "policy": {}}))
+            plain = subprocess.run([sys.executable, str(script), "recipe"],
+                                   capture_output=True, check=True)
+            traced = subprocess.run([sys.executable, str(script), "recipe",
+                                     "--event-context", str(context)],
+                                    capture_output=True, check=True)
+            self.assertEqual(plain.stdout, traced.stdout)
+            self.assertEqual(b"", plain.stderr)
+            rows = [json.loads(line) for line in traced.stderr.splitlines()]
+            self.assertEqual(["started", "phase_enter", "evidence", "phase_exit", "terminal"],
+                             [row["event"] for row in rows])
+            self.assertEqual("completed", rows[-1]["outcome"])
+            self.assertEqual(5, rows[-1]["sequence"])
+            import hashlib
+            self.assertEqual(hashlib.sha256(traced.stdout).hexdigest(),
+                             rows[2]["evidence_sha256"])
+            refused = subprocess.run([sys.executable, str(script), "plan",
+                                      "--event-context", str(context)], capture_output=True)
+            self.assertEqual(2, refused.returncode)
+            failed = [json.loads(line) for line in refused.stderr.splitlines()]
+            self.assertEqual("failed", failed[-1]["outcome"])
+            context.write_text('{"context":{},"context":{},"policy":{}}')
+            invalid = subprocess.run([sys.executable, str(script), "recipe",
+                                      "--event-context", str(context)], capture_output=True)
+            self.assertEqual(2, invalid.returncode)
+            self.assertEqual(b"", invalid.stderr)
 
 
 if __name__ == "__main__":
