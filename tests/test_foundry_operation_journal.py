@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,58 @@ class JournalTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = pathlib.Path(self.tmp.name) / "trace.jsonl"
+
+    def replacement_fixture(self):
+        original = self.path.parent / "original"
+        original.mkdir(mode=0o700)
+        moved = self.path.parent / "moved"
+        substitute = self.path.parent / "substitute"
+        substitute.mkdir(mode=0o755)
+        path = original / self.path.name
+        open_file = os.open
+        replaced = False
+
+        def open_after_replacement(file, flags, mode=0o777, *, dir_fd=None):
+            nonlocal replaced
+            if pathlib.Path(file).name == path.name and not replaced:
+                original.rename(moved)
+                substitute.rename(original)
+                replaced = True
+            return open_file(file, flags, mode, dir_fd=dir_fd)
+
+        return path, moved, open_after_replacement
+
+    def test_create_and_directory_sync_use_the_checked_directory(self):
+        path, moved, open_after_replacement = self.replacement_fixture()
+        original = path.parent.stat()
+        synced_directories = []
+        fsync = os.fsync
+
+        def record_sync(fd):
+            state = os.fstat(fd)
+            if stat.S_ISDIR(state.st_mode):
+                synced_directories.append((state.st_dev, state.st_ino))
+            fsync(fd)
+
+        with (mock.patch.object(jo.os, "open", side_effect=open_after_replacement),
+              mock.patch.object(jo.os, "fsync", side_effect=record_sync)):
+            with jo.Journal.create(path, [ctx()]) as writer:
+                cursor = writer.ingest(events()[0], 0, delivery="live")["cursor"]
+        self.assertFalse(path.exists())
+        self.assertEqual([(original.st_dev, original.st_ino)], synced_directories)
+        with jo.Journal.resume(moved / path.name, [ctx()], cursor) as resumed:
+            self.assertEqual(cursor, resumed.cursor())
+
+    def test_snapshot_uses_the_checked_directory(self):
+        path, moved, open_after_replacement = self.replacement_fixture()
+        with jo.Journal.create(path, [ctx()]) as writer:
+            cursor = writer.ingest(events()[0], 0, delivery="live")["cursor"]
+        with mock.patch.object(jo.os, "open", side_effect=open_after_replacement):
+            page = jo.read_snapshot(path, [ctx()], cursor)
+        self.assertEqual(cursor, page["snapshot_cursor"])
+        self.assertEqual([1], [record["ordinal"] for record in page["records"]])
+        self.assertFalse(path.exists())
+
 
     def test_restart_replays_never_refresh(self):
         rows = events()
