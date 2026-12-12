@@ -28,6 +28,10 @@ def valid_hash(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None and value != "0"*64
 
 
+def valid_identity(value):
+    return isinstance(value, str) and 0 < len(value) <= 128 and bool(value.strip())
+
+
 def strict_object(raw):
     bce.require(type(raw) is bytes and 0 < len(raw) <= MAX_BYTES, "invalid minimized payload size")
     def unique(items):
@@ -77,8 +81,8 @@ def correlate(expected, index, payload):
         "external expected occurrence required")
     bce.require(all(valid_hash(expected[k]) for k in IDENTITIES + ("graph_sha256",)) and
                 expected["source_sha"] == bce.SOURCE and expected["target_version"] == bce.TARGET and
-                expected["phase"] in observer.PHASES and
-                all(isinstance(expected[k], str) and 0 < len(expected[k]) <= 128
+                isinstance(expected["phase"], str) and expected["phase"] in observer.PHASES and
+                all(valid_identity(expected[k])
                     for k in ("session_identity", "observation_id")), "occurrence mismatch")
     start, finish = expected["started_monotonic_ns"], expected["finished_monotonic_ns"]
     bce.require(type(start) is int and type(finish) is int and
@@ -97,8 +101,8 @@ def correlate(expected, index, payload):
                 and product.get("apply_authorized") is False, "product scope mismatch")
     retained = product.get("retained")
     retention.normalized_state(retained, expected["graph_sha256"])
-    bce.require(retained["session_identity"] == expected["session_identity"] and
-                retained["observation_id"] == expected["observation_id"], "product occurrence drift")
+    bce.require(retained.get("session_identity") == expected["session_identity"] and
+                retained.get("observation_id") == expected["observation_id"], "product occurrence drift")
     observed = product.get("native_api_readback")
     bce.require(type(observed) is dict and observed.get("state") == state and
                 observed.get("present") is (state != "ABSENT") and
@@ -117,6 +121,7 @@ def correlate(expected, index, payload):
            "resource_admission_inferred": False, "native_launch_authorized": False,
            "mutation_authorized": False, "native_F2_F6": "NOT_RUN", "release_admitted": False}
     if "runtime_witness" not in payload:
+        validate_projection(out)
         return out
     witness = capture("runtime_witness",index,payload,expected)
     # Independent runtime observation overlaps the same product phase, not a
@@ -157,6 +162,7 @@ def correlate(expected, index, payload):
     out.update(classification="PARTIAL_EVIDENCE_CONSISTENT_NOT_ADMITTED",
                runtime_witness_payload_sha256=b["payload_sha256"])
     # No running workload is not proof of container/dataset/guest retirement.
+    validate_projection(out)
     return out
 
 
@@ -188,9 +194,7 @@ def validate_projection(receipt):
                 "projection phase/state mismatch")
     bce.require(valid_hash(receipt["attempt_sha256"]) and
                 valid_hash(receipt["product_payload_sha256"]) and
-                isinstance(receipt["observation_id"], str) and
-                0 < len(receipt["observation_id"]) <= 128 and
-                bool(receipt["observation_id"].strip()), "projection identity mismatch")
+                valid_identity(receipt["observation_id"]), "projection identity mismatch")
     classification = receipt["classification"]
     witness = receipt["runtime_witness_payload_sha256"]
     runtime = receipt["runtime_properties"]

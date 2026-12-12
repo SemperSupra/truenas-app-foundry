@@ -3,7 +3,9 @@ No real guest, runtime connection or authority.
 """
 import copy
 import hashlib
+import importlib.util
 import json
+import os
 import unittest
 
 import bce_native_consumer as bce
@@ -98,6 +100,85 @@ class RuntimeEvidenceTests(unittest.TestCase):
         for raw in (b'{"x":1,"x":2}',b'{"x":1e999}',b'{"x":NaN}'):
             with self.assertRaises(bce.ContractError):
                 evidence.strict_object(raw)
+
+
+class IngressEvidenceTests(unittest.TestCase):
+    def test_bad_phase_is_controlled_refusal(self):
+        for value in ([], {}, ["created"], {"phase": "created"}, None, False, 1, "", "missing"):
+            exp,index,raw=encode(*packet())
+            exp["phase"]=value
+            with self.subTest(value=value),self.assertRaises(bce.ContractError):
+                evidence.correlate(exp,index,raw)
+
+    def test_blank_or_missing_occurrence_is_controlled_refusal(self):
+        for value in ("", " ", "\t\n", "\u2003", "x"*129, None, [], {}, True, 1):
+            exp,docs=packet()
+            exp["observation_id"]=value
+            docs["product_phase"]["retained"]["observation_id"]=value
+            docs["runtime_witness"]["observation_id"]=value
+            for full in (False, True):
+                selected=docs if full else {"product_phase":docs["product_phase"]}
+                with self.subTest(value=value,full=full),self.assertRaises(bce.ContractError):
+                    evidence.correlate(*encode(exp,selected))
+        for value in ("", " ", "\t\n", "x"*129, None, [], {}, True):
+            exp,docs=packet()
+            exp["session_identity"]=value
+            docs["product_phase"]["retained"]["session_identity"]=value
+            docs["runtime_witness"]["session_identity"]=value
+            with self.subTest(value=value),self.assertRaises(bce.ContractError):
+                evidence.correlate(*encode(exp,docs))
+        for full in (False, True):
+            exp,docs=packet()
+            del docs["product_phase"]["retained"]["observation_id"]
+            selected=docs if full else {"product_phase":docs["product_phase"]}
+            with self.subTest(full=full),self.assertRaises(bce.ContractError):
+                evidence.correlate(*encode(exp,selected))
+
+    def test_full_predecessor_differential(self):
+        path=os.environ.get("BCE_R086_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact R086 predecessor required for differential")
+        spec=importlib.util.spec_from_file_location("r086_runtime_evidence",path)
+        old=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        for full in (False, True):
+            exp,docs=packet()
+            selected=docs if full else {"product_phase":docs["product_phase"]}
+            args=encode(exp,selected)
+            before=old.correlate(*args)
+            after=evidence.correlate(*args)
+            self.assertEqual(before,after)
+            self.assertEqual(old.project_views(before),evidence.project_views(after))
+        for value in ([], {}, ["created"], {"phase":"created"}):
+            exp,index,raw=encode(*packet())
+            exp["phase"]=value
+            with self.subTest(value=value),self.assertRaises(TypeError):
+                old.correlate(exp,index,raw)
+            with self.assertRaises(bce.ContractError):
+                evidence.correlate(exp,index,raw)
+        for full in (False, True):
+            exp,docs=packet()
+            exp["observation_id"]=" "
+            docs["product_phase"]["retained"]["observation_id"]=" "
+            docs["runtime_witness"]["observation_id"]=" "
+            selected=docs if full else {"product_phase":docs["product_phase"]}
+            args=encode(exp,selected)
+            before=old.correlate(*args)
+            with self.assertRaises(bce.ContractError):
+                old.project_views(before)
+            with self.assertRaises(bce.ContractError):
+                evidence.correlate(*args)
+            exp,docs=packet()
+            del docs["product_phase"]["retained"]["observation_id"]
+            selected=docs if full else {"product_phase":docs["product_phase"]}
+            args=encode(exp,selected)
+            with self.assertRaises(KeyError):
+                old.correlate(*args)
+            with self.assertRaises(bce.ContractError):
+                evidence.correlate(*args)
+        print("R087 actual R086 predecessor: 2 legal outputs and views unchanged; "
+              "4 unhashable phase exceptions, 2 blank-ID inconsistent receipts, "
+              "2 missing-ID exceptions now controlled refusals")
 
 
 if __name__=="__main__":

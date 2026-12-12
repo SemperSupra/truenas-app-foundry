@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Exercise existing BCE readback and independent witness consumer
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -22,8 +22,13 @@ jobs:
           export BCE_PREDECESSOR_FILE="$RUNNER_TEMP/r085_bce_runtime_evidence.py"
           git show f1cad05bda4e8bbf7c058968e3ea655026264032:tests/consumers/bce/bce_native_runtime_evidence.py > "$BCE_PREDECESSOR_FILE"
           test "$(git hash-object "$BCE_PREDECESSOR_FILE")" = e7f6ae2f824c04a63e74ed3fb9525adbd7b39078
+          export BCE_R086_PREDECESSOR_FILE="$RUNNER_TEMP/r086_bce_runtime_evidence.py"
+          git merge-base --is-ancestor 1a61617bbf821089974f76469ba0fa2253c8006c HEAD
+          git show 1a61617bbf821089974f76469ba0fa2253c8006c:tests/consumers/bce/bce_native_runtime_evidence.py > "$BCE_R086_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R086_PREDECESSOR_FILE")" = 4759e75bb26af57f4df35927f4c52ecd9c27b460
           python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
           python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
-          rm -f "$BCE_PREDECESSOR_FILE"
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_runtime_evidence.py' -v
+          rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
