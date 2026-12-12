@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -61,20 +62,29 @@ def context_digest(contexts):
     return digest(encode([ev.validate_context(c) for c in contexts]))
 
 
-def owned_parent(path):
-    parent = Path(path).parent
-    st = parent.stat()
-    ev.require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and
-               not st.st_mode & 0o077, "journal_directory_not_private")
-    return parent
+@contextmanager
+def owned_directory(path, *, sync=False):
+    """Check the same directory descriptor used for file operations."""
+    # Existing read/restart callers only need search access to the directory.
+    access = os.O_RDONLY if sync else os.O_PATH
+    try:
+        directory = os.open(path.parent, access | os.O_DIRECTORY | os.O_CLOEXEC)
+    except NotADirectoryError:
+        raise ev.EventError("journal_directory_not_private") from None
+    try:
+        state = os.fstat(directory)
+        ev.require(state.st_uid == os.geteuid() and not state.st_mode & 0o077,
+                   "journal_directory_not_private")
+        yield directory
+    finally:
+        os.close(directory)
 
 
-def acquire(path, *, create):
-    parent = owned_parent(path)
+def acquire(name, directory, *, create):
     flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
     if create:
         flags |= os.O_CREAT | os.O_EXCL
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
     try:
         st = os.fstat(fd)
         ev.require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
@@ -83,7 +93,7 @@ def acquire(path, *, create):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise ev.EventError("journal_writer_busy") from None
-        return fd, parent
+        return fd
     except BaseException:
         os.close(fd)
         raise
@@ -232,8 +242,10 @@ def read_snapshot(path, contexts, expected_cursor, *, after=None, through=None, 
     inventory_digest = context_digest(contexts)
     expected = {c["span_id"]: ev.validate_context(c) for c in contexts}
     ev.require(len(expected) == len(contexts), "context_inventory")
-    owned_parent(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    path = Path(path)
+    with owned_directory(path) as directory:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                     dir_fd=directory)
     try:
         st = os.fstat(fd)
         ev.require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
@@ -299,24 +311,24 @@ class Journal:
         header = {"schema": SCHEMA, "journal_id": uuid.uuid4().hex,
                   "context_sha256": context_digest(contexts), "max_events": max_events,
                   "max_records": max_records, "max_bytes": max_bytes}
-        fd, parent = acquire(path, create=True)
-        try:
-            obj = cls(fd, header, trace, contexts)
-            write_all(fd, encode(header) + b"\n")
-            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        path = Path(path)
+        with owned_directory(path, sync=True) as directory:
+            fd = acquire(path.name, directory, create=True)
             try:
+                obj = cls(fd, header, trace, contexts)
+                write_all(fd, encode(header) + b"\n")
                 os.fsync(directory)
-            finally:
-                os.close(directory)
-            return obj
-        except BaseException:
-            os.close(fd)
-            # Never erase a possibly committed file on uncertainty.
-            raise
+                return obj
+            except BaseException:
+                os.close(fd)
+                # Never erase a possibly committed file on uncertainty.
+                raise
 
     @classmethod
     def resume(cls, path, contexts, expected_cursor, *, policy_authorizer=None):
-        fd, _ = acquire(path, create=False)
+        path = Path(path)
+        with owned_directory(path) as directory:
+            fd = acquire(path.name, directory, create=False)
         try:
             blob = read_all(fd)
             lines = blob[:-1].split(b"\n")
