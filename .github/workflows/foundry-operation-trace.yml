@@ -18,6 +18,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify exact candidate and receiver controls
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
