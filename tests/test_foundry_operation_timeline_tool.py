@@ -90,10 +90,12 @@ class TimelineToolTests(unittest.TestCase):
             mock.Mock(return_value=(self.path, self.contexts, None)),
         )
         for grant in failures:
-            with self.subTest(grant=grant), self.assertRaisesRegex(ev.EventError, "^timeline_unavailable$") as caught:
-                tool.read_operation_timeline({}, authorized_source=grant)
-            self.assertIsNone(caught.exception.__cause__)
-            grant.assert_called_once_with()
+            with self.subTest(grant=grant):
+                with self.assertRaisesRegex(ev.EventError, "^timeline_unavailable$") as caught:
+                    tool.read_operation_timeline({}, authorized_source=grant)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertIsNone(caught.exception.__context__)
+                grant.assert_called_once_with()
         self.assertEqual(before, self.path.read_bytes())
         self.assertEqual(commits, self.owner.calls)
 
@@ -109,3 +111,9 @@ class TimelineToolTests(unittest.TestCase):
         actual = tool.read_operation_timeline(arguments, authorized_source=resolve)
         self.assertEqual(expected, actual)
         self.assertEqual([2], [r["ordinal"] for r in actual["records"]])
+
+    def test_owner_cancellation_is_not_translated_to_read_refusal(self):
+        grant = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            tool.read_operation_timeline({}, authorized_source=grant)
+        grant.assert_called_once_with()
