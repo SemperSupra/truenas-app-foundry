@@ -90,6 +90,7 @@ class Trace:
         ev.require(type(contexts) is list and 0 < len(contexts) <= 64, "context_inventory")
         ev.require(type(max_events) is int and 1 <= max_events <= 65536, "event_budget")
         self._states, self._max, self._count, self._last_received = {}, max_events, 0, None
+        self._pending_count = 0
         operation = trace = None
         for expected in contexts:
             c = ev.validate_context(expected)
@@ -97,7 +98,7 @@ class Trace:
                 operation, trace = c["operation_id"], c["trace_id"]
             ev.require((operation, trace) == (c["operation_id"], c["trace_id"]), "trace_scope")
             ev.require(c["span_id"] not in self._states, "span_collision")
-            self._states[c["span_id"]] = {"context": c, "digests": {}, "highest": 0,
+            self._states[c["span_id"]] = {"context": c, "digests": {}, "pending": {}, "highest": 0,
                 "conflict": False, "last": None, "policy": None, "live_heartbeat": None,
                 "live_progress": None, "progress_digest": None,
                 "verification": None, "retirement": None, "terminal": None}
@@ -119,11 +120,20 @@ class Trace:
                 raise ev.EventError("sequence_conflict")
             return "DUPLICATE"
         ev.require(not state["conflict"], "stream_conflict")
+        pending = state["pending"]
+        if seq in pending and pending[seq] != digest:
+            state["conflict"] = True
+            raise ev.EventError("sequence_conflict")
         state["highest"] = max(state["highest"], seq)
-        if seq != len(state["digests"]) + 1:
-            return "GAP"
-        ev.require(self._count < self._max, "event_budget_exhausted")
         ev.require(state["terminal"] is None, "after_terminal")
+        if seq != len(state["digests"]) + 1:
+            if seq not in pending:
+                ev.require(self._count + self._pending_count < self._max, "event_budget_exhausted")
+                pending[seq] = digest
+                self._pending_count += 1
+            return "GAP"
+        ev.require(seq in pending or self._count + self._pending_count < self._max,
+                   "event_budget_exhausted")
         last = state["last"]
         ev.require(last is None or row["elapsed_ns"] >= last["elapsed_ns"], "producer_clock")
         if seq == 1:
@@ -140,6 +150,9 @@ class Trace:
                 state["live_progress"] = received_ns
         elif kind in {"verification", "retirement", "terminal"}:
             state[kind] = row["outcome"]
+        if seq in pending:
+            del pending[seq]
+            self._pending_count -= 1
         state["digests"][seq] = digest
         state["last"] = row
         self._count += 1
