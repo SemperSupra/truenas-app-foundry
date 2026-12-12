@@ -4,12 +4,14 @@ on:
     types: [opened, synchronize]
     paths:
       - 'tests/test_foundry_operation_observation_integration.py'
+      - 'tests/test_foundry_operation_timeline_tool.py'
+      - 'tools/foundry_operation_timeline_tool.py'
       - '.github/workflows/foundry-operation-observation-integration.yml'
 permissions:
   contents: read
 jobs:
   source:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/operation-observation-integration-20261212'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'rdte/operation-observation-integration-20261212' || github.head_ref == 'rdte/operation-timeline-tool-20261212')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -32,3 +32,18 @@ local-file fixture in a separate directory.
 ## Independent historical readers
 
 Use `read_timeline(path, contexts, read=authorized_existing_anchor_reader, after=cursor, through=snapshot, limit=64)` in an authorized host-side adapter. The reader needs no publication callback, writer lock or policy replay, and checks only the committed prefix of the independently supplied anchor. Keep path/context selection and authorization with the owner, not untrusted remote callers. A later uncommitted suffix is deliberately unexamined, not certified absent. A historical page does not renew liveness or establish origin, effect, admission or retry authority. A fixed through-cursor remains a stable historical view across later append. Production storage, authenticated read path and deployed access controls remain separate qualification gates.
+
+## Tool Belt invocation
+
+An existing authenticated Tool Belt host may expose `read_operation_timeline`
+using `INPUT_SCHEMA`. For each invocation its owner callback uses the verified
+principal and active binding to authorize and resolve the journal path, exact
+contexts and independent anchor reader. Recheck the grant on every call,
+including paginated continuation. Use the same handler for CLI, API, MCP and UI
+adapters. Remote arguments are limited to cursors and a page size. To continue,
+pass the returned `next_cursor` as `after` and the same `snapshot_cursor` as
+`through`. The handler returns the canonical historical page. Treat
+`timeline_unavailable` as a read refusal and keep detailed diagnostics with
+the owner. The source fixture verifies identical pages for two modeled clients.
+Gateway registration, authenticated delivery and live client access require
+separate evidence.
