@@ -1,0 +1,33 @@
+name: Foundry operation evidence convergence (source-only)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - 'tests/test_foundry_operation_convergence.py'
+      - '.github/workflows/foundry-operation-convergence.yml'
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/operation-evidence-convergence-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify three exact workcell source identities and combined operation suite
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object tools/foundry_operation_anchor.py)" = effae2c5f90a06278d1ceea87137c1c1a3a04dc7
+          test "$(git hash-object tests/test_foundry_operation_anchor.py)" = fbcf309862c34b79f566a4bbcd4da3ded4f1857a
+          test "$(git hash-object tools/foundry_operation_binding.py)" = 612a73a4dd153ba443fdab8a98c607a0040ce07e
+          test "$(git hash-object tests/test_foundry_operation_binding.py)" = 91f2d85ab4c1076eb64535b6d779de68dffc0a11
+          test "$(git hash-object tools/foundry_operation_journal.py)" = a7dc0fbfca4ece84c5898b474145d97d8883f4a6
+          test "$(git hash-object tests/test_foundry_operation_readonly.py)" = 4b58b1d0b4cae6692534cdb0f90017c2c05bad2f
+          python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+          python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
