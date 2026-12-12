@@ -36,3 +36,9 @@ qualification remain separate gates.
 The owning serialized adapter may call `journal.timeline(after=cursor, through=snapshot, limit=64)`. The first page may omit both cursors. The returned snapshot cursor freezes an exact prefix for later pages even if the owning writer appends more records. Use the returned next cursor to continue. Omit through to read a later exact snapshot. Limit 1–128. Cursor mismatch refuses the request without changing the underlying writer. File/anchor mismatch puts the journal into reconciliation-required state.
 
 Each record is an arrival ordinal plus original event sequence, disposition, reason and a minimized typed event projection. Duplicate deliveries remain distinct arrivals. Pages do not expose raw event bytes or grant digests; source identity and policy decision material remain in protected custody. These historical pages do not renew liveness or infer effect, admission or retry. This is a local read-only building block for human, automation and agent views, not a deployed watch service or permission to expose the journal.
+
+For independently committed historical pages while the writer holds its lock,
+use the existing [anchor adapter's read-only timeline](foundry-operation-anchor.md#independent-historical-readers).
+It requires an authorized host-side path/context and independent cursor
+read, not a remote arbitrary path selector. It does not expose uncommitted
+suffixes or renew live freshness.
