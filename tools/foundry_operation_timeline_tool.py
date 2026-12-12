@@ -46,17 +46,26 @@ def read_operation_timeline(arguments, *, authorized_source):
                    "timeline_arguments")
     limit = arguments.get("limit", 64)
     events.require(type(limit) is int and 1 <= limit <= 128, "timeline_limit")
+    # Freeze the validated, finite primitive request before invoking the
+    # owner adapter. The caller's mutable cursor dictionaries are not the
+    # authority's selected source and cannot drift across that call.
+    options = {"limit": limit}
     for field in ("after", "through"):
         if field in arguments:
-            events.require(anchor.valid_cursor(arguments[field]), "timeline_cursor")
-    events.require("after" not in arguments or "through" in arguments, "timeline_snapshot_required")
+            cursor = arguments[field]
+            events.require(anchor.valid_cursor(cursor), "timeline_cursor")
+            options[field] = dict(cursor)
+    events.require("after" not in options or "through" in options, "timeline_snapshot_required")
 
     try:
         source = authorized_source()
-        if source is not None:
+        if type(source) is tuple and len(source) == 3:
             path, contexts, read = source
-            return anchor.read_timeline(path, contexts, read=read, **arguments)
-    except (events.EventError, OSError):
-        # The owner handles detailed diagnostics behind the protected adapter.
+            if callable(read):
+                return anchor.read_timeline(path, contexts, read=read, **options)
+    except Exception:
+        # Owner adapter failures, including unexpected exceptions, are not
+        # suitable for client-facing detail. The owner retains diagnostics.
+        # Do not swallow process cancellation or SystemExit (BaseException).
         pass
     raise events.EventError("timeline_unavailable")
