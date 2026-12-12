@@ -12,7 +12,7 @@ For **each** `helper` and `probe` role, the caller must supply a separate `image
 | `config_digest` | Exact approved OCI configuration descriptor (`sha256:…`) |
 | `runtime_image_id` | Image ID independently observed in the *same target/attempt* |
 
-The two immutable descriptor identities are pinned in `IMAGE_DIGESTS`. Do **not** substitute a config digest for an observed runtime ID. Depending on the import/pull representation, a runtime can report the manifest digest instead; the checker accepts either representation only if the independent witness for that role reports the same ID as the caller's binding.
+The two immutable descriptor identities are pinned in `IMAGE_DIGESTS`. For **this exact frozen public control**, the observed runtime image ID must equal **either that role's pinned manifest digest or its pinned config digest**. Do **not** assume they are interchangeable: a Docker/OCI runtime can report one or the other depending on import/pull representation, and the independent witness must match the specific observed value. A valid-looking but unrelated SHA-256 digest, or a digest belonging to the other role, is refused even when the caller and witness agree. A target that returns a third representation remains **HELD** until an explicitly qualified target-profile adapter establishes its provenance; do not silently widen this allowlist.
 
 Example of a **synthetic input shape**, not a trusted observation:
 

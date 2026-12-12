@@ -60,6 +60,34 @@ class CaseWitnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "probe identity"):
             verify(p, o, image_bindings=image_bindings)
 
+    def test_mixed_known_runtime_representations(self):
+        for helper_manifest in (True, False):
+            bound = bindings()
+            bound["helper"]["runtime_image_id"] = w.IMAGE_DIGESTS["helper"][0 if helper_manifest else 1]
+            bound["probe"]["runtime_image_id"] = w.IMAGE_DIGESTS["probe"][1 if helper_manifest else 0]
+            p, o = sample()
+            for row in o:
+                row["helper_image_id"] = bound["helper"]["runtime_image_id"]
+                if row["probe_started"]:
+                    row["probe_image_id"] = bound["probe"]["runtime_image_id"]
+            with self.subTest(helper_manifest=helper_manifest):
+                self.assertEqual(verify(p, o, image_bindings=bound)["cases_checked"], 7)
+
+    def test_reject_unpinned_but_syntactically_valid_runtime_id(self):
+        for role in ("helper", "probe"):
+            other = "probe" if role == "helper" else "helper"
+            for unsupported in ("sha256:" + "a" * 64, w.IMAGE_DIGESTS[other][0]):
+                bound = bindings()
+                bound[role]["runtime_image_id"] = unsupported
+                p, o = sample()
+                for row in o:
+                    row["helper_image_id"] = bound["helper"]["runtime_image_id"]
+                    if row["probe_started"]:
+                        row["probe_image_id"] = bound["probe"]["runtime_image_id"]
+                with self.subTest(role=role, unsupported=unsupported[:24]):
+                    with self.assertRaisesRegex(ValueError, "unsupported runtime image identity"):
+                        verify(p, o, image_bindings=bound)
+
     def test_missing_bindings(self):
         p, o = sample()
         with self.assertRaisesRegex(ValueError, "image binding inventory"):
@@ -92,7 +120,7 @@ class CaseWitnessTests(unittest.TestCase):
                     verify(p, o, image_bindings=given)
         given = bindings()
         given["probe"]["runtime_image_id"] = given["helper"]["runtime_image_id"]
-        with self.assertRaisesRegex(ValueError, "distinct helper and probe runtime image IDs"):
+        with self.assertRaisesRegex(ValueError, "unsupported runtime image identity"):
             verify(p, o, image_bindings=given)
 
     def test_witness_binding_mismatch(self):

@@ -59,6 +59,10 @@ def bound_runtime_ids(image_bindings):
         require(isinstance(runtime_id, str) and
                 re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_id),
                 f"{service} runtime image ID")
+        # This control admits only the two actually pinned Docker/OCI ID
+        # representations. A valid-looking unrelated digest is not a match.
+        require(runtime_id in (manifest, config),
+                f"{service} unsupported runtime image identity")
         runtime_ids[service] = runtime_id
     require(len(set(runtime_ids.values())) == len(runtime_ids),
             "distinct helper and probe runtime image IDs")
