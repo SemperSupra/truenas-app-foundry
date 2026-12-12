@@ -1,0 +1,31 @@
+name: Foundry operation observability (source-only)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'tools/foundry_operation_*.py'
+      - 'tools/foundry_lifecycle.py'
+      - 'tools/truenas_target_profile.py'
+      - 'tests/test_foundry_operation_*.py'
+      - 'docs/foundry-operation-*.md'
+      - '.github/workflows/foundry-operation-observability.yml'
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact candidate and operation contract regression
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+          python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v

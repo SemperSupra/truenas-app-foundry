@@ -9,8 +9,10 @@ tokens, and explicit reconciliation gates for ambiguous operations.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -430,7 +432,44 @@ def main() -> int:
         default=Path(".foundry/truenas-target-tracks.json"),
     )
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--event-context", type=Path,
+                        help="Caller-owned operation context and telemetry policy JSON")
     args = parser.parse_args()
+
+    if __package__:
+        from . import foundry_operation_events as telemetry
+    else:
+        import foundry_operation_events as telemetry
+    emitter = None
+
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise telemetry.EventError("duplicate_context_key")
+            obj[key] = value
+        return obj
+
+    def send(line):
+        if sys.stderr.write(line) != len(line):
+            raise OSError("short event write")
+        sys.stderr.flush()
+
+    try:
+        if args.event_context:
+            with args.event_context.open("rb") as stream:
+                raw = stream.read(16385)
+            if len(raw) > 16384:
+                raise telemetry.EventError("context_size")
+            document = json.loads(raw, object_pairs_hook=unique)
+            if type(document) is not dict or set(document) != {"context", "policy"}:
+                raise telemetry.EventError("context_document_shape")
+            emitter = telemetry.Emitter(document["context"], document["policy"], send)
+            emitter.event("started", args.command)
+            emitter.event("phase_enter", args.command)
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        print(json.dumps({"status": "ERROR", "error": "event_context_or_sink_invalid"}))
+        return 2
 
     try:
         if args.command == "recipe":
@@ -450,8 +489,28 @@ def main() -> int:
         if args.out:
             args.out.write_text(payload, encoding="utf-8")
         print(payload, end="")
-        return 0 if result.get("status") not in {"BLOCKED", "VERIFY_FAILED"} else 2
-    except (LifecycleError, target.TargetProfileError, ValueError) as exc:
+        blocked = result.get("status") in {"BLOCKED", "VERIFY_FAILED"}
+        if emitter:
+            disposition = {"BLOCKED": "blocked", "VERIFY_FAILED": "verify_failed"}.get(
+                result.get("status"), "verified" if args.command == "verify" else "completed")
+            emitter.event("evidence", args.command,
+                          evidence_sha256=hashlib.sha256(payload.encode("utf-8")).hexdigest())
+            emitter.event("phase_exit", args.command, outcome=disposition)
+            emitter.event("terminal", args.command, outcome="completed")
+        return 2 if blocked else 0
+    except telemetry.EventError:
+        print(json.dumps({"status": "ERROR", "error": "event_stream_reconcile_required"}),
+              file=sys.stderr)
+        return 2
+    except (LifecycleError, target.TargetProfileError, ValueError, OSError) as exc:
+        if emitter:
+            try:
+                emitter.event("phase_exit", args.command, outcome="failed", code="contract_refused")
+                emitter.event("terminal", args.command, outcome="failed", code="contract_refused")
+            except telemetry.EventError:
+                print(json.dumps({"status": "ERROR", "error": "event_stream_reconcile_required"}),
+                      file=sys.stderr)
+                return 2
         print(json.dumps({"status": "ERROR", "error": str(exc)}, sort_keys=True))
         return 2
 

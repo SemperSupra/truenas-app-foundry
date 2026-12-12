@@ -92,3 +92,13 @@ The full recipe is machine-readable through:
 
 This contract does not make any currently registered target `apply_qualified`; runtime
 promotion still requires accepted exact-version evidence.
+
+## Optional lifecycle event projection
+
+The existing planner CLI accepts `--event-context` with a caller-owned
+context/policy JSON file; machine-readable result stdout is unchanged, and
+typed events use stderr. See [the operation event contract](foundry-operation-events.md)
+for exact prerequisites, policy, heartbeat and evidence semantics. The
+planner is short and synchronous, so it emits phase events rather than
+fabricated periodic worker pulses. Native execution instrumentation and
+runtime qualification remain separate.
