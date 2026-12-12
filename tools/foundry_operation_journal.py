@@ -135,6 +135,142 @@ def parse_record(line, number, previous):
     return r, raw
 
 
+def _timeline_request(current, after, through, limit):
+    ev.require(type(limit) is int and 1 <= limit <= 128, "timeline_limit")
+    through = current if through is None else through
+    for cursor in (through, after):
+        if cursor is None:
+            continue
+        ev.require(type(cursor) is dict and set(cursor) == set(current) and
+                   cursor["journal_id"] == current["journal_id"] and
+                   type(cursor["records"]) is int and
+                   0 <= cursor["records"] <= current["records"] and
+                   type(cursor["size_bytes"]) is int and cursor["size_bytes"] > 0 and
+                   ev.hexid(cursor["tail_sha256"], 64), "timeline_cursor")
+    start = 0 if after is None else after["records"]
+    end = through["records"]
+    ev.require(start <= end, "timeline_range")
+    return start, end, through
+
+
+def _timeline_scan(blob, header, current, expected, start, end, limit):
+    lines = blob[:-1].split(b"\n")
+    ev.require(blob.endswith(b"\n") and lines[0] == encode(header),
+               "timeline_header_changed")
+    size = len(lines[0]) + 1
+    prev = digest(lines[0] + b"\n")
+    prefix = {"journal_id": current["journal_id"], "records": 0,
+              "tail_sha256": prev, "size_bytes": size}
+    anchors = {0: dict(prefix)}
+    page, next_cursor = [], None
+    for ordinal, line in enumerate(lines[1:], 1):
+        record, raw = parse_record(line, ordinal, prev)
+        row, ctx = tr.decode(raw)
+        ev.require(expected.get(ctx["span_id"]) == ctx, "journal_unbound_producer")
+        prev = digest(line + b"\n")
+        size += len(line) + 1
+        prefix = {"journal_id": current["journal_id"], "records": ordinal,
+                  "tail_sha256": prev, "size_bytes": size}
+        if ordinal in (start, end):
+            anchors[ordinal] = dict(prefix)
+        if start < ordinal <= end and len(page) < limit:
+            fields = ("operation_id", "attempt_id", "assignment_id",
+                      "incarnation_id", "trace_id", "span_id",
+                      "parent_span_id", "component", "role", "phase",
+                      "event", "sequence", "event_time", "elapsed_ns",
+                      "outcome", "reason_code", "evidence_sha256",
+                      "policy_revision", "severity")
+            page.append({
+                "ordinal": ordinal, "event_sha256": record["event_sha256"],
+                "disposition": record["disposition"], "reason": record["reason"],
+                "event": {k: row[k] for k in fields if k in row},
+            })
+            next_cursor = dict(prefix)
+    ev.require(encode(prefix) == encode(current), "timeline_tail_changed")
+    return anchors, page, next_cursor
+
+
+def _timeline_finish(scan, start, end, after, through):
+    anchors, page, next_cursor = scan
+    ev.require(encode(anchors[end]) == encode(through) and
+               (after is None or encode(anchors[start]) == encode(after)),
+               "timeline_anchor_mismatch")
+    next_cursor = next_cursor or anchors[start]
+    return {
+        "schema": "foundry-operation-timeline/v1",
+        "snapshot_cursor": dict(through), "next_cursor": next_cursor,
+        "has_more": next_cursor["records"] < end, "records": page,
+        "observation": "HISTORICAL_CUSTODY_ONLY",
+        "origin_attested": False, "effects_verified": False,
+        "admission_inferred": False, "retry_authorized": False,
+    }
+
+
+def read_snapshot(path, contexts, expected_cursor, *, after=None, through=None, limit=64):
+    """Read only the externally anchored prefix; never take the writer lock.
+
+    A protected owning adapter supplies path, contexts and trusted anchor.
+    Bytes after that exact prefix are unexamined, not implicitly committed.
+    No replay, policy callback, freshness update, effect or repair.
+    """
+    ev.require(type(expected_cursor) is dict and set(expected_cursor) ==
+               {"journal_id", "records", "tail_sha256", "size_bytes"} and
+               ev.hexid(expected_cursor["journal_id"], 32) and
+               ev.hexid(expected_cursor["tail_sha256"], 64) and
+               type(expected_cursor["records"]) is int and
+               0 <= expected_cursor["records"] <= HARD_RECORDS and
+               type(expected_cursor["size_bytes"]) is int and
+               0 < expected_cursor["size_bytes"] <= HARD_BYTES,
+               "snapshot_cursor")
+    current = dict(expected_cursor)
+    start, end, through = _timeline_request(current, after, through, limit)
+    inventory_digest = context_digest(contexts)
+    expected = {c["span_id"]: ev.validate_context(c) for c in contexts}
+    ev.require(len(expected) == len(contexts), "context_inventory")
+    owned_parent(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        ev.require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
+                   st.st_nlink == 1 and not st.st_mode & 0o077,
+                   "journal_file_not_private")
+        size = current["size_bytes"]
+        ev.require(st.st_size >= size, "snapshot_short")
+        result = bytearray()
+        while len(result) < size:
+            part = os.pread(fd, min(65536, size - len(result)), len(result))
+            ev.require(bool(part), "snapshot_short")
+            result.extend(part)
+        blob = bytes(result)
+        ev.require(blob.endswith(b"\n"), "snapshot_torn")
+        header = strict(blob.split(b"\n", 1)[0])
+        ev.require(set(header) == {"schema", "journal_id", "context_sha256",
+                    "max_events", "max_records", "max_bytes"} and
+                    header["schema"] == SCHEMA and
+                    header["journal_id"] == current["journal_id"] and
+                    header["context_sha256"] == inventory_digest, "journal_header")
+        limits(header["max_events"], header["max_records"], header["max_bytes"])
+        ev.require(size <= header["max_bytes"] and
+                   current["records"] <= header["max_records"], "journal_budget")
+        scan = _timeline_scan(blob, header, current, expected, start, end, limit)
+        # Re-read the same bounded prefix to refuse ordinary concurrent
+        # truncation/rewrite. A protected directory and trusted anchor remain
+        # prerequisites; this is not a malicious-filesystem oracle.
+        offset = 0
+        while offset < size:
+            chunk = os.pread(fd, min(65536, size - offset), offset)
+            ev.require(bool(chunk) and chunk == blob[offset:offset+len(chunk)],
+                       "snapshot_changed")
+            offset += len(chunk)
+        final = os.fstat(fd)
+        ev.require(final.st_size >= size and final.st_nlink == 1 and
+                   final.st_uid == os.geteuid() and not final.st_mode & 0o077,
+                   "snapshot_changed")
+        return _timeline_finish(scan, start, end, after, through)
+    finally:
+        os.close(fd)
+
+
 class Journal:
     """Single-writer custody adapter. Restart requires the exact trusted cursor."""
 
@@ -264,78 +400,18 @@ class Journal:
         return self._trace.project(now_ns)
 
     def timeline(self, *, after=None, through=None, limit=64):
-        """Read a bounded historical page from an exact retained prefix.
-
-        The caller serializes access with ingest. Cursors identify arrival
-        records, not producer occurrences or a renewed liveness observation.
-        """
+        """Read a bounded historical page from an exact retained prefix."""
         self._available()
-        ev.require(type(limit) is int and 1 <= limit <= 128, "timeline_limit")
         current = self.cursor()
-        through = current if through is None else through
-        for cursor in (through, after):
-            if cursor is None:
-                continue
-            ev.require(type(cursor) is dict and set(cursor) == set(current) and
-                       cursor["journal_id"] == current["journal_id"] and
-                       type(cursor["records"]) is int and
-                       0 <= cursor["records"] <= current["records"] and
-                       type(cursor["size_bytes"]) is int and cursor["size_bytes"] > 0 and
-                       ev.hexid(cursor["tail_sha256"], 64), "timeline_cursor")
-        start = 0 if after is None else after["records"]
-        end = through["records"]
-        ev.require(start <= end, "timeline_range")
+        start, end, through = _timeline_request(current, after, through, limit)
         try:
-            blob = read_all(self._fd)
-            lines = blob[:-1].split(b"\n")
-            ev.require(lines[0] == encode(self._header), "timeline_header_changed")
-            size = len(lines[0]) + 1
-            prev = digest(lines[0] + b"\n")
-            prefix = {"journal_id": current["journal_id"], "records": 0,
-                      "tail_sha256": prev, "size_bytes": size}
-            anchors = {0: dict(prefix)}
-            page, next_cursor = [], None
-            for ordinal, line in enumerate(lines[1:], 1):
-                record, raw = parse_record(line, ordinal, prev)
-                self._check_bound(raw)
-                prev = digest(line + b"\n")
-                size += len(line) + 1
-                prefix = {"journal_id": current["journal_id"], "records": ordinal,
-                          "tail_sha256": prev, "size_bytes": size}
-                if ordinal in (start, end):
-                    anchors[ordinal] = dict(prefix)
-                if start < ordinal <= end and len(page) < limit:
-                    row, _ = tr.decode(raw)
-                    fields = ("operation_id", "attempt_id", "assignment_id",
-                              "incarnation_id", "trace_id", "span_id",
-                              "parent_span_id", "component", "role", "phase",
-                              "event", "sequence", "event_time", "elapsed_ns",
-                              "outcome", "reason_code", "evidence_sha256",
-                              "policy_revision", "severity")
-                    page.append({
-                        "ordinal": ordinal, "event_sha256": record["event_sha256"],
-                        "disposition": record["disposition"], "reason": record["reason"],
-                        "event": {k: row[k] for k in fields if k in row},
-                    })
-                    next_cursor = dict(prefix)
-            ev.require(encode(prefix) == encode(current), "timeline_tail_changed")
+            scan = _timeline_scan(read_all(self._fd), self._header, current,
+                                  self._expected, start, end, limit)
         except (OSError, ev.EventError):
             self._broken = True
             raise ev.EventError("journal_reconcile_required") from None
-        # A foreign or mismatched caller cursor is a request refusal, not
-        # evidence that the underlying journal has failed.
-        ev.require(encode(anchors[end]) == encode(through) and
-                   (after is None or encode(anchors[start]) == encode(after)),
-                   "timeline_anchor_mismatch")
-        next_cursor = next_cursor or anchors[start]
-        return {
-            "schema": "foundry-operation-timeline/v1",
-            "snapshot_cursor": dict(through), "next_cursor": next_cursor,
-            "has_more": next_cursor["records"] < end, "records": page,
-            "observation": "HISTORICAL_CUSTODY_ONLY",
-            "origin_attested": False, "effects_verified": False,
-            "admission_inferred": False, "retry_authorized": False,
-        }
+        # A bad caller cursor is a request refusal, not failed writer custody.
+        return _timeline_finish(scan, start, end, after, through)
 
     def close(self):
         if self._fd is not None:
