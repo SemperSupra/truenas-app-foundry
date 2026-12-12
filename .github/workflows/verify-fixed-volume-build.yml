@@ -1,0 +1,49 @@
+name: Independently verify public fixed-volume VM build archive (static only)
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/verify-fixed-volume-build.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  archive:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/fixed-volume-build-receipt-20261212' && github.base_ref == 'rdte/fixed-volume-vm-control-guard-20261211' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Validate exact source and fail-closed archive scanner tests
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          python3 -m py_compile qualification/ghcr-vm-delivery/verify_fixed_volume_archive.py
+          python3 qualification/ghcr-vm-delivery/verify_fixed_volume_archive.py --selftest
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-utils
+      - name: Fetch and verify exact original public archive without guest execution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/fdy-original-public-build.zip"
+          trap 'rm -f "$RUNNER_TEMP/fdy-original-public-build.zip"' EXIT
+          curl --fail --location --silent --show-error --retry 0 --max-time 180 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' 'https://api.github.com/repos/SemperSupra/truenas-app-foundry/actions/artifacts/16514957579/zip' --output "$archive"
+          test "$(wc -c < "$archive")" = 303856192
+          printf '%s  %s\n' 48ab8bddce29cff4298e7d20e80416c7e66befa2e7e4394beb75ec64dd03ece2 "$archive" | sha256sum --check --status
+          python3 qualification/ghcr-vm-delivery/verify_fixed_volume_archive.py "$archive" "$RUNNER_TEMP/fdy-static-receipt.json"
+          test -s "$RUNNER_TEMP/fdy-static-receipt.json"
+      - name: Retain minimized independent static verification receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fixed-volume-build-static-verification
+          path: ${{ runner.temp }}/fdy-static-receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
