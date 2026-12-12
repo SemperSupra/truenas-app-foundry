@@ -190,3 +190,18 @@ class AnchoredJournal:
 
     def __exit__(self, *_):
         self.close()
+
+
+def read_timeline(path, contexts, *, read, after=None, through=None, limit=64):
+    """Historical inspection via the existing independently protected read.
+
+    No publish capability, writer lock or policy replay is needed. The
+    returned page covers only the exact owner-committed prefix selected at
+    the beginning of the call; it is not a current operational assertion.
+    """
+    scope = scope_for(contexts)
+    snapshot = AnchoredJournal._read_exact(read, scope)
+    ev.require(snapshot["state"] == "present", "anchor_missing")
+    result = jo.read_snapshot(path, contexts, snapshot["cursor"],
+                              after=after, through=through, limit=limit)
+    return {**result, "read_anchor_sha256": jo.digest(jo.encode(snapshot))}
