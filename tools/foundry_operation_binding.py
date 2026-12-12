@@ -91,6 +91,18 @@ def parse(raw, expected_sha256):
     return validate(value)
 
 
+def exact_projection(actual, expected):
+    # Traverse only the fixed expected structure. Do not serialize a giant
+    # foreign payload, arbitrary objects or extra fields just to reject it.
+    if type(actual) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (len(actual) == len(expected) and
+                all(k in actual and exact_projection(actual[k], v)
+                    for k, v in expected.items()))
+    return actual == expected
+
+
 class Binding:
     """One finite attempt scope, with externally authenticated receipt custody."""
 
@@ -125,10 +137,7 @@ class Binding:
         expected["native"] = b["native"]
         # Exact comparison of typed values, including bool-vs-int, and no
         # acceptance of extra free-form payloads.
-        try:
-            matched = type(observed) is dict and encode(observed) == encode(expected)
-        except (ValueError, TypeError, RecursionError, UnicodeError):
-            matched = False
+        matched = exact_projection(observed, expected)
         if not matched:
             status = "UNKNOWN_OR_MISMATCHED"
         elif b["stage"] != "native_observed":
