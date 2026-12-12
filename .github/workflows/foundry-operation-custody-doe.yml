@@ -1,0 +1,28 @@
+name: Foundry operation custody DOE (source-only)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - 'tests/measure_foundry_operation_custody.py'
+      - '.github/workflows/foundry-operation-custody-doe.yml'
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/operation-custody-doe-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact candidate and paired local custody measurements
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object tools/foundry_operation_anchor.py)" = effae2c5f90a06278d1ceea87137c1c1a3a04dc7
+          test "$(git hash-object tools/foundry_operation_journal.py)" = a7dc0fbfca4ece84c5898b474145d97d8883f4a6
+          python3 tests/measure_foundry_operation_custody.py
