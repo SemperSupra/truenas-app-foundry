@@ -8,6 +8,28 @@ It is **not** the development authority for applications and it is not the priva
 
 Canonical terminology lives in `docs/terminology.md`. Runtime-target status and possible future target-lowering backends live in `docs/runtime-targets.md`.
 
+## Operation observability (source-qualified candidate)
+
+The existing lifecycle planner has an optional typed JSONL event adapter.
+See [event production and policy](docs/foundry-operation-events.md),
+[bounded local journal and historical replay](docs/foundry-operation-journal.md),
+[independent cursor commit and read-only timeline](docs/foundry-operation-anchor.md),
+and [explicit execution identity binding](docs/foundry-operation-binding.md).
+These are host-side building blocks, not a deployed telemetry service or
+native acceptance. Existing admission, effect and retirement authorities
+remain separate. Historical evidence does not establish current liveness.
+
+Run the complete synthetic source suite from the repository root:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+```
+
+The stable source-only workflow uses standard public runners and no private
+credentials or native host. Exact historical experiment receipts remain in
+their original PRs and runs, not branch-specific CI on the main-facing tree.
+
 ## Materialization model
 
 Use **materialization** as the umbrella process. When precision matters, distinguish these stages:
