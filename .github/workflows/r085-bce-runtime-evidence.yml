@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - name: Exercise existing BCE readback and independent witness consumer
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -30,5 +30,6 @@ jobs:
           python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_runtime_evidence.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_transport_binding.py' -v
           rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
