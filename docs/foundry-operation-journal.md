@@ -42,3 +42,8 @@ use the existing [anchor adapter's read-only timeline](foundry-operation-anchor.
 It requires an authorized host-side path/context and independent cursor
 read, not a remote arbitrary path selector. It does not expose uncommitted
 suffixes or renew live freshness.
+
+The historical reader uses one byte buffer for the full anchored prefix and
+validates each record in sequence. It rereads and compares that same bounded
+prefix before returning a page. Older cursors still verify against the full
+current committed chain, including records beyond the requested page.

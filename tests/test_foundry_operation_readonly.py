@@ -138,6 +138,50 @@ class ReadOnlyTests(unittest.TestCase):
                 an.read_timeline(self.path, [ctx()], read=self.owner.read)
             self.assertEqual(changed, self.path.read_bytes())
 
+    def test_short_reads_keep_exact_fixed_prefix(self):
+        with self.create() as writer:
+            rows = events()
+            for ordinal, raw in enumerate(rows[:3]):
+                writer.ingest(raw, ordinal, delivery="live")
+            first = an.read_timeline(self.path, [ctx()], read=self.owner.read, limit=1)
+            expected = an.read_timeline(self.path, [ctx()], read=self.owner.read,
+                                        after=first["next_cursor"], through=first["snapshot_cursor"])
+            pread = os.pread
+
+            def short_read(fd, size, offset):
+                return pread(fd, min(size, 37), offset)
+
+            with mock.patch.object(jo.os, "pread", side_effect=short_read) as reads:
+                actual = an.read_timeline(self.path, [ctx()], read=self.owner.read,
+                                          after=first["next_cursor"], through=first["snapshot_cursor"])
+            self.assertEqual(expected, actual)
+            self.assertGreater(reads.call_count, 2)
+
+    def test_rewrite_between_full_prefix_reads_refuses(self):
+        with self.create() as writer:
+            writer.ingest(events()[0], 0, delivery="live")
+            before = self.path.read_bytes()
+            pread = os.pread
+            zero_offset_reads = 0
+
+            def rewrite_before_readback(fd, size, offset):
+                nonlocal zero_offset_reads
+                if offset == 0:
+                    zero_offset_reads += 1
+                    if zero_offset_reads == 2:
+                        with self.path.open("r+b") as output:
+                            output.write(b"!" if before[:1] != b"!" else b"?")
+                return pread(fd, size, offset)
+
+            try:
+                with mock.patch.object(jo.os, "pread", side_effect=rewrite_before_readback):
+                    with self.assertRaisesRegex(ev.EventError, "snapshot_changed"):
+                        an.read_timeline(self.path, [ctx()], read=self.owner.read)
+            finally:
+                self.path.write_bytes(before)
+            self.assertEqual(2, zero_offset_reads)
+            self.assertEqual(1, writer.cursor()["records"])
+
     def test_historical_read_does_not_reauthorize_policy(self):
         from test_foundry_operation_policy import OLD, NEW, GRANT, permit
         rows = []

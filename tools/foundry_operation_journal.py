@@ -154,21 +154,26 @@ def _timeline_request(current, after, through, limit):
 
 
 def _timeline_scan(blob, header, current, expected, start, end, limit):
-    lines = blob[:-1].split(b"\n")
-    ev.require(blob.endswith(b"\n") and lines[0] == encode(header),
-               "timeline_header_changed")
-    size = len(lines[0]) + 1
-    prev = digest(lines[0] + b"\n")
+    header_end = blob.find(b"\n")
+    ev.require(header_end >= 0 and blob.endswith(b"\n") and
+               blob[:header_end] == encode(header), "timeline_header_changed")
+    size = header_end + 1
+    view = memoryview(blob)
+    prev = digest(view[:size])
     prefix = {"journal_id": current["journal_id"], "records": 0,
               "tail_sha256": prev, "size_bytes": size}
     anchors = {0: dict(prefix)}
     page, next_cursor = [], None
-    for ordinal, line in enumerate(lines[1:], 1):
-        record, raw = parse_record(line, ordinal, prev)
+    # Keep one record slice at a time while checking the entire anchored chain.
+    ordinal = 0
+    while size < len(blob):
+        line_end = blob.find(b"\n", size)
+        ordinal += 1
+        record, raw = parse_record(blob[size:line_end], ordinal, prev)
         row, ctx = tr.decode(raw)
         ev.require(expected.get(ctx["span_id"]) == ctx, "journal_unbound_producer")
-        prev = digest(line + b"\n")
-        size += len(line) + 1
+        prev = digest(view[size:line_end + 1])
+        size = line_end + 1
         prefix = {"journal_id": current["journal_id"], "records": ordinal,
                   "tail_sha256": prev, "size_bytes": size}
         if ordinal in (start, end):
@@ -236,14 +241,16 @@ def read_snapshot(path, contexts, expected_cursor, *, after=None, through=None, 
                    "journal_file_not_private")
         size = current["size_bytes"]
         ev.require(st.st_size >= size, "snapshot_short")
-        result = bytearray()
-        while len(result) < size:
-            part = os.pread(fd, min(65536, size - len(result)), len(result))
+        blob = bytearray(size)
+        offset = 0
+        while offset < size:
+            part = os.pread(fd, min(65536, size - offset), offset)
             ev.require(bool(part), "snapshot_short")
-            result.extend(part)
-        blob = bytes(result)
+            next_offset = offset + len(part)
+            blob[offset:next_offset] = part
+            offset = next_offset
         ev.require(blob.endswith(b"\n"), "snapshot_torn")
-        header = strict(blob.split(b"\n", 1)[0])
+        header = strict(blob[:blob.find(b"\n")])
         ev.require(set(header) == {"schema", "journal_id", "context_sha256",
                     "max_events", "max_records", "max_bytes"} and
                     header["schema"] == SCHEMA and
@@ -256,10 +263,11 @@ def read_snapshot(path, contexts, expected_cursor, *, after=None, through=None, 
         # Re-read the same bounded prefix to refuse ordinary concurrent
         # truncation/rewrite. A protected directory and trusted anchor remain
         # prerequisites; this is not a malicious-filesystem oracle.
+        view = memoryview(blob)
         offset = 0
         while offset < size:
             chunk = os.pread(fd, min(65536, size - offset), offset)
-            ev.require(bool(chunk) and chunk == blob[offset:offset+len(chunk)],
+            ev.require(bool(chunk) and chunk == view[offset:offset + len(chunk)],
                        "snapshot_changed")
             offset += len(chunk)
         final = os.fstat(fd)
