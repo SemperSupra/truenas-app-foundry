@@ -47,6 +47,23 @@ class TraceTests(unittest.TestCase):
         self.assertEqual("CONTIGUOUS", state["continuity"])
         self.assertEqual("UNKNOWN", state["heartbeat_freshness"])
 
+    def test_conflicting_future_sequence_and_pending_budget(self):
+        lines = fixture()
+        trace = tr.Trace([ctx()], max_events=3)
+        trace.ingest(lines[0], 0, delivery="live")
+        self.assertEqual("GAP", trace.ingest(lines[2], 1, delivery="live"))
+        row = json.loads(lines[2])
+        row["evidence_sha256"] = "c"*64
+        with self.assertRaisesRegex(ev.EventError, "sequence_conflict"):
+            trace.ingest(json.dumps(row).encode(), 2, delivery="live")
+        self.assertEqual("CONFLICT", trace.project(2)["streams"][0]["continuity"])
+        small = tr.Trace([ctx()], max_events=2)
+        small.ingest(lines[0], 0, delivery="live")
+        small.ingest(lines[2], 1, delivery="live")
+        with self.assertRaisesRegex(ev.EventError, "event_budget_exhausted"):
+            small.ingest(lines[1], 2, delivery="replay")
+        self.assertEqual("GAP", small.project(2)["streams"][0]["continuity"])
+
     def test_conflicting_duplicate_stays_unknown(self):
         lines = fixture()
         trace = tr.Trace([ctx()])
@@ -89,6 +106,30 @@ class TraceTests(unittest.TestCase):
         t.ingest(lines[0], 0, delivery="live")
         with self.assertRaisesRegex(ev.EventError, "event_budget_exhausted"):
             t.ingest(lines[1], 1, delivery="live")
+
+    def test_real_worker_cadence(self):
+        # Actual subprocess sends cooperative pulses with a one-second minimum.
+        # The producer's monotonic intervals are measured, not inferred from sleeps.
+        c = ctx()
+        code = ("import sys,time,json; sys.path.insert(0,sys.argv[1]); "
+                "import foundry_operation_events as ev; "
+                "e=ev.Emitter(json.loads(sys.argv[2]), "
+                "{'heartbeat_interval_s':1,'stale_after_s':3,'heartbeat_detail':'detailed'},"
+                "lambda line: print(line,end='',flush=True)); "
+                "e.event('started','runtime_realization'); "
+                "e.heartbeat('runtime_realization'); e.heartbeat('runtime_realization'); "
+                "time.sleep(1.05); e.heartbeat('runtime_realization'); "
+                "e.event('terminal','runtime_realization',outcome='completed')")
+        tools = pathlib.Path(__file__).resolve().parents[1] / "tools"
+        result = subprocess.run([sys.executable, "-u", "-c", code, str(tools), json.dumps(c)],
+                                capture_output=True, check=True, timeout=8)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        pulses = [row for row in rows if row["event"] == "worker_heartbeat"]
+        self.assertEqual(2, len(pulses))
+        self.assertGreaterEqual(pulses[1]["elapsed_ns"] - pulses[0]["elapsed_ns"], 10**9)
+        self.assertEqual(1, pulses[1]["suppressed_since_last_event"]["heartbeat"])
+        self.assertTrue(all(row["last_progress_age_ns"] is None for row in pulses))
+        self.assertEqual("completed", rows[-1]["outcome"])
 
     def test_real_owned_worker_pulse_and_stall(self):
         # Actual child emits one worker pulse, then intentionally stops reporting.
