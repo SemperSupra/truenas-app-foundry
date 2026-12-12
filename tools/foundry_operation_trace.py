@@ -66,6 +66,12 @@ def decode(raw):
         ev.require(digest is None or ev.hexid(digest, 64), "evidence_digest")
         ev.require(kind not in {"progress", "evidence"} or digest is not None, "evidence_required")
         ev.require(kind != "terminal" or row["outcome"] is not None, "terminal_outcome")
+    elif kind == "policy_changed":
+        ev.require(row["sequence"] > 1 and extra == {"policy_revision", "new_policy", "grant_sha256"},
+                   "policy_change_shape")
+        ev.require(type(row["policy_revision"]) is int and row["policy_revision"] >= 1
+                   and ev.hexid(row["grant_sha256"], 64), "policy_change_identity")
+        ev.require(ev.validate_policy(row["new_policy"]) == row["new_policy"], "full_policy_required")
     elif ev.member(kind, {"worker_heartbeat", "observer_heartbeat"}):
         ev.require(kind == context["role"] + "_heartbeat", "heartbeat_origin")
         ev.require(extra in (set(), {"last_progress_age_ns"}), "heartbeat_shape")
@@ -86,11 +92,12 @@ def decode(raw):
 
 
 class Trace:
-    def __init__(self, contexts, max_events=4096):
+    def __init__(self, contexts, max_events=4096, *, policy_authorizer=None):
         ev.require(type(contexts) is list and 0 < len(contexts) <= 64, "context_inventory")
         ev.require(type(max_events) is int and 1 <= max_events <= 65536, "event_budget")
         self._states, self._max, self._count, self._last_received = {}, max_events, 0, None
         self._pending_count = 0
+        self._policy_authorizer = policy_authorizer
         operation = trace = None
         for expected in contexts:
             c = ev.validate_context(expected)
@@ -99,7 +106,7 @@ class Trace:
             ev.require((operation, trace) == (c["operation_id"], c["trace_id"]), "trace_scope")
             ev.require(c["span_id"] not in self._states, "span_collision")
             self._states[c["span_id"]] = {"context": c, "digests": {}, "pending": {}, "highest": 0,
-                "conflict": False, "last": None, "policy": None, "live_heartbeat": None,
+                "conflict": False, "last": None, "policy": None, "policy_revision": 0, "live_heartbeat": None,
                 "live_progress": None, "progress_digest": None,
                 "verification": None, "retirement": None, "terminal": None}
         self.operation_id, self.trace_id = operation, trace
@@ -142,7 +149,18 @@ class Trace:
         # Previously seen future-sequence bytes cannot become fresh merely
         # because a later delivery closes their gap. Do not refresh clocks.
         fresh_delivery = delivery == "live" and seq not in pending
-        if kind in {"worker_heartbeat", "observer_heartbeat"}:
+        if kind == "policy_changed":
+            p = ev.policy_transition(c, state["policy"], row["new_policy"],
+                                     row["policy_revision"], row["grant_sha256"])
+            ev.require(p["revision"] == state["policy_revision"] + 1 and
+                       p["old_policy"] != p["new_policy"] and
+                       ev.authorized(self._policy_authorizer, p), "policy_change_not_authorized")
+            state["policy"] = dict(p["new_policy"])
+            state["policy_revision"] = p["revision"]
+            # A larger stale threshold must never resurrect the old pulse.
+            # Only a fresh subsequent producer pulse establishes freshness.
+            state["live_heartbeat"] = None
+        elif kind in {"worker_heartbeat", "observer_heartbeat"}:
             detailed = state["policy"]["heartbeat_detail"] == "detailed"
             ev.require(("last_progress_age_ns" in row) is detailed, "heartbeat_policy_drift")
             if fresh_delivery:
@@ -186,7 +204,7 @@ class Trace:
                 "heartbeat_age_ns": heartbeat_age, "heartbeat_freshness": freshness,
                 "progress_age_ns": age("live_progress"), "progress_digest": state["progress_digest"],
                 "execution_outcome": state["terminal"], "verification": state["verification"],
-                "retirement": state["retirement"], "effective_policy": (None if state["policy"] is None else dict(state["policy"]))})
+                "retirement": state["retirement"], "policy_revision": state["policy_revision"], "effective_policy": (None if state["policy"] is None else dict(state["policy"]))})
         return {"schema": "foundry-operation-trace-projection/v1",
                 "operation_id": self.operation_id, "trace_id": self.trace_id,
                 "streams": streams, "origin_attested": False, "effects_verified": False,
