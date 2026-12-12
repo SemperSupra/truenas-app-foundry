@@ -93,6 +93,55 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ev.EventError):
             trace.ingest(json.dumps(bad).encode(), 1, delivery="live")
 
+    def test_refused_policy_cannot_be_replaced_at_same_sequence(self):
+        e = self.make()
+        self.change(e)
+        trace = tr.Trace([ctx()], policy_authorizer=lambda _: False)
+        trace.ingest(self.lines[0], 0, delivery="live")
+        with self.assertRaisesRegex(ev.EventError, "policy_change_not_authorized"):
+            trace.ingest(self.lines[1], 1, delivery="live")
+        replacement = json.loads(self.lines[0])
+        replacement["sequence"] = 2
+        del replacement["effective_policy"]
+        with self.assertRaisesRegex(ev.EventError, "sequence_conflict"):
+            trace.ingest(json.dumps(replacement).encode(), 2, delivery="live")
+        state = trace.project(3)["streams"][0]
+        self.assertEqual("CONFLICT", state["continuity"])
+        self.assertEqual(0, state["policy_revision"])
+        self.assertEqual(OLD, state["effective_policy"])
+
+    def test_refused_initial_pulse_cannot_establish_policy(self):
+        lines = []
+        e = ev.Emitter(ctx(), OLD, lambda s: lines.append(s.encode()), Clock())
+        e.heartbeat("runtime_realization")
+        invalid = json.loads(lines[0])
+        invalid["last_progress_age_ns"] = None
+        trace = tr.Trace([ctx()])
+        with self.assertRaisesRegex(ev.EventError, "heartbeat_policy_drift"):
+            trace.ingest(json.dumps(invalid).encode(), 0, delivery="live")
+        state = trace.project(1)["streams"][0]
+        self.assertIsNone(state["effective_policy"])
+        self.assertEqual("GAP", state["continuity"])
+        with self.assertRaisesRegex(ev.EventError, "sequence_conflict"):
+            trace.ingest(lines[0], 2, delivery="live")
+
+    def test_refused_clock_record_cannot_be_replaced_at_same_sequence(self):
+        e = self.make()
+        self.clock.ns = 2 * 10**9
+        e.event("phase_enter", "runtime_realization")
+        self.clock.ns += 10**9
+        e.heartbeat("runtime_realization")
+        trace = tr.Trace([ctx()])
+        trace.ingest(self.lines[0], 0, delivery="live")
+        trace.ingest(self.lines[1], 1, delivery="live")
+        invalid = json.loads(self.lines[2])
+        invalid["elapsed_ns"] = 0
+        with self.assertRaisesRegex(ev.EventError, "producer_clock"):
+            trace.ingest(json.dumps(invalid).encode(), 2, delivery="live")
+        with self.assertRaisesRegex(ev.EventError, "sequence_conflict"):
+            trace.ingest(self.lines[2], 3, delivery="live")
+        self.assertEqual("UNKNOWN", trace.project(4)["streams"][0]["heartbeat_freshness"])
+
     def test_rejected_producer_changes_are_audited(self):
         for auth in (None, lambda _: False, lambda _: 1):
             e = self.make(auth)
