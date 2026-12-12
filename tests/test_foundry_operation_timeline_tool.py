@@ -79,3 +79,33 @@ class TimelineToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ev.EventError, "^timeline_unavailable$"):
             tool.read_operation_timeline({}, authorized_source=grant)
         self.assertEqual(before, self.path.read_bytes())
+
+    def test_owner_adapter_unexpected_failures_are_coarse(self):
+        before = self.path.read_bytes()
+        commits = self.owner.calls
+        failures = (
+            mock.Mock(side_effect=RuntimeError("fixture-private-diagnostic")),
+            mock.Mock(side_effect=ValueError("fixture-private-value")),
+            mock.Mock(return_value=(self.path, self.contexts)),
+            mock.Mock(return_value=(self.path, self.contexts, None)),
+        )
+        for grant in failures:
+            with self.subTest(grant=grant), self.assertRaisesRegex(ev.EventError, "^timeline_unavailable$") as caught:
+                tool.read_operation_timeline({}, authorized_source=grant)
+            self.assertIsNone(caught.exception.__cause__)
+            grant.assert_called_once_with()
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(commits, self.owner.calls)
+
+    def test_validated_request_is_detached_before_owner_callback(self):
+        first = tool.read_operation_timeline({"limit": 1}, authorized_source=lambda: self.source)
+        arguments = {"after": first["next_cursor"].copy(),
+                     "through": first["snapshot_cursor"].copy(), "limit": 1}
+        expected = tool.read_operation_timeline(arguments, authorized_source=lambda: self.source)
+        def resolve():
+            arguments["through"]["tail_sha256"] = "b" * 64
+            arguments["limit"] = 129
+            return self.source
+        actual = tool.read_operation_timeline(arguments, authorized_source=resolve)
+        self.assertEqual(expected, actual)
+        self.assertEqual([2], [r["ordinal"] for r in actual["records"]])
