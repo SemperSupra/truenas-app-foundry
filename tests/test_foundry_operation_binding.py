@@ -70,6 +70,10 @@ class BindingTests(unittest.TestCase):
     def test_missing_and_changed_refs_refuse_match(self):
         b = receipt()
         bound = binding(b)
+        self.assertFalse(bound.join(event(), {**observed(b), "raw": object()})["reference_match"])
+        altered = observed(b)
+        altered["native"]["readback_sha256"] = object()
+        self.assertFalse(bound.join(event(), altered)["reference_match"])
         for key in observed(b):
             altered = observed(b)
             del altered[key]
@@ -126,7 +130,7 @@ class BindingTests(unittest.TestCase):
                      source_sha="c"*40, incarnation_id="d"*32)
         b["contexts"].append(other)
         self.assertTrue(binding(b).join(event(other), observed(b))["reference_match"])
-        for c in (dict(other, attempt_id="c"*32), dict(other, span_id=ctx()["span_id"]),
+        for c in (dict(other, attempt_id="c"*32), dict(other, span_id=ctx()["span_id"], parent_span_id=None),
                   dict(other, assignment_id="c"*32)):
             changed = copy.deepcopy(b)
             changed["contexts"][1] = c
