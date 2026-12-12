@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 6
       - name: Exercise existing BCE readback and independent witness consumer
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -26,10 +26,19 @@ jobs:
           git merge-base --is-ancestor 1a61617bbf821089974f76469ba0fa2253c8006c HEAD
           git show 1a61617bbf821089974f76469ba0fa2253c8006c:tests/consumers/bce/bce_native_runtime_evidence.py > "$BCE_R086_PREDECESSOR_FILE"
           test "$(git hash-object "$BCE_R086_PREDECESSOR_FILE")" = 4759e75bb26af57f4df35927f4c52ecd9c27b460
+          export BCE_R088_METHOD_PREDECESSOR_FILE="$RUNNER_TEMP/r088_bce_method_binding.py"
+          export BCE_R088_READBACK_PREDECESSOR_FILE="$RUNNER_TEMP/r088_bce_provider_readback.py"
+          git merge-base --is-ancestor f051d5c24699cb5532d6347195c07cb1fd05cba5 HEAD
+          git show f051d5c24699cb5532d6347195c07cb1fd05cba5:tests/consumers/bce/bce_native_method_binding.py > "$BCE_R088_METHOD_PREDECESSOR_FILE"
+          git show f051d5c24699cb5532d6347195c07cb1fd05cba5:tests/consumers/bce/bce_native_provider_readback.py > "$BCE_R088_READBACK_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R088_METHOD_PREDECESSOR_FILE")" = 6c390fb36dda6669d9134c5a0a0f62bb2a507229
+          test "$(git hash-object "$BCE_R088_READBACK_PREDECESSOR_FILE")" = e5fc958228421b9f0ec56c22450fa676907ea7cd
           python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
           python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_runtime_evidence.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_transport_binding.py' -v
-          rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE"
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_method_binding.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_provider_readback.py' -v
+          rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'

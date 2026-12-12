@@ -1,5 +1,7 @@
 """Pinned native API-shaped doubles only; no connection or credentials."""
 import copy
+import importlib.util
+import os
 import unittest
 
 import bce_native_consumer as bce
@@ -34,7 +36,10 @@ class NativeFixture(Harness):
                 "used_ports": ports, "volumes": mounts, "images": [IMAGE["guest_ref"]]}
         self.image_rows = [{"id": bce.IMAGE_ID, "repo_digests": [IMAGE["guest_ref"]]}]
         self.download_result = [7, "/_download/7?auth_token=synthetic-token"]
-        self.job_result = {"id": 7, "state": "SUCCESS"}
+        self.job_result = {"id": 7, "state": "SUCCESS", "method": "filesystem.get",
+                           "arguments": [native.GRAPH_PATH]}
+        self.pre_job_result = None
+        self.job_queries = []
         self.graph_result = (200, GRAPH)
 
     def call(self, method, params):
@@ -46,6 +51,11 @@ class NativeFixture(Harness):
             return copy.deepcopy(self.image_rows)
         if method == "core.get_methods":
             return {"app.query": {}, "app.config": {}, "system.version": {}}
+        if method == "core.get_jobs":
+            self.job_queries.append(params)
+            if params != [[["id", "=", 7]], {"get": True}]:
+                raise RuntimeError("unexpected job query")
+            return copy.deepcopy(self.job_result if self.pre_job_result is None else self.pre_job_result)
         if method == "core.download":
             self.download_calls.append(params)
             assert params == ["filesystem.get", [native.GRAPH_PATH], "bce-synthetic-graph.json", False]
@@ -123,7 +133,9 @@ class ProviderReadbackTests(unittest.TestCase):
                 native.graph_reader(f.call, f.fetch, f.wait)(native.GRAPH_PATH, 1024)
             self.assertEqual(f.downloads, [])
         f = NativeFixture()
-        f.job_result = {"id": 8, "state": "SUCCESS"}
+        f.pre_job_result = copy.deepcopy(f.job_result)
+        f.job_result = {"id": 8, "state": "SUCCESS", "method": "filesystem.get",
+                        "arguments": [native.GRAPH_PATH]}
         with self.assertRaises(bce.ContractError):
             native.graph_reader(f.call, f.fetch, f.wait)(native.GRAPH_PATH, 1024)
 
@@ -142,6 +154,51 @@ class ProviderReadbackTests(unittest.TestCase):
         f.rows[0]["active_workloads"]["volumes"] = [{}]
         with self.assertRaises(bce.ContractError):
             native.realized_workload(f.call, "STOPPED", IMAGE["guest_ref"])
+
+
+    def test_graph_job_preflight_and_postflight_fixed_path(self):
+        for kind in ("method", "path", "state", "bool_id"):
+            for stage in ("before", "after"):
+                f = NativeFixture()
+                original = copy.deepcopy(f.job_result)
+                bad = copy.deepcopy(original)
+                if kind == "method": bad["method"] = "app.create"
+                if kind == "path": bad["arguments"] = [bce.MOUNT+"/password"]
+                if kind == "state": bad["state"] = "FAILED"
+                if kind == "bool_id": bad["id"] = True
+                if stage == "before": f.pre_job_result = bad
+                else:
+                    f.pre_job_result = original
+                    f.job_result = bad
+                with self.subTest(kind=kind, stage=stage), self.assertRaises(bce.ContractError):
+                    native.graph_reader(f.call, f.fetch, f.wait)(native.GRAPH_PATH, 1024)
+                self.assertEqual(len(f.downloads), 0 if stage == "before" else 1)
+        f = NativeFixture()
+        f.pre_job_result = dict(f.job_result, state="RUNNING")
+        self.assertEqual(native.graph_reader(f.call, f.fetch, f.wait)(native.GRAPH_PATH,1024), GRAPH)
+        self.assertEqual(f.job_queries, [[[["id","=",7]], {"get":True}]])
+
+    def test_exact_predecessor_graph_job_differential(self):
+        path = os.environ.get("BCE_R088_READBACK_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r088_provider_readback", path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        for kind in ("method", "path"):
+            for mod in (old, native):
+                f = NativeFixture()
+                if kind == "method": f.job_result["method"] = "app.create"
+                else: f.job_result["arguments"] = [bce.MOUNT+"/password"]
+                reader = mod.graph_reader(f.call, f.fetch, f.wait)
+                if mod is old:
+                    self.assertEqual(reader(native.GRAPH_PATH,1024), GRAPH)
+                    self.assertEqual(len(f.downloads),1)
+                else:
+                    with self.assertRaises(bce.ContractError):
+                        reader(native.GRAPH_PATH,1024)
+                    self.assertEqual(f.downloads,[])
+        print("R089 exact predecessor: 2 mismatched graph job rows formerly fetched, now refused before HTTP")
 
 
 if __name__ == "__main__":

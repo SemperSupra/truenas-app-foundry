@@ -1,10 +1,13 @@
 """One composed native-API-shaped fixture; no real middleware or guest."""
 import copy
+import importlib.util
+import os
 import unittest
 
 import bce_native_consumer as bce
 import bce_native_method_binding as binding
 import bce_native_ordered as ordered
+import bce_native_job_readback as job_readback
 import bce_native_readback as readback
 from test_bce_native_provider_readback import NativeFixture
 from test_bce_native_consumer import IMAGE
@@ -18,6 +21,7 @@ class Fixture(NativeFixture):
         self.jobs = {}
         self.completed = []
         self.fail_method = None
+        self.job_mutator = None
         self.bad_witness = False
         self.bad_runtime = False
         self.registry = bce.lifecycle.target.load_registry(bce.ROOT / ".foundry/truenas-target-tracks.json")
@@ -30,7 +34,19 @@ class Fixture(NativeFixture):
         if method in binding.METHODS.values():
             self.submissions.append((method, copy.deepcopy(params)))
             jid = 100 + len(self.submissions)
-            self.jobs[jid] = {"id": jid, "state": "FAILED" if method == self.fail_method else "SUCCESS"}
+            # Independent pinned middleware redaction-shaped double.
+            args = copy.deepcopy(params)
+            if method == "app.create":
+                args[0]["custom_compose_config"] = "********"
+                args[0].update(values="********", custom_compose_config_string="********",
+                               catalog_app=None, train="stable", version="latest")
+            if method == "app.update":
+                args[1]["custom_compose_config"] = "********"
+                args[1].update(values="********", custom_compose_config_string="********")
+            self.jobs[jid] = {"id": jid, "state": "FAILED" if method == self.fail_method else "SUCCESS",
+                              "method": method, "arguments": args}
+            if self.job_mutator is not None:
+                self.job_mutator(method, self.jobs[jid])
             if method == self.fail_method:
                 return jid
             if method in ("app.create", "app.update"):
@@ -143,6 +159,72 @@ class BindingTests(unittest.TestCase):
         tampered = dict(plan, app_name="foreign")
         with self.assertRaises(bce.ContractError):
             binding.binding(tampered, snapshot, cfg, f.registry)
+
+
+    def test_exact_redacted_job_shape_and_no_raw_config(self):
+        f = Fixture()
+        result = f.run()
+        self.assertEqual(result["submitted_fixture_jobs"], 7)
+        for row in f.jobs.values():
+            if row["method"] == "app.create":
+                self.assertEqual(row["arguments"][0]["custom_compose_config"], "********")
+            if row["method"] == "app.update":
+                self.assertEqual(row["arguments"][1]["custom_compose_config"], "********")
+        params = [{"app_name": bce.APP, "custom_app": True,
+                   "custom_compose_config": {"synthetic": True}}]
+        row = {"id": 9, "method": "app.create", "state": "SUCCESS",
+               "arguments": [{"app_name": bce.APP, "custom_app": True,
+                              "custom_compose_config": "********"}]}
+        job_readback.verify_lifecycle_job(row, 9, "app.create", params)
+        for key, value in (("app_name", "foreign"), ("custom_app", 1),
+                           ("custom_compose_config", {"synthetic": True}),
+                           ("catalog_app", "foreign"), ("values", {}),
+                           ("unexpected", True)):
+            bad = copy.deepcopy(row)
+            bad["arguments"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(bce.ContractError):
+                job_readback.verify_lifecycle_job(bad, 9, "app.create", params)
+
+    def test_wrong_job_method_target_and_delete_flag_stop_sequence(self):
+        for kind in ("missing_method", "wrong_method", "target", "raw_compose", "delete_flag"):
+            f = Fixture()
+            def mutate(method, row):
+                if kind == "delete_flag" and method == "app.delete":
+                    row["arguments"][1]["remove_images"] = True
+                if method != "app.create":
+                    return
+                if kind == "missing_method": del row["method"]
+                if kind == "wrong_method": row["method"] = "app.update"
+                if kind == "target": row["arguments"][0]["app_name"] = "foreign"
+                if kind == "raw_compose": row["arguments"][0]["custom_compose_config"] = {}
+            f.job_mutator = mutate
+            with self.subTest(kind=kind), self.assertRaisesRegex(bce.ContractError, "not independently reconciled"):
+                f.run()
+            self.assertEqual(len(f.submissions), 6 if kind == "delete_flag" else 1)
+
+    def test_exact_predecessor_id_only_differential(self):
+        path = os.environ.get("BCE_R088_METHOD_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r088_method_binding", path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        def run(module, f):
+            return module.run_api_fixture(call=f.call, fetch_download=f.fetch, wait_job=f.wait,
+                get=f.get, operation_observation=f.op, witness=f.proof, image_receipt=IMAGE,
+                expected_graph=GRAPH, session_identity="synthetic-session", scope=module.SCOPE)
+        self.assertEqual(run(old, Fixture()), run(binding, Fixture()))
+        for kind in ("wrong_method", "wrong_target", "delete_flag"):
+            def mutate(method, row):
+                if kind == "wrong_method" and method == "app.create": row["method"] = "app.stop"
+                if kind == "wrong_target" and method == "app.create": row["arguments"][0]["app_name"] = "foreign"
+                if kind == "delete_flag" and method == "app.delete": row["arguments"][1]["remove_images"] = True
+            before, after = Fixture(), Fixture()
+            before.job_mutator = after.job_mutator = mutate
+            self.assertEqual(run(old, before)["submitted_fixture_jobs"], 7)
+            with self.subTest(kind=kind), self.assertRaises(bce.ContractError):
+                run(binding, after)
+        print("R089 exact predecessor: legal sequence unchanged; 3 mismatched successful lifecycle jobs now refused")
 
 
 if __name__ == "__main__":

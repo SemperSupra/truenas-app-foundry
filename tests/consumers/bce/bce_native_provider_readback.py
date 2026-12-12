@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import bce_native_consumer as bce
 import bce_native_observer as observer
+import bce_native_job_readback as job_readback
 
 GRAPH_PATH = bce.MOUNT + "/graph.json"
 MIDDLEWARE = "244b717370fe35fb9eefc3096acfbc25f12b57b6"
@@ -43,14 +44,14 @@ def graph_reader(call, fetch_download, wait_job):
             bce.require(relative.startswith(prefix) and
                         DOWNLOAD_TOKEN.fullmatch(relative[len(prefix):]),
                         "unexpected download URL")
+            before = call("core.get_jobs", [[["id", "=", job_id]], {"get": True}])
+            job_readback.verify_graph_job(before, job_id, terminal=False)
             status, data = fetch_download(relative, limit)
             bce.require(type(status) is int and status == 200 and
                         type(data) is bytes and 0 < len(data) <= limit,
                         "bounded graph download failed")
             row = wait_job(job_id)
-            bce.require(isinstance(row, dict) and type(row.get("id")) is int and
-                        row["id"] == job_id and row.get("state") == "SUCCESS",
-                        "graph download job not verified")
+            job_readback.verify_graph_job(row, job_id, terminal=True)
             return data
         except Exception:
             # Callback errors can contain the single-use token; never propagate.

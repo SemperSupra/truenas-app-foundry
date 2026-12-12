@@ -14,6 +14,7 @@ import bce_native_observer as observer
 import bce_native_ordered as ordered
 import bce_native_provider_readback as readback
 import bce_native_retention as retention
+import bce_native_job_readback as job_readback
 
 SCOPE = "source_native_api_fixture_only"
 METHODS = {"CREATE": "app.create", "UPDATE": "app.update",
@@ -24,7 +25,8 @@ GRAPH_SHA = "63cbac6a07c307c5732a69e206e48ecf08c3f101f64585444da7dda1b0250375"
 
 def binding(decision, snapshot, compose, registry):
     """Replan against the supplied fresh observation; only fixed BCE actions."""
-    bce.require(isinstance(decision, dict) and decision.get("action") in METHODS,
+    bce.require(isinstance(decision, dict) and isinstance(decision.get("action"), str) and
+                decision["action"] in METHODS,
                 "no admitted method binding")
     action = decision["action"]
     operation = {"CREATE": "MATERIALIZE", "UPDATE": "MATERIALIZE",
@@ -32,7 +34,7 @@ def binding(decision, snapshot, compose, registry):
                  "DELETE_FOR_REINSTALL": "REINSTALL"}[action]
     token = ordered.TOKEN if operation == "REINSTALL" else None
     expected = bce.plan_only(snapshot, compose, operation, registry, token)["generic_decision"]
-    bce.require(expected == decision and expected["status"] == "READY",
+    bce.require(job_readback.same(expected, decision) and expected["status"] == "READY",
                 "generic plan or observation changed before apply")
     bce.require(decision.get("app_name") == bce.APP and
                 decision.get("materialization_identity") == bce.identity(compose),
@@ -117,9 +119,10 @@ def run_api_fixture(*, call, fetch_download, wait_job, get, operation_observatio
                     "ambiguous or duplicate submitted job")
         submitted.add(jid)
         row = wait_job(jid)
-        bce.require(isinstance(row, dict) and type(row.get("id")) is int and
-                    row["id"] == jid and row.get("state") == "SUCCESS",
-                    "native-shaped apply job not independently reconciled; no retry")
+        try:
+            job_readback.verify_lifecycle_job(row, jid, method, params)
+        except bce.ContractError:
+            raise bce.ContractError("native-shaped apply job not independently reconciled; no retry") from None
         return "FIXTURE_APPLIED"
 
     result = ordered._run_ordered_fixture(phase_source=phase_source, apply=apply,
