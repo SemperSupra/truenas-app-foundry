@@ -58,3 +58,11 @@ pass the returned `next_cursor` as `after` and the same `snapshot_cursor` as
 the owner. The source fixture verifies identical pages for two modeled clients.
 Gateway registration, authenticated delivery and live client access require
 separate evidence.
+
+The handler freezes validated pagination primitives before calling the owner
+adapter. The owner returns an exact three-item tuple (path, contexts, callable
+anchor reader), or denies. Unexpected owner/reader exceptions return only
+`timeline_unavailable`; the protected host adapter is responsible for detailed
+diagnostics. Process cancellation is not translated into an ordinary refusal.
+These checks do not replace invoke-time authentication, storage integrity or
+actual authorization.
