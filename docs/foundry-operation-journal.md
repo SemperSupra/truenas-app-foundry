@@ -43,6 +43,11 @@ It requires an authorized host-side path/context and independent cursor
 read, not a remote arbitrary path selector. It does not expose uncommitted
 suffixes or renew live freshness.
 
+Journal creation, restart and historical inspection open the file relative
+to the checked owner-only directory descriptor. Creation syncs that same
+directory. A pathname replacement during the call cannot redirect the file
+open or directory sync. The owner resolves the path again for later calls.
+
 The historical reader uses one byte buffer for the full anchored prefix and
 validates each record in sequence. It rereads and compares that same bounded
 prefix before returning a page. Older cursors still verify against the full
