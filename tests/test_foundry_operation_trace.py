@@ -47,6 +47,47 @@ class TraceTests(unittest.TestCase):
         self.assertEqual("CONTIGUOUS", state["continuity"])
         self.assertEqual("UNKNOWN", state["heartbeat_freshness"])
 
+    def test_pending_heartbeat_cannot_be_relabelled_live(self):
+        lines = []
+        emitter = ev.Emitter(ctx(), {}, lambda s: lines.append(s.encode()))
+        emitter.event("started", "runtime_realization")
+        emitter.event("phase_enter", "runtime_realization")
+        emitter.heartbeat("runtime_realization")
+        for initial in ("live", "replay"):
+            trace = tr.Trace([ctx()])
+            trace.ingest(lines[0], 0, delivery="live")
+            self.assertEqual("GAP", trace.ingest(lines[2], 1, delivery=initial))
+            trace.ingest(lines[1], 2, delivery="replay")
+            trace.ingest(lines[2], 3, delivery="live")
+            state = trace.project(3)["streams"][0]
+            self.assertEqual("CONTIGUOUS", state["continuity"])
+            self.assertEqual("UNKNOWN", state["heartbeat_freshness"])
+            self.assertIsNone(state["heartbeat_age_ns"])
+
+    def test_replayed_progress_digest_does_not_inherit_old_live_age(self):
+        lines = []
+        e = ev.Emitter(ctx(), {}, lambda s: lines.append(s.encode()))
+        e.event("progress", "runtime_realization", evidence_sha256="b"*64)
+        e.event("progress", "runtime_realization", evidence_sha256="c"*64)
+        trace = tr.Trace([ctx()])
+        trace.ingest(lines[0], 1, delivery="live")
+        self.assertEqual(4, trace.project(5)["streams"][0]["progress_age_ns"])
+        trace.ingest(lines[1], 6, delivery="replay")
+        state = trace.project(7)["streams"][0]
+        self.assertEqual("c"*64, state["progress_digest"])
+        self.assertIsNone(state["progress_age_ns"])
+
+    def test_projection_policy_is_not_mutable_receiver_state(self):
+        lines = fixture()
+        trace = tr.Trace([ctx()])
+        trace.ingest(lines[0], 0, delivery="live")
+        trace.ingest(lines[1], 1, delivery="live")
+        exported = trace.project(2)["streams"][0]["effective_policy"]
+        exported["stale_after_s"] = 86400
+        state = trace.project(16 * 10**9)["streams"][0]
+        self.assertEqual(15, state["effective_policy"]["stale_after_s"])
+        self.assertEqual("SUSPECT", state["heartbeat_freshness"])
+
     def test_conflicting_future_sequence_and_pending_budget(self):
         lines = fixture()
         trace = tr.Trace([ctx()], max_events=3)
