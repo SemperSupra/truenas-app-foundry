@@ -133,22 +133,23 @@ class Trace:
             raise ev.EventError("sequence_conflict")
         state["highest"] = max(state["highest"], seq)
         ev.require(state["terminal"] is None, "after_terminal")
+        # Preserve the first structurally valid, context-bound bytes even
+        # when subsequent semantic validation refuses them. Replacement is
+        # a sequence conflict, not a way to erase the rejected observation.
+        # This is bounded receiver custody, NOT source authentication.
+        first_seen = seq not in pending
+        if first_seen:
+            ev.require(self._count + self._pending_count < self._max, "event_budget_exhausted")
+            pending[seq] = digest
+            self._pending_count += 1
         if seq != len(state["digests"]) + 1:
-            if seq not in pending:
-                ev.require(self._count + self._pending_count < self._max, "event_budget_exhausted")
-                pending[seq] = digest
-                self._pending_count += 1
             return "GAP"
-        ev.require(seq in pending or self._count + self._pending_count < self._max,
-                   "event_budget_exhausted")
         last = state["last"]
         ev.require(last is None or row["elapsed_ns"] >= last["elapsed_ns"], "producer_clock")
-        if seq == 1:
-            state["policy"] = dict(row["effective_policy"])
+        policy = dict(row["effective_policy"]) if seq == 1 else state["policy"]
         kind = row["event"]
-        # Previously seen future-sequence bytes cannot become fresh merely
-        # because a later delivery closes their gap. Do not refresh clocks.
-        fresh_delivery = delivery == "live" and seq not in pending
+        # A previously refused or out-of-order record is historical.
+        fresh_delivery = delivery == "live" and first_seen
         if kind == "policy_changed":
             p = ev.policy_transition(c, state["policy"], row["new_policy"],
                                      row["policy_revision"], row["grant_sha256"])
@@ -161,7 +162,7 @@ class Trace:
             # Only a fresh subsequent producer pulse establishes freshness.
             state["live_heartbeat"] = None
         elif kind in {"worker_heartbeat", "observer_heartbeat"}:
-            detailed = state["policy"]["heartbeat_detail"] == "detailed"
+            detailed = policy["heartbeat_detail"] == "detailed"
             ev.require(("last_progress_age_ns" in row) is detailed, "heartbeat_policy_drift")
             if fresh_delivery:
                 state["live_heartbeat"] = received_ns
@@ -172,6 +173,8 @@ class Trace:
             state["live_progress"] = received_ns if fresh_delivery else None
         elif kind in {"verification", "retirement", "terminal"}:
             state[kind] = row["outcome"]
+        if seq == 1:
+            state["policy"] = policy
         if seq in pending:
             del pending[seq]
             self._pending_count -= 1
