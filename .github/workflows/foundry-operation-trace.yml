@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/lifecycle-event-replay-20261212'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/trace-gap-freshness-20261212'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -18,6 +18,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 4
       - name: Verify exact candidate and receiver controls
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -26,3 +27,21 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
           python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+      - name: Exact predecessor differential
+        run: |
+          set -euo pipefail
+          target=tools/foundry_operation_trace.py
+          cp "$target" "$RUNNER_TEMP/trace-candidate.py"
+          trap 'cp "$RUNNER_TEMP/trace-candidate.py" "$target"' EXIT
+          git show 626a4e67a17bced25f5351522330eb49247e1c0f:"$target" > "$target"
+          PYTHONPATH=tests python3 - <<'PY'
+          import unittest
+          from test_foundry_operation_trace import TraceTests
+          names = ["test_gap_redelivery_does_not_refresh_heartbeat_or_progress",
+                   "test_projection_policy_is_detached_from_receiver"]
+          suite = unittest.TestSuite(TraceTests(n) for n in names)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 2 or len(result.failures) != 3 or result.errors or result.skipped:
+              raise SystemExit("unexpected predecessor differential")
+          print("PREDECESSOR_FALSE_FRESHNESS_AND_MUTABLE_POLICY_REPRODUCED")
+          PY
