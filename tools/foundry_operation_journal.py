@@ -263,6 +263,80 @@ class Journal:
         self._available()
         return self._trace.project(now_ns)
 
+    def timeline(self, *, after=None, through=None, limit=64):
+        """Read a bounded historical page from an exact retained prefix.
+
+        The caller serializes access with ingest. Cursors identify arrival
+        records, not producer occurrences or a renewed liveness observation.
+        """
+        self._available()
+        ev.require(type(limit) is int and 1 <= limit <= 128, "timeline_limit")
+        current = self.cursor()
+        through = current if through is None else through
+        for cursor in (through, after):
+            if cursor is None:
+                continue
+            ev.require(type(cursor) is dict and set(cursor) == set(current) and
+                       cursor["journal_id"] == current["journal_id"] and
+                       type(cursor["records"]) is int and
+                       0 <= cursor["records"] <= current["records"] and
+                       type(cursor["size_bytes"]) is int and cursor["size_bytes"] > 0 and
+                       ev.hexid(cursor["tail_sha256"], 64), "timeline_cursor")
+        start = 0 if after is None else after["records"]
+        end = through["records"]
+        ev.require(start <= end, "timeline_range")
+        try:
+            blob = read_all(self._fd)
+            lines = blob[:-1].split(b"\n")
+            ev.require(lines[0] == encode(self._header), "timeline_header_changed")
+            size = len(lines[0]) + 1
+            prev = digest(lines[0] + b"\n")
+            prefix = {"journal_id": current["journal_id"], "records": 0,
+                      "tail_sha256": prev, "size_bytes": size}
+            anchors = {0: dict(prefix)}
+            page, next_cursor = [], None
+            for ordinal, line in enumerate(lines[1:], 1):
+                record, raw = parse_record(line, ordinal, prev)
+                self._check_bound(raw)
+                prev = digest(line + b"\n")
+                size += len(line) + 1
+                prefix = {"journal_id": current["journal_id"], "records": ordinal,
+                          "tail_sha256": prev, "size_bytes": size}
+                if ordinal in (start, end):
+                    anchors[ordinal] = dict(prefix)
+                if start < ordinal <= end and len(page) < limit:
+                    row, _ = tr.decode(raw)
+                    fields = ("operation_id", "attempt_id", "assignment_id",
+                              "incarnation_id", "trace_id", "span_id",
+                              "parent_span_id", "component", "role", "phase",
+                              "event", "sequence", "event_time", "elapsed_ns",
+                              "outcome", "reason_code", "evidence_sha256",
+                              "policy_revision", "severity")
+                    page.append({
+                        "ordinal": ordinal, "event_sha256": record["event_sha256"],
+                        "disposition": record["disposition"], "reason": record["reason"],
+                        "event": {k: row[k] for k in fields if k in row},
+                    })
+                    next_cursor = dict(prefix)
+            ev.require(encode(prefix) == encode(current), "timeline_tail_changed")
+        except (OSError, ev.EventError):
+            self._broken = True
+            raise ev.EventError("journal_reconcile_required") from None
+        # A foreign or mismatched caller cursor is a request refusal, not
+        # evidence that the underlying journal has failed.
+        ev.require(encode(anchors[end]) == encode(through) and
+                   (after is None or encode(anchors[start]) == encode(after)),
+                   "timeline_anchor_mismatch")
+        next_cursor = next_cursor or anchors[start]
+        return {
+            "schema": "foundry-operation-timeline/v1",
+            "snapshot_cursor": dict(through), "next_cursor": next_cursor,
+            "has_more": next_cursor["records"] < end, "records": page,
+            "observation": "HISTORICAL_CUSTODY_ONLY",
+            "origin_attested": False, "effects_verified": False,
+            "admission_inferred": False, "retry_authorized": False,
+        }
+
     def close(self):
         if self._fd is not None:
             fd, self._fd = self._fd, None
