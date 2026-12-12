@@ -17,6 +17,7 @@ else:
 
 
 SCHEMA = "foundry-operation-anchor/v1"
+MAX_BATCH_ARRIVALS = 16
 CURSOR_FIELDS = {"journal_id", "records", "tail_sha256", "size_bytes"}
 
 
@@ -58,15 +59,16 @@ def present(scope, cursor):
     return {**absent(scope), "state": "present", "cursor": copy(cursor)}
 
 
-def successor(old, new):
+def successor(old, new, *, arrivals):
     ev.require(old["scope_sha256"] == new["scope_sha256"] and
                new["state"] == "present", "anchor_successor_scope")
     if old["state"] == "absent":
-        ev.require(new["cursor"]["records"] == 0, "anchor_initial_cursor")
+        ev.require(arrivals == 0 and new["cursor"]["records"] == 0, "anchor_initial_cursor")
     else:
         a, b = old["cursor"], new["cursor"]
-        ev.require(a["journal_id"] == b["journal_id"] and
-                   b["records"] == a["records"] + 1 and
+        ev.require(1 <= arrivals <= MAX_BATCH_ARRIVALS and
+                   a["journal_id"] == b["journal_id"] and
+                   b["records"] == a["records"] + arrivals and
                    b["size_bytes"] > a["size_bytes"] and
                    b["tail_sha256"] != a["tail_sha256"], "anchor_successor_cursor")
 
@@ -101,7 +103,7 @@ class AnchoredJournal:
         journal = jo.Journal.create(path, contexts, **options)
         obj = cls(journal, scope, expected, read, publish)
         try:
-            obj._advance(present(scope, journal.cursor()))
+            obj._advance(present(scope, journal.cursor()), arrivals=0)
             return obj
         except BaseException:
             obj.close()
@@ -134,9 +136,9 @@ class AnchoredJournal:
             self._held = True
             raise ev.EventError("anchor_reconcile_required") from None
 
-    def _advance(self, desired):
+    def _advance(self, desired, *, arrivals):
         try:
-            successor(self._snapshot, desired)
+            successor(self._snapshot, desired, arrivals=arrivals)
             expected_digest = jo.digest(jo.encode(self._snapshot))
             desired_digest = jo.digest(jo.encode(desired))
             wanted = {"status": "committed", "expected_sha256": expected_digest,
@@ -154,14 +156,32 @@ class AnchoredJournal:
         self._snapshot = copy(desired)
 
     def ingest(self, raw, received_ns, *, delivery):
+        committed = self.ingest_batch(((raw, received_ns, delivery),))
+        return {**committed.pop("arrivals")[0], **committed}
+
+    def ingest_batch(self, arrivals):
+        """Append a bounded ordered batch and commit its exact final cursor.
+
+        Each tuple is (event bytes, receipt clock, delivery mode). The local
+        journal fsyncs each arrival. Only the complete batch is returned after
+        one owner CAS and exact independent readback. A partially appended or
+        ambiguously published batch requires reconciliation before reuse.
+        """
+        ev.require(type(arrivals) in (tuple, list) and
+                   1 <= len(arrivals) <= MAX_BATCH_ARRIVALS, "anchor_batch_size")
+        batch = tuple(arrivals)
+        ev.require(all(type(entry) is tuple and len(entry) == 3 for entry in batch),
+                   "anchor_batch_entry")
         self._check()
         try:
-            result = self._journal.ingest(raw, received_ns, delivery=delivery)
-            self._advance(present(self._scope, result["cursor"]))
+            results = [self._journal.ingest(raw, received_ns, delivery=delivery)
+                       for raw, received_ns, delivery in batch]
+            desired = present(self._scope, results[-1]["cursor"])
+            self._advance(desired, arrivals=len(results))
         except Exception:
             self._held = True
             raise ev.EventError("anchor_reconcile_required") from None
-        return {**result, "anchor": copy(self._snapshot),
+        return {"arrivals": results, "anchor": copy(self._snapshot),
                 "anchor_sha256": jo.digest(jo.encode(self._snapshot))}
 
     def cursor(self):
