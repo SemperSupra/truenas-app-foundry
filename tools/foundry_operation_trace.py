@@ -139,15 +139,19 @@ class Trace:
         if seq == 1:
             state["policy"] = dict(row["effective_policy"])
         kind = row["event"]
+        # Previously seen future-sequence bytes cannot become fresh merely
+        # because a later delivery closes their gap. Do not refresh clocks.
+        fresh_delivery = delivery == "live" and seq not in pending
         if kind in {"worker_heartbeat", "observer_heartbeat"}:
             detailed = state["policy"]["heartbeat_detail"] == "detailed"
             ev.require(("last_progress_age_ns" in row) is detailed, "heartbeat_policy_drift")
-            if delivery == "live":
+            if fresh_delivery:
                 state["live_heartbeat"] = received_ns
         elif kind == "progress":
             state["progress_digest"] = row["evidence_sha256"]
-            if delivery == "live":
-                state["live_progress"] = received_ns
+            # The progress timestamp must refer to the current digest, not
+            # an older live checkpoint subsequently superseded by replay.
+            state["live_progress"] = received_ns if fresh_delivery else None
         elif kind in {"verification", "retirement", "terminal"}:
             state[kind] = row["outcome"]
         if seq in pending:
@@ -182,7 +186,7 @@ class Trace:
                 "heartbeat_age_ns": heartbeat_age, "heartbeat_freshness": freshness,
                 "progress_age_ns": age("live_progress"), "progress_digest": state["progress_digest"],
                 "execution_outcome": state["terminal"], "verification": state["verification"],
-                "retirement": state["retirement"], "effective_policy": state["policy"]})
+                "retirement": state["retirement"], "effective_policy": (None if state["policy"] is None else dict(state["policy"]))})
         return {"schema": "foundry-operation-trace-projection/v1",
                 "operation_id": self.operation_id, "trace_id": self.trace_id,
                 "streams": streams, "origin_attested": False, "effects_verified": False,
