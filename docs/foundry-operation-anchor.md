@@ -9,10 +9,21 @@ A read must return an explicit scoped absent or present snapshot. Unavailable
 is not absence. Publish atomically compares the complete expected snapshot and
 commits the exact next cursor, returning the previous and committed snapshot
 digests. An exact independent readback is required after the acknowledgement.
-A cursor advances only one arrival at a time; duplicate delivery is still a
-distinct retained arrival. Initial create requires authoritative absence and
-the zero-record cursor. Read-only projections verify current anchor before and
-after use; local fsync precedes external publication.
+Initial create requires authoritative absence and the zero-record cursor.
+Each arrival occupies a distinct record, including duplicate delivery.
+Read-only projections verify the current anchor before and after use. Local
+fsync precedes external publication.
+
+The serialized writer can use `ingest_batch` for one to 16 ordered arrival
+tuples. It retains and fsyncs each arrival using the ordinary journal rules.
+One owner CAS compares the previous complete snapshot and commits the exact
+final cursor. Per-arrival dispositions are returned only after independent
+readback confirms that cursor. Historical readers see the previous committed
+prefix during local append. Once the owner commits the new anchor, readers
+can verify the entire batch even if the writer loses its acknowledgement.
+A writer interrupted before commit leaves an uncommitted suffix. It stays
+outside historical reads and requires owner reconciliation on restart. The
+existing single-arrival API keeps its result shape and commit behavior.
 
 If publication fails or the result is ambiguous, the wrapper is held. Never
 retry the same write automatically, roll back the file, or adopt the newest

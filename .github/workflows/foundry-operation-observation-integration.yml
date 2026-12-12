@@ -4,6 +4,8 @@ on:
     types: [opened, synchronize]
     paths:
       - 'tests/test_foundry_operation_observation_integration.py'
+      - 'tests/test_foundry_operation_anchor_batch.py'
+      - 'tools/foundry_operation_anchor.py'
       - 'tests/test_foundry_operation_timeline_tool.py'
       - 'tools/foundry_operation_timeline_tool.py'
       - '.github/workflows/foundry-operation-observation-integration.yml'
@@ -11,7 +13,7 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'rdte/operation-observation-integration-20261212' || github.head_ref == 'rdte/operation-timeline-tool-20261212')
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'rdte/operation-observation-integration-20261212' || github.head_ref == 'rdte/operation-timeline-tool-20261212' || github.head_ref == 'rdte/operation-anchor-batch-20261212')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -22,11 +24,12 @@ jobs:
       - name: Verify exact donor blobs and combined operation suite
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_ANCHOR: ${{ github.head_ref == 'rdte/operation-anchor-batch-20261212' && 'da5ee3701ab74e2399aef997d29b8f9b8b4f7b42' || 'effae2c5f90a06278d1ceea87137c1c1a3a04dc7' }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test "$(git hash-object tools/foundry_operation_journal.py)" = a7dc0fbfca4ece84c5898b474145d97d8883f4a6
-          test "$(git hash-object tools/foundry_operation_anchor.py)" = effae2c5f90a06278d1ceea87137c1c1a3a04dc7
+          test "$(git hash-object tools/foundry_operation_anchor.py)" = "$EXPECTED_ANCHOR"
           test "$(git hash-object tests/test_foundry_operation_readonly.py)" = 4b58b1d0b4cae6692534cdb0f90017c2c05bad2f
           test "$(git hash-object .github/workflows/foundry-operation-readonly.yml)" = e5d4d139e44575f56b4e99edc7e784ab0af72bb9
           test "$(git hash-object tools/foundry_operation_binding.py)" = 612a73a4dd153ba443fdab8a98c607a0040ce07e
