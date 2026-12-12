@@ -1,0 +1,22 @@
+name: R081 BCE native provider readback binding
+on:
+  push:
+    branches: [rdte/bce-r081-native-provider-readback-20261211]
+permissions:
+  contents: read
+jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise pinned API-shaped readback integration
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          echo 'NATIVE_PROVIDER_READBACK_SOURCE_ONLY; provider and native F2-F6 NOT_RUN'

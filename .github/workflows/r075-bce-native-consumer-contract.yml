@@ -1,0 +1,22 @@
+name: R076 BCE native observation contract (source-only)
+on:
+  push:
+    branches: [rdte/bce-r076-native-observation-contract-20261211]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate existing native harness provenance and BCE consumer contracts
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native_consumer.py' -v
+          echo 'BCE_NATIVE_CONSUMER_SOURCE_ONLY; guest and apply remain NOT_RUN'

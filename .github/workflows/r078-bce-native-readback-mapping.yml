@@ -1,0 +1,22 @@
+name: R078 BCE exact-source native readback mapping
+on:
+  push:
+    branches: [rdte/bce-r078-native-readback-mapping-20261211]
+permissions:
+  contents: read
+jobs:
+  mapping:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify native donor provenance and all BCE source contracts
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          echo 'SOURCE_MAPPING_ONLY; native collector and F2-F6 NOT_RUN'

@@ -1,0 +1,59 @@
+name: R085 BCE independent runtime evidence projection
+on:
+  push:
+    branches: [rdte/bce-r085-independent-runtime-evidence-20261211]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Exercise existing BCE readback and independent witness consumer
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor f1cad05bda4e8bbf7c058968e3ea655026264032 HEAD
+          export BCE_PREDECESSOR_FILE="$RUNNER_TEMP/r085_bce_runtime_evidence.py"
+          git show f1cad05bda4e8bbf7c058968e3ea655026264032:tests/consumers/bce/bce_native_runtime_evidence.py > "$BCE_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_PREDECESSOR_FILE")" = e7f6ae2f824c04a63e74ed3fb9525adbd7b39078
+          export BCE_R086_PREDECESSOR_FILE="$RUNNER_TEMP/r086_bce_runtime_evidence.py"
+          git merge-base --is-ancestor 1a61617bbf821089974f76469ba0fa2253c8006c HEAD
+          git show 1a61617bbf821089974f76469ba0fa2253c8006c:tests/consumers/bce/bce_native_runtime_evidence.py > "$BCE_R086_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R086_PREDECESSOR_FILE")" = 4759e75bb26af57f4df35927f4c52ecd9c27b460
+          export BCE_R088_METHOD_PREDECESSOR_FILE="$RUNNER_TEMP/r088_bce_method_binding.py"
+          export BCE_R088_READBACK_PREDECESSOR_FILE="$RUNNER_TEMP/r088_bce_provider_readback.py"
+          git merge-base --is-ancestor f051d5c24699cb5532d6347195c07cb1fd05cba5 HEAD
+          git show f051d5c24699cb5532d6347195c07cb1fd05cba5:tests/consumers/bce/bce_native_method_binding.py > "$BCE_R088_METHOD_PREDECESSOR_FILE"
+          git show f051d5c24699cb5532d6347195c07cb1fd05cba5:tests/consumers/bce/bce_native_provider_readback.py > "$BCE_R088_READBACK_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R088_METHOD_PREDECESSOR_FILE")" = 6c390fb36dda6669d9134c5a0a0f62bb2a507229
+          test "$(git hash-object "$BCE_R088_READBACK_PREDECESSOR_FILE")" = e5fc958228421b9f0ec56c22450fa676907ea7cd
+          export BCE_R089_HTTP_PREDECESSOR_FILE="$RUNNER_TEMP/r089_preclose_http.py"
+          git merge-base --is-ancestor bfff2cdfb9ffbe596ac404107c3ac718b046afe0 HEAD
+          git show bfff2cdfb9ffbe596ac404107c3ac718b046afe0:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R089_HTTP_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R089_HTTP_PREDECESSOR_FILE")" = 46922b40f3436bc89559fa5440f94d85984772c2
+          export BCE_R090_PREDECESSOR_FILE="$RUNNER_TEMP/r090_predeadline.py"
+          git merge-base --is-ancestor 682de52db912dd9bc85a7f2679dcc943001f1bdf HEAD
+          git show 682de52db912dd9bc85a7f2679dcc943001f1bdf:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R090_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R090_PREDECESSOR_FILE")" = af012a7dfcfa0f7d0c37cbe2b43755a8588087cc
+          export BCE_R093_TLS_PREDECESSOR_FILE="$RUNNER_TEMP/r093_prepeer_http.py"
+          git merge-base --is-ancestor 825a46552984992ac377853916a47c4d157a9de9 HEAD
+          git show 825a46552984992ac377853916a47c4d157a9de9:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R093_TLS_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R093_TLS_PREDECESSOR_FILE")" = 935c6b7c4f158d32fb0173e771a5230d7fa02b9f
+          python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
+          python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_runtime_evidence.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_transport_binding.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_method_binding.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_provider_readback.py' -v
+          python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_http_readback.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_kernel_evidence.py' -v
+          python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_tls_readback.py' -v
+          rm -f "$BCE_R093_TLS_PREDECESSOR_FILE" "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
+          echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
