@@ -58,6 +58,31 @@ class EvidenceConvergenceTests(unittest.TestCase):
             self.assertFalse(j.timeline()["effects_verified"])
             self.assertFalse(j.timeline()["admission_inferred"])
 
+    def test_readonly_exact_prefix_join_survives_writer_progress(self):
+        b = receipt()
+        join = binding(b)
+        rows = events()[:3]
+        with an.AnchoredJournal.create(self.path, b["contexts"], **self.options()) as j:
+            digests = []
+            for n, raw in enumerate(rows[:2]):
+                digests.append(join.join(raw, observed(b))["event_sha256"])
+                j.ingest(raw, n, delivery="live")
+            first = an.read_timeline(self.path, b["contexts"], read=self.authority.read, limit=1)
+            snapshot = first["snapshot_cursor"]
+            self.assertTrue(first["has_more"])
+            self.assertEqual(digests[0], first["records"][0]["event_sha256"])
+            j.ingest(rows[2], 2, delivery="live")
+            calls = self.authority.calls
+            rest = an.read_timeline(self.path, b["contexts"], read=self.authority.read,
+                                    after=first["next_cursor"], through=snapshot, limit=2)
+            self.assertEqual(digests[1:], [r["event_sha256"] for r in rest["records"]])
+            self.assertEqual(snapshot, rest["next_cursor"])
+            self.assertEqual("HISTORICAL_CUSTODY_ONLY", rest["observation"])
+            self.assertFalse(rest["origin_attested"])
+            self.assertFalse(rest["effects_verified"])
+            self.assertEqual(calls, self.authority.calls)
+            self.assertEqual(3, j.cursor()["records"])
+
     def test_foreign_attempt_cannot_be_committed_as_bound_event(self):
         b = receipt()
         raw = event(dict(ctx(), attempt_id="c"*32))
