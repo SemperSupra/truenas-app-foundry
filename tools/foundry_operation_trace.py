@@ -126,6 +126,9 @@ class Trace:
             raise ev.EventError("sequence_conflict")
         state["highest"] = max(state["highest"], seq)
         ev.require(state["terminal"] is None, "after_terminal")
+        # Once seen out of order, these bytes are historical when accepted later.
+        # Redelivery cannot create a fresh heartbeat/progress observation.
+        first_live = delivery == "live" and seq not in pending
         if seq != len(state["digests"]) + 1:
             if seq not in pending:
                 ev.require(self._count + self._pending_count < self._max, "event_budget_exhausted")
@@ -142,11 +145,11 @@ class Trace:
         if kind in {"worker_heartbeat", "observer_heartbeat"}:
             detailed = state["policy"]["heartbeat_detail"] == "detailed"
             ev.require(("last_progress_age_ns" in row) is detailed, "heartbeat_policy_drift")
-            if delivery == "live":
+            if first_live:
                 state["live_heartbeat"] = received_ns
         elif kind == "progress":
             state["progress_digest"] = row["evidence_sha256"]
-            if delivery == "live":
+            if first_live:
                 state["live_progress"] = received_ns
         elif kind in {"verification", "retirement", "terminal"}:
             state[kind] = row["outcome"]
@@ -182,7 +185,7 @@ class Trace:
                 "heartbeat_age_ns": heartbeat_age, "heartbeat_freshness": freshness,
                 "progress_age_ns": age("live_progress"), "progress_digest": state["progress_digest"],
                 "execution_outcome": state["terminal"], "verification": state["verification"],
-                "retirement": state["retirement"], "effective_policy": state["policy"]})
+                "retirement": state["retirement"], "effective_policy": None if state["policy"] is None else dict(state["policy"])})
         return {"schema": "foundry-operation-trace-projection/v1",
                 "operation_id": self.operation_id, "trace_id": self.trace_id,
                 "streams": streams, "origin_attested": False, "effects_verified": False,
