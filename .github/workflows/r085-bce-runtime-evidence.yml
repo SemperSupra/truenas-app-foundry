@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 12
       - name: Exercise existing BCE readback and independent witness consumer
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -49,5 +49,6 @@ jobs:
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_method_binding.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_provider_readback.py' -v
           python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_http_readback.py' -v
+          python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_kernel_evidence.py' -v
           rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
