@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/lifecycle-live-policy-20261212'
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/trace-refusal-custody-20261212'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -19,6 +19,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 5
       - name: Exact candidate policy and complete operation regressions
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -27,3 +28,26 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
           python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+      - name: Exact predecessor differential
+        run: |
+          set -euo pipefail
+          prior="$(mktemp -d)"
+          trap 'rm -rf "$prior"' EXIT
+          git show 827a16830a3237e70a17ec892d52346db299e213:tools/foundry_operation_trace.py > "$prior/foundry_operation_trace.py"
+          test "$(git hash-object "$prior/foundry_operation_trace.py")" = 3fafaf4b7fa717cc0b40ea4a0cdd928f203e9a6e
+          PREDECESSOR="$prior/foundry_operation_trace.py" python3 - <<'PY'
+          import importlib.util, os, sys, unittest
+          sys.path[:0] = ["tools", "tests"]
+          spec = importlib.util.spec_from_file_location("foundry_operation_trace", os.environ["PREDECESSOR"])
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
+          spec.loader.exec_module(mod)
+          from test_foundry_operation_policy import PolicyTests
+          cases = ["test_refused_policy_cannot_be_replaced_at_same_sequence",
+                   "test_refused_initial_pulse_cannot_establish_policy",
+                   "test_refused_clock_record_cannot_be_replaced_at_same_sequence"]
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(PolicyTests(n) for n in cases))
+          if result.testsRun != 3 or len(result.failures) != 3 or result.errors or result.skipped:
+              raise SystemExit("unexpected predecessor differential")
+          print("PREDECESSOR_REFUSAL_CUSTODY_DEFECTS_REPRODUCED")
+          PY
