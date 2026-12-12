@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 12
+          fetch-depth: 0
       - name: Exercise existing BCE readback and independent witness consumer
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -41,6 +41,10 @@ jobs:
           git merge-base --is-ancestor 682de52db912dd9bc85a7f2679dcc943001f1bdf HEAD
           git show 682de52db912dd9bc85a7f2679dcc943001f1bdf:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R090_PREDECESSOR_FILE"
           test "$(git hash-object "$BCE_R090_PREDECESSOR_FILE")" = af012a7dfcfa0f7d0c37cbe2b43755a8588087cc
+          export BCE_R093_TLS_PREDECESSOR_FILE="$RUNNER_TEMP/r093_prepeer_http.py"
+          git merge-base --is-ancestor 825a46552984992ac377853916a47c4d157a9de9 HEAD
+          git show 825a46552984992ac377853916a47c4d157a9de9:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R093_TLS_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R093_TLS_PREDECESSOR_FILE")" = 935c6b7c4f158d32fb0173e771a5230d7fa02b9f
           python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
           python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
@@ -50,5 +54,6 @@ jobs:
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_provider_readback.py' -v
           python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_http_readback.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_kernel_evidence.py' -v
-          rm -f "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
+          python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_tls_readback.py' -v
+          rm -f "$BCE_R093_TLS_PREDECESSOR_FILE" "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'

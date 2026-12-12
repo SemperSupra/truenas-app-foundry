@@ -10,8 +10,11 @@ must be independently established by the shared outer harness.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -65,7 +68,18 @@ def strict_json(raw):
     return doc
 
 
-def read_http(port, path, limit, timeout, *, tls_context=None, authorization=None, statuses=(200,)):
+def validate_tls_binding(context, peer_sha256):
+    if context is None:
+        bce.require(peer_sha256 is None, "TLS peer pin without TLS")
+        return
+    bce.require(isinstance(context, ssl.SSLContext) and
+                context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True and
+                type(peer_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", peer_sha256)
+                and peer_sha256 != "0"*64, "verified TLS context and external peer pin required")
+
+
+def read_http(port, path, limit, timeout, *, tls_context=None, peer_sha256=None,
+              authorization=None, statuses=(200,)):
     """Internal one-shot GET; callers bind endpoint, path and authority.
 
     An absolute monotonic deadline bounds this owned loopback connection,
@@ -73,6 +87,9 @@ def read_http(port, path, limit, timeout, *, tls_context=None, authorization=Non
     the original connected socket, and is joined before descriptors close.
     The outer harness still owns RPC cancellation and whole-capsule deadlines.
     """
+    # The caller owns an independently established peer certificate identity
+    # and serialized use of its trust configuration. A pin is not guest proof.
+    validate_tls_binding(tls_context, peer_sha256)
     connection = (http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
                   if tls_context is None else
                   http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls_context))
@@ -103,7 +120,16 @@ def read_http(port, path, limit, timeout, *, tls_context=None, authorization=Non
         owned_socket.connect(("127.0.0.1", port))
         if tls_context is not None:
             owned_socket.settimeout(remaining())
+            # Recheck mutable caller-owned context before and after the
+            # handshake. Never send the single-use token until the actual
+            # peer certificate is bound to the independently supplied pin.
+            validate_tls_binding(tls_context, peer_sha256)
             owned_socket = tls_context.wrap_socket(owned_socket, server_hostname="127.0.0.1")
+            validate_tls_binding(tls_context, peer_sha256)
+            peer = owned_socket.getpeercert(binary_form=True)
+            bce.require(type(peer) is bytes and 0 < len(peer) <= 65536 and
+                        hmac.compare_digest(hashlib.sha256(peer).hexdigest(), peer_sha256),
+                        "TLS peer identity mismatch")
         connection.sock = owned_socket
         owned_socket.settimeout(remaining())
         watchdog = threading.Timer(remaining(), interrupt)
@@ -168,7 +194,7 @@ class PhaseReadback:
     """Single-capsule, sequential observer callbacks; not an authority grant."""
 
     def __init__(self, *, rpc, middleware_port, service_port, middleware_tls_context=None,
-                 timeout_seconds=5, job_wait_seconds=15):
+                 middleware_peer_sha256=None, timeout_seconds=5, job_wait_seconds=15):
         bce.require(callable(rpc) and
                     all(type(p) is int and 1024 <= p <= 65535
                         for p in (middleware_port, service_port)) and
@@ -177,14 +203,12 @@ class PhaseReadback:
         bce.require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 10 and
                     type(job_wait_seconds) is int and 1 <= job_wait_seconds <= 30,
                     "bounded readback timeouts required")
-        bce.require(middleware_tls_context is None or
-                    (isinstance(middleware_tls_context, ssl.SSLContext) and
-                     middleware_tls_context.verify_mode == ssl.CERT_REQUIRED and
-                     middleware_tls_context.check_hostname is True), "verified TLS context required")
+        validate_tls_binding(middleware_tls_context, middleware_peer_sha256)
         self._rpc = rpc
         self._middleware_port = middleware_port
         self._service_port = service_port
         self._tls = middleware_tls_context
+        self._peer_sha256 = middleware_peer_sha256
         self._timeout = timeout_seconds
         self._job_wait = job_wait_seconds
         self._pending = None
@@ -251,7 +275,7 @@ class PhaseReadback:
         p["consumed"] = True
         self._held = True
         status, body, _ = read_http(self._middleware_port, path, limit, self._timeout,
-                                    tls_context=self._tls)
+                                    tls_context=self._tls, peer_sha256=self._peer_sha256)
         self._held = False
         return status, body
 
