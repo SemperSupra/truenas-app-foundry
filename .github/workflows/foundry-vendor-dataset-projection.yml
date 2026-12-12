@@ -1,0 +1,34 @@
+name: Foundry vendor dataset projection control (source-only)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - 'tests/measure_vendor_dataset_projection.py'
+      - '.github/workflows/foundry-vendor-dataset-projection.yml'
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/vendor-dataset-projection-control-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: truenas/middleware
+          ref: 8ede398839710e56893d88ce85088139d8fab18e
+          path: upstream
+          persist-credentials: false
+      - name: Exact upstream source and generated projection controls
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git -C upstream rev-parse HEAD)" = 8ede398839710e56893d88ce85088139d8fab18e
+          python3 tests/measure_vendor_dataset_projection.py upstream/src/middlewared/middlewared
+          python3 -O tests/measure_vendor_dataset_projection.py upstream/src/middlewared/middlewared
