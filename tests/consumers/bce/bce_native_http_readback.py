@@ -64,10 +64,15 @@ def strict_json(raw):
 
 
 def read_http(port, path, limit, timeout, *, tls_context=None, authorization=None, statuses=(200,)):
-    """Internal one-shot GET; callers bind endpoint, path and authority."""
+    """Internal one-shot GET; callers bind endpoint, path and authority.
+
+    Body size and socket I/O timeouts are bounded; the outer harness must also
+    impose an absolute operation deadline (including RPC and slow-drip HTTP).
+    """
     connection = (http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
                   if tls_context is None else
                   http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls_context))
+    response = None
     try:
         headers = {"Accept-Encoding": "identity", "Connection": "close"}
         if authorization is not None:
@@ -99,7 +104,16 @@ def read_http(port, path, limit, timeout, *, tls_context=None, authorization=Non
         # Never propagate URL/token, headers, body or arbitrary callback errors.
         raise bce.ContractError("scoped HTTP read refused") from None
     finally:
-        connection.close()
+        # HTTPConnection may relinquish a will-close response's socket. Close
+        # the response itself even when status/framing was refused pre-body.
+        try:
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                connection.close()
+        except Exception:
+            raise bce.ContractError("scoped HTTP close unavailable; reconcile") from None
 
 
 class PhaseReadback:

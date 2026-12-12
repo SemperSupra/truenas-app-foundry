@@ -2,10 +2,13 @@
 import base64
 import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import os
 import json
 import ssl
 import threading
 import unittest
+from unittest.mock import patch
 
 import bce_native_consumer as bce
 import bce_native_control_input as control
@@ -222,6 +225,57 @@ class HttpReadbackTests(unittest.TestCase):
             with self.subTest(port=port),self.assertRaises(bce.ContractError):
                 http.PhaseReadback(rpc=f.rpc,middleware_port=port,service_port=f.service_port)
         self.assertEqual(f.requests,[])
+
+
+    def capture_response(self, module, f, *, fails):
+        responses = []
+        original = http.http.client.HTTPConnection
+        class Track(original):
+            def getresponse(self):
+                response = super().getresponse()
+                responses.append(response)
+                return response
+        # Real socket/readback; retain the returned response to observe closure
+        # without waiting for nondeterministic garbage collection.
+        with patch.object(http.http.client,"HTTPConnection",Track):
+            if fails:
+                with self.assertRaises(bce.ContractError):
+                    module.read_http(f.service_port,"/healthz",1024,1)
+            else:
+                status,_,_ = module.read_http(f.service_port,"/healthz",1024,1)
+                self.assertEqual(status,200)
+        self.assertEqual(len(responses),1)
+        self.addCleanup(responses[0].close)
+        return responses[0]
+
+    def test_actual_http_response_closed_on_success_and_early_refusal(self):
+        for behavior in ("normal","redirect","oversized","duplicate_length","encoded"):
+            f = Fixture(self)
+            f.behavior = behavior
+            row = self.capture_response(http,f,fails=behavior!="normal")
+            with self.subTest(behavior=behavior):
+                self.assertTrue(row.closed)
+                self.assertTrue(row.isclosed())
+
+    def test_exact_predecessor_response_lifetime_differential(self):
+        path = os.environ.get("BCE_R089_HTTP_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r089_preclose_http",path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        for behavior in ("redirect","oversized","duplicate_length","encoded"):
+            f = Fixture(self)
+            f.behavior = behavior
+            original = self.capture_response(old,f,fails=True)
+            fixed = self.capture_response(http,f,fails=True)
+            with self.subTest(behavior=behavior):
+                self.assertFalse(original.closed)
+                self.assertFalse(original.isclosed())
+                self.assertTrue(fixed.closed)
+                self.assertTrue(fixed.isclosed())
+            original.close()
+        print("R089 actual socket differential: 4 refused HTTP responses previously left open, all now explicitly closed")
 
 
 if __name__ == "__main__":
