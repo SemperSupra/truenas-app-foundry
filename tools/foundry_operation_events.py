@@ -21,7 +21,7 @@ COMPONENTS = frozenset(("admission", "dispatch", "executor", "foundry", "runtime
 ROLES = frozenset(("worker", "observer", "control", "validator"))
 KINDS = frozenset(("started", "admission", "dispatch", "phase_enter", "phase_exit",
     "progress", "waiting", "cancel_requested", "evidence", "verification",
-    "reconciliation", "retirement", "terminal"))
+    "reconciliation", "retirement", "terminal", "policy_refused"))
 OUTCOMES = frozenset(("accepted", "refused", "started", "completed", "failed",
     "cancelled", "unknown", "blocked", "verified", "verify_failed", "no_op",
     "reconcile_required", "waiting"))
@@ -83,6 +83,27 @@ def validate_policy(policy):
     return p
 
 
+def policy_transition(context, old_policy, new_policy, revision, grant_sha256):
+    """Exact proposal for the caller's existing authorization boundary."""
+    require(type(revision) is int and revision >= 1, "policy_revision")
+    require(hexid(grant_sha256, 64), "policy_grant_digest")
+    return {"context": validate_context(context), "old_policy": validate_policy(old_policy),
+            "new_policy": validate_policy(new_policy), "revision": revision,
+            "grant_sha256": grant_sha256}
+
+
+def authorized(authorizer, proposal):
+    # A digest alone is never authorization. No default allow, no exception
+    # bodies. The adapter owns authenticated grant/identity verification.
+    if not callable(authorizer):
+        return False
+    try:
+        # Isolate callback mutations from the candidate and caller state.
+        return authorizer(json.loads(json.dumps(proposal))) is True
+    except Exception:
+        return False
+
+
 def freshness(age_ns, policy):
     """Age since receipt on the observer's own monotonic clock, not sender clock."""
     p = validate_policy(policy)
@@ -92,9 +113,11 @@ def freshness(age_ns, policy):
 
 
 class Emitter:
-    def __init__(self, context, policy, sink, clock=time.monotonic_ns):
+    def __init__(self, context, policy, sink, clock=time.monotonic_ns, *, policy_authorizer=None):
         self._context = validate_context(context)
         self._policy = validate_policy(policy)
+        self._policy_revision = 0
+        self._policy_authorizer = policy_authorizer
         self._sink, self._clock = sink, clock
         self._lock = threading.Lock()
         self._seq = 0
@@ -146,6 +169,37 @@ class Emitter:
                 self._progress = now
             if kind == "terminal":
                 self._closed = True
+
+    def update_policy(self, phase, new_policy, *, expected_revision, grant_sha256):
+        """Apply one externally authorized tuning revision; no effect grant.
+
+        Call only at an existing controlled adapter boundary. The callback
+        must be bounded and non-reentrant. Unconfigured callback refuses.
+        """
+        require(member(phase, PHASES), "phase")
+        with self._lock:
+            now = self._time()
+            require(self._seq > 0, "policy_change_requires_started_stream")
+            try:
+                require(type(expected_revision) is int and expected_revision == self._policy_revision,
+                        "policy_revision_conflict")
+                require(type(new_policy) is dict and set(new_policy) == set(DEFAULTS),
+                        "full_policy_required")
+                p = policy_transition(self._context, self._policy, new_policy,
+                                      expected_revision + 1, grant_sha256)
+                require(p["old_policy"] != p["new_policy"], "policy_no_change")
+                require(authorized(self._policy_authorizer, p), "policy_authorization_refused")
+            except EventError:
+                self._write(now, "policy_refused", phase, outcome="refused",
+                            reason_code="contract_refused", evidence_sha256=None)
+                raise
+            # Emit the audit record BEFORE changing settings; an ambiguous
+            # sink failure leaves the producer broken and policy unchanged.
+            self._write(now, "policy_changed", phase, policy_revision=p["revision"],
+                        new_policy=p["new_policy"], grant_sha256=p["grant_sha256"])
+            self._policy = dict(p["new_policy"])
+            self._policy_revision = p["revision"]
+            return self._policy_revision
 
     def heartbeat(self, phase):
         """Explicit producer pulse: does not imply progress or successful effect."""
