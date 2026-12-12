@@ -7,6 +7,7 @@ import os
 import json
 import ssl
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,27 @@ class Fixture:
                     pass
                 def do_GET(self):
                     owner.requests.append((role, self.path, self.headers.get("Authorization")))
+                    if owner.behavior in ("slow_headers", "slow_body"):
+                        body = b'{"status":"ok","mode":"read-only-optional"}'
+                        try:
+                            if owner.behavior == "slow_headers":
+                                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                                for _ in range(12):
+                                    time.sleep(0.12)
+                                    self.wfile.write(b"X-Fixture: tick\r\n")
+                                self.wfile.write(("Content-Length: %d\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" % len(body)).encode())
+                                self.wfile.write(body)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type","application/json")
+                                self.send_header("Content-Length",str(len(body)))
+                                self.end_headers()
+                                for i in range(0,len(body),3):
+                                    time.sleep(0.12)
+                                    self.wfile.write(body[i:i+3])
+                        except OSError:
+                            pass
+                        return
                     if owner.behavior == "redirect":
                         self.send_response(302)
                         self.send_header("Location", "http://127.0.0.1:%s/forbidden" % owner.service_port)
@@ -276,6 +298,79 @@ class HttpReadbackTests(unittest.TestCase):
                 self.assertTrue(fixed.isclosed())
             original.close()
         print("R089 actual socket differential: 4 refused HTTP responses previously left open, all now explicitly closed")
+
+
+    def test_slow_drip_header_and_body_absolute_deadline(self):
+        for behavior in ("slow_headers","slow_body"):
+            f = Fixture(self)
+            f.behavior = behavior
+            c = f.channel(timeout_seconds=1)
+            started = time.monotonic()
+            with self.subTest(behavior=behavior),self.assertRaisesRegex(bce.ContractError,"HTTP deadline exceeded"):
+                c.get("/healthz","anonymous")
+            self.assertLess(time.monotonic()-started,2.5)
+            self.assertEqual(len(f.requests),1)
+            with self.assertRaises(bce.ContractError):
+                c.get("/healthz","anonymous")
+            self.assertEqual(len(f.requests),1)
+
+    def test_exact_predecessor_slow_drip_differential(self):
+        path = os.environ.get("BCE_R090_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r090_predeadline",path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        for behavior in ("slow_headers","slow_body"):
+            f = Fixture(self)
+            f.behavior = behavior
+            started = time.monotonic()
+            status, body, _ = old.read_http(f.service_port,"/healthz",1024,1)
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(body)["status"],"ok")
+            self.assertGreaterEqual(time.monotonic()-started,1.0)
+            started = time.monotonic()
+            with self.assertRaisesRegex(bce.ContractError,"HTTP deadline exceeded"):
+                http.read_http(f.service_port,"/healthz",1024,1)
+            self.assertLess(time.monotonic()-started,2.5)
+        print("R090 actual loopback differential: predecessor accepts slow header/body beyond deadline; both corrected arms refuse")
+
+    def test_rpc_late_result_held_not_retried(self):
+        f = Fixture(self)
+        elapsed = [0.0]
+        def rpc(method,params):
+            result = f.rpc(method,params)
+            elapsed[0] += 1.01
+            return result
+        c = http.PhaseReadback(rpc=rpc,middleware_port=f.middleware_port,
+                               service_port=f.service_port,timeout_seconds=1)
+        with patch.object(http.time,"monotonic",lambda:elapsed[0]):
+            with self.assertRaisesRegex(bce.ContractError,"middleware readback deadline exceeded"):
+                c.call("system.version",[])
+            with self.assertRaises(bce.ContractError):
+                c.call("system.version",[])
+        self.assertEqual(len(f.rpc_calls),1)
+
+    def test_late_terminal_job_not_accepted(self):
+        f = Fixture(self)
+        c = f.channel(timeout_seconds=5,job_wait_seconds=1)
+        jid,path = c.call("core.download",http.GRAPH_PARAMS)
+        c.call("core.get_jobs",[[["id","=",jid]],{"get":True}])
+        c.fetch_download(path,1024)
+        elapsed = [0.0]
+        original = c._rpc
+        def late(method,params):
+            result = original(method,params)
+            elapsed[0] += 1.01
+            return result
+        c._rpc = late
+        with patch.object(http.time,"monotonic",lambda:elapsed[0]):
+            with self.assertRaisesRegex(bce.ContractError,"terminal state not observed"):
+                c.wait_job(jid)
+            with self.assertRaises(bce.ContractError):
+                c.wait_job(jid)
+        self.assertEqual(len(f.rpc_calls),3)
+        self.assertEqual(len(f.requests),1)
 
 
 if __name__ == "__main__":

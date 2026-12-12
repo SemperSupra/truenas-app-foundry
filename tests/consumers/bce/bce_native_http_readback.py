@@ -12,7 +12,9 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import socket
 import ssl
+import threading
 import time
 
 import bce_native_consumer as bce
@@ -66,14 +68,47 @@ def strict_json(raw):
 def read_http(port, path, limit, timeout, *, tls_context=None, authorization=None, statuses=(200,)):
     """Internal one-shot GET; callers bind endpoint, path and authority.
 
-    Body size and socket I/O timeouts are bounded; the outer harness must also
-    impose an absolute operation deadline (including RPC and slow-drip HTTP).
+    An absolute monotonic deadline bounds this owned loopback connection,
+    including a slowly arriving header/body. The watchdog interrupts only
+    the original connected socket, and is joined before descriptors close.
+    The outer harness still owns RPC cancellation and whole-capsule deadlines.
     """
     connection = (http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
                   if tls_context is None else
                   http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls_context))
     response = None
+    owned_socket = None
+    watchdog = None
+    expired = threading.Event()
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        bce.require(seconds > 0 and not expired.is_set(), "scoped HTTP deadline exceeded")
+        return seconds
+
+    def interrupt():
+        expired.set()
+        try:
+            # Base socket shutdown avoids mutating SSLSocket's TLS state
+            # while the reader is active. Never close or look up a numeric fd.
+            socket.socket.shutdown(owned_socket, socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     try:
+        # Fixed numeric IPv4 address, no DNS, proxy or automatic reconnect.
+        owned_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        owned_socket.settimeout(remaining())
+        owned_socket.connect(("127.0.0.1", port))
+        if tls_context is not None:
+            owned_socket.settimeout(remaining())
+            owned_socket = tls_context.wrap_socket(owned_socket, server_hostname="127.0.0.1")
+        connection.sock = owned_socket
+        owned_socket.settimeout(remaining())
+        watchdog = threading.Timer(remaining(), interrupt)
+        watchdog.daemon = True
+        watchdog.start()
         headers = {"Accept-Encoding": "identity", "Connection": "close"}
         if authorization is not None:
             headers["Authorization"] = authorization
@@ -99,21 +134,34 @@ def read_http(port, path, limit, timeout, *, tls_context=None, authorization=Non
         body = response.read(limit + 1)
         bce.require(len(body) <= limit and
                     (length is None or len(body) == int(length)), "scoped HTTP body length mismatch")
-        return response.status, body, values.get("content-type", "")
+        remaining()
+        result = response.status, body, values.get("content-type", "")
     except Exception:
         # Never propagate URL/token, headers, body or arbitrary callback errors.
+        if expired.is_set() or time.monotonic() >= deadline:
+            raise bce.ContractError("scoped HTTP deadline exceeded; reconcile") from None
         raise bce.ContractError("scoped HTTP read refused") from None
     finally:
-        # HTTPConnection may relinquish a will-close response's socket. Close
-        # the response itself even when status/framing was refused pre-body.
+        # No watchdog may survive into another connection or descriptor
+        # incarnation. HTTPConnection can relinquish a will-close response.
+        if watchdog is not None:
+            watchdog.cancel()
+            watchdog.join()
         try:
             try:
-                if response is not None:
-                    response.close()
+                try:
+                    if response is not None:
+                        response.close()
+                finally:
+                    connection.close()
             finally:
-                connection.close()
+                if owned_socket is not None:
+                    owned_socket.close()
         except Exception:
             raise bce.ContractError("scoped HTTP close unavailable; reconcile") from None
+    if expired.is_set() or time.monotonic() >= deadline:
+        raise bce.ContractError("scoped HTTP deadline exceeded; reconcile")
+    return result
 
 
 class PhaseReadback:
@@ -144,11 +192,19 @@ class PhaseReadback:
         self._held = False
 
     def _invoke(self, method, params):
+        # A caller-supplied synchronous RPC cannot be forcibly cancelled here.
+        # Reject late results without resubmitting; outer executor must bound
+        # the transport itself, including its response and cancellation.
+        deadline = time.monotonic() + self._timeout
         try:
-            return self._rpc(method, params)
+            result = self._rpc(method, params)
         except Exception:
             self._held = True
             raise bce.ContractError("scoped middleware readback unavailable; reconcile") from None
+        if time.monotonic() >= deadline:
+            self._held = True
+            raise bce.ContractError("scoped middleware readback deadline exceeded; reconcile")
+        return result
 
     def call(self, method, params):
         bce.require(not self._held, "readback occurrence held; reconcile")
@@ -206,11 +262,13 @@ class PhaseReadback:
         deadline = time.monotonic() + self._job_wait
         while time.monotonic() < deadline:
             row = self.call("core.get_jobs", [[["id", "=", job]], {"get": True}])
+            if time.monotonic() >= deadline:
+                break
             if row["state"] == "SUCCESS":
                 jobs.verify_graph_job(row, job, terminal=True)
                 self._pending = None
                 return row
-            time.sleep(0.1)
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
         self._held = True
         raise bce.ContractError("graph job terminal state not observed; reconcile")
 
