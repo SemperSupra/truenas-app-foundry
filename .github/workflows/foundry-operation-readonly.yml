@@ -1,0 +1,29 @@
+name: Foundry operation anchored reader (source-only)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - 'tools/foundry_operation_journal.py'
+      - 'tools/foundry_operation_anchor.py'
+      - 'tests/test_foundry_operation_readonly.py'
+      - '.github/workflows/foundry-operation-readonly.yml'
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'SemperSupra/truenas-app-foundry' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'rdte/operation-anchor-readonly-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact candidate, separate reader and complete operation regressions
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          python3 -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
+          python3 -O -m unittest discover -s tests -p 'test_foundry_operation_*.py' -v
