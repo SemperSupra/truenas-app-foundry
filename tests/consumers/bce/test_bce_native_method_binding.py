@@ -10,6 +10,7 @@ import bce_native_ordered as ordered
 import bce_native_job_readback as job_readback
 import bce_native_readback as readback
 from test_bce_native_provider_readback import NativeFixture
+from test_bce_native_http_readback import Fixture as HTTPFixture
 from test_bce_native_consumer import IMAGE
 from test_bce_native_observer import GRAPH, SHA
 
@@ -225,6 +226,93 @@ class BindingTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(bce.ContractError):
                 run(binding, after)
         print("R089 exact predecessor: legal sequence unchanged; 3 mismatched successful lifecycle jobs now refused")
+
+
+    def split_fixture(self):
+        product = Fixture()
+        http = HTTPFixture(self)
+        http.current = product
+        channel = http.channel()
+        observed = []
+
+        def observe_lifecycle(job):
+            observed.append(job)
+            return product.wait(job)
+
+        inputs = dict(call=channel.call, fetch_download=channel.fetch_download,
+                      wait_job=channel.wait_job, get=channel.get,
+                      operation_observation=product.op, witness=product.proof,
+                      image_receipt=IMAGE, expected_graph=GRAPH,
+                      session_identity="synthetic-session", scope=binding.SCOPE)
+        return product, http, observed, inputs, observe_lifecycle
+
+    def test_scoped_http_and_split_lifecycle_complete_ordered_fixture(self):
+        f, http, observed, inputs, observe = self.split_fixture()
+        result = binding.run_split_api_fixture(**inputs,
+                        submit_lifecycle=f.call, observe_lifecycle_job=observe)
+        self.assertEqual(result, Fixture().run())
+        self.assertEqual([m for m, _ in f.submissions], ["app.create", "app.stop",
+                "app.start", "app.update", "app.update", "app.delete", "app.create"])
+        self.assertEqual(observed, list(range(101, 108)))
+        self.assertEqual(http.jobs, 15)
+        self.assertEqual(len([r for r in http.requests if r[0] == "middleware"]), 15)
+        self.assertTrue(all(m not in binding.METHODS.values() for m, _ in http.rpc_calls))
+        self.assertFalse(result["provider_registered"])
+        self.assertEqual(result["native_F2_F6"], "NOT_RUN")
+
+    def test_split_callbacks_fail_closed_without_resubmission(self):
+        for fault in ("submit", "ambiguous", "observe", "wrong_job"):
+            with self.subTest(fault=fault):
+                f, http, observed, inputs, observe = self.split_fixture()
+                def submit(method, params):
+                    job = f.call(method, params)
+                    if fault == "submit":
+                        raise RuntimeError("private-fixture-marker")
+                    return True if fault == "ambiguous" else job
+                def terminal(job):
+                    row = observe(job)
+                    if fault == "observe":
+                        raise RuntimeError("private-fixture-marker")
+                    return dict(row, id=job+1) if fault == "wrong_job" else row
+                with self.assertRaises(bce.ContractError) as err:
+                    binding.run_split_api_fixture(**inputs, submit_lifecycle=submit,
+                                                  observe_lifecycle_job=terminal)
+                self.assertNotIn("private-fixture-marker", str(err.exception))
+                self.assertEqual([m for m, _ in f.submissions], ["app.create"])
+                self.assertEqual(observed, [] if fault in ("submit", "ambiguous") else [101])
+                self.assertEqual(http.jobs, 2)
+                self.assertTrue(all(m not in binding.METHODS.values() for m, _ in http.rpc_calls))
+
+    def test_split_scope_and_missing_callbacks_refuse_before_observation(self):
+        f, http, observed, inputs, observe = self.split_fixture()
+        with self.assertRaisesRegex(bce.ContractError, "native execution remains held"):
+            binding.run_split_api_fixture(**dict(inputs, scope="public_disposable_kvm_only"),
+                         submit_lifecycle=f.call, observe_lifecycle_job=observe)
+        with self.assertRaisesRegex(bce.ContractError, "missing fixture callback"):
+            binding.run_split_api_fixture(**inputs,
+                         submit_lifecycle=f.call, observe_lifecycle_job=None)
+        self.assertEqual(http.rpc_calls, [])
+        self.assertEqual(f.submissions, [])
+        self.assertEqual(observed, [])
+
+    def test_exact_predecessor_cannot_compose_scoped_http_and_lifecycle(self):
+        path = os.environ.get("BCE_R099_METHOD_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r099_combined_method_binding", path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        f, http, observed, inputs, observe = self.split_fixture()
+        with self.assertRaisesRegex(bce.ContractError, "middleware method/arguments outside phase read scope"):
+            old.run_api_fixture(**inputs)
+        self.assertEqual(f.submissions, [])
+        self.assertEqual(http.jobs, 2)
+        f, http, observed, inputs, observe = self.split_fixture()
+        result = binding.run_split_api_fixture(**inputs, submit_lifecycle=f.call,
+                                               observe_lifecycle_job=observe)
+        self.assertEqual(result["submitted_fixture_jobs"], 7)
+        self.assertEqual(observed, list(range(101, 108)))
+        print("R099 exact predecessor shared callback refused at CREATE; split composition completed all seven fixture jobs")
 
 
 if __name__ == "__main__":
