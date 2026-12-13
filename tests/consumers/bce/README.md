@@ -13,7 +13,7 @@ surface; authoritative admission and acceptance are outside this public repo.
 | bce_native_transport_binding.py | plan, observe_before, observe_after | fixed registry/pull readback; never submits |
 | bce_native_http_readback.py | PhaseReadback.call/fetch_download/wait_job/get | scoped read-only observer, one-use graph download |
 | bce_native_provider_readback.py | collect_native_phase | native-shaped app, storage and graph observations |
-| bce_native_method_binding.py | binding, run_api_fixture | fixed lifecycle intent, **fixture-only** effect callback |
+| bce_native_method_binding.py | binding, run_split_api_fixture (legacy run_api_fixture) | fixed lifecycle intent; separate **fixture-only** effect and terminal-observation callbacks |
 | bce_native_runtime_evidence.py | correlate, project_views | separate runtime witness; missing remains UNKNOWN |
 | bce_native_kernel_evidence.py | correlate, project_views | add independently bound guest/kernel plane; no admission |
 
@@ -27,6 +27,19 @@ origin, RPC cancellation and whole-capsule deadline belong to the existing
 outer execution boundary. Plain HTTP is only a disposable synthetic-fixture
 path; this module does not select or admit native transport. Do not retain
 tokens, raw credentials, private graph data, or TLS fixture keys in receipts.
+
+The ordered fixture can compose the existing `PhaseReadback.call`,
+`fetch_download`, `wait_job` and `get` with separate
+`submit_lifecycle(method, params)` and `observe_lifecycle_job(job_id)`
+callbacks using `run_split_api_fixture`. Graph download job observations
+remain on the scoped observer; lifecycle submissions and observations do
+not traverse its readback allowlist. The legacy fixture entrypoint retains
+the original combined callback behavior for compatibility. Both require
+the fixture-only scope, and neither can register or authorize native
+execution. The eventual existing outer native executor must independently
+bind, authorize and fence each effect, handle ambiguity without resubmission,
+and observe the actual lifecycle job. Callback separation alone does not
+prove independent authority or durable recovery.
 
 ## Run bounded source qualification
 
