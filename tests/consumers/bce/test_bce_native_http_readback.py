@@ -373,5 +373,72 @@ class HttpReadbackTests(unittest.TestCase):
         self.assertEqual(len(f.requests),1)
 
 
+    def graph_occurrence(self, module, f, initial):
+        f.job_state = initial
+        channel = module.PhaseReadback(rpc=f.rpc,
+                    middleware_port=f.middleware_port, service_port=f.service_port)
+        jid, path = channel.call("core.download", module.GRAPH_PARAMS)
+        params = [[["id", "=", jid]], {"get": True}]
+        self.assertEqual(channel.call("core.get_jobs", params)["state"], initial)
+        self.assertEqual(channel.fetch_download(path, 1024), (200, GRAPH))
+        return channel, jid, params
+
+    def test_graph_job_repeated_and_forward_state_readbacks(self):
+        f = Fixture(self)
+        channel, jid, params = self.graph_occurrence(http, f, "WAITING")
+        for state in ("WAITING", "RUNNING", "RUNNING", "SUCCESS"):
+            f.job_state = state
+            self.assertEqual(channel.call("core.get_jobs", params)["state"], state)
+        self.assertEqual(channel.wait_job(jid)["state"], "SUCCESS")
+        self.assertEqual(f.jobs, 1)
+        self.assertEqual(len(f.requests), 1)
+        # A distinct subsequent occurrence may start at WAITING.
+        f.job_state = "WAITING"
+        next_id, path = channel.call("core.download", http.GRAPH_PARAMS)
+        self.assertNotEqual(next_id, jid)
+        self.assertEqual(channel.call("core.get_jobs",
+                         [[["id", "=", next_id]], {"get": True}])["state"], "WAITING")
+
+    def test_job_state_regression_holds_occurrence_and_prevents_replay(self):
+        for initial, regressed in (("SUCCESS", "RUNNING"), ("RUNNING", "WAITING"),
+                                  ("SUCCESS", "WAITING")):
+            with self.subTest(initial=initial, regressed=regressed):
+                f = Fixture(self)
+                channel, jid, params = self.graph_occurrence(http, f, initial)
+                f.job_state = regressed
+                with self.assertRaisesRegex(bce.ContractError, "graph job state regressed"):
+                    channel.call("core.get_jobs", params)
+                calls = len(f.rpc_calls)
+                f.job_state = "SUCCESS"
+                for action in (lambda: channel.wait_job(jid),
+                               lambda: channel.call("core.get_jobs", params),
+                               lambda: channel.call("core.download", http.GRAPH_PARAMS)):
+                    with self.assertRaises(bce.ContractError):
+                        action()
+                self.assertEqual(len(f.rpc_calls), calls)
+                self.assertEqual(f.jobs, 1)
+                self.assertEqual(len(f.requests), 1)
+
+    def test_exact_predecessor_job_state_regression_differential(self):
+        path = os.environ.get("BCE_R097_PREDECESSOR_FILE")
+        if not path:
+            self.skipTest("exact predecessor module required")
+        spec = importlib.util.spec_from_file_location("r097_prestate_http", path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        for initial, regressed in (("SUCCESS", "RUNNING"), ("RUNNING", "WAITING"),
+                                  ("SUCCESS", "WAITING")):
+            with self.subTest(initial=initial, regressed=regressed):
+                f = Fixture(self)
+                channel, jid, params = self.graph_occurrence(old, f, initial)
+                f.job_state = regressed
+                self.assertEqual(channel.call("core.get_jobs", params)["state"], regressed)
+                f.job_state = "SUCCESS"
+                self.assertEqual(channel.wait_job(jid)["state"], "SUCCESS")
+                self.assertEqual(f.jobs, 1)
+                self.assertEqual(len(f.requests), 1)
+        print("R097 graph job differential: predecessor accepts three contradictory state histories; corrected occurrence holds")
+
+
 if __name__ == "__main__":
     unittest.main()

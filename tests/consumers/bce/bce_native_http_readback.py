@@ -46,6 +46,7 @@ AUDIENCES = {
     "/api/v1/capabilities": ("fixture",),
 }
 MAX_GRAPH_JOBS = 32
+GRAPH_JOB_ORDER = {state: rank for rank, state in enumerate(jobs.ACTIVE)}
 
 
 def strict_json(raw):
@@ -247,7 +248,8 @@ class PhaseReadback:
                         native.DOWNLOAD_TOKEN.fullmatch(path[len(prefix):]),
                         "graph job receipt identity mismatch")
             self._seen.add(jid)
-            self._pending = {"id": jid, "path": path, "preflight": False, "consumed": False}
+            self._pending = {"id": jid, "path": path, "preflight": False,
+                             "consumed": False, "observed_state": None}
             self._held = False
             return result
         if method == "core.get_jobs":
@@ -257,6 +259,15 @@ class PhaseReadback:
             row = self._invoke(method, params)
             try:
                 jobs.verify_graph_job(row, p["id"], terminal=False)
+                state = row["state"]
+                previous = p["observed_state"]
+                # One job occurrence cannot move backwards through its
+                # accepted states. A stale/conflicting readback is not a
+                # retry invitation, even if a subsequent row says SUCCESS.
+                bce.require(previous is None or
+                            GRAPH_JOB_ORDER[state] >= GRAPH_JOB_ORDER[previous],
+                            "graph job state regressed; reconcile")
+                p["observed_state"] = state
             except bce.ContractError:
                 self._held = True
                 raise
