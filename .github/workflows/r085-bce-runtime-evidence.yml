@@ -1,7 +1,7 @@
 name: R085 BCE independent runtime evidence projection
 on:
   push:
-    branches: [rdte/bce-r085-independent-runtime-evidence-20261211]
+    branches: [rdte/bce-r085-independent-runtime-evidence-20261211, rdte/bce-r097-job-state-reconciliation-20261213]
 permissions:
   contents: read
 jobs:
@@ -45,6 +45,10 @@ jobs:
           git merge-base --is-ancestor 825a46552984992ac377853916a47c4d157a9de9 HEAD
           git show 825a46552984992ac377853916a47c4d157a9de9:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R093_TLS_PREDECESSOR_FILE"
           test "$(git hash-object "$BCE_R093_TLS_PREDECESSOR_FILE")" = 935c6b7c4f158d32fb0173e771a5230d7fa02b9f
+          export BCE_R097_PREDECESSOR_FILE="$RUNNER_TEMP/r097_prestate_http.py"
+          git merge-base --is-ancestor 8f2666ec2e0750f7fd79afe054a0e3fa1cd4fa86 HEAD
+          git show 8f2666ec2e0750f7fd79afe054a0e3fa1cd4fa86:tests/consumers/bce/bce_native_http_readback.py > "$BCE_R097_PREDECESSOR_FILE"
+          test "$(git hash-object "$BCE_R097_PREDECESSOR_FILE")" = aca4e617b5e93af7b9829251ec11b81d29b30075
           python3 -m unittest -v tools.rdte.test_foundry_vendored_truenas_t2
           python3 -m unittest discover -s tests/consumers/bce -p 'test_bce_native*.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_projection.py' -v
@@ -55,5 +59,5 @@ jobs:
           python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_http_readback.py' -v
           python3 -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_kernel_evidence.py' -v
           python3 -W error::ResourceWarning -O -m unittest discover -s tests/consumers/bce -p 'test_bce_native_tls_readback.py' -v
-          rm -f "$BCE_R093_TLS_PREDECESSOR_FILE" "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
+          rm -f "$BCE_R097_PREDECESSOR_FILE" "$BCE_R093_TLS_PREDECESSOR_FILE" "$BCE_PREDECESSOR_FILE" "$BCE_R086_PREDECESSOR_FILE" "$BCE_R088_METHOD_PREDECESSOR_FILE" "$BCE_R088_READBACK_PREDECESSOR_FILE" "$BCE_R089_HTTP_PREDECESSOR_FILE" "$BCE_R090_PREDECESSOR_FILE"
           echo 'PARTIAL_EVIDENCE_SOURCE_FIXTURE_ONLY; native execution NOT_RUN'
