@@ -63,7 +63,28 @@ def binding(decision, snapshot, compose, registry):
 
 def run_api_fixture(*, call, fetch_download, wait_job, get, operation_observation,
                     witness, image_receipt, expected_graph, session_identity, scope):
+    """Compatibility entrypoint for the original combined fixture callbacks."""
+    return run_split_api_fixture(call=call, fetch_download=fetch_download,
+            wait_job=wait_job, get=get, submit_lifecycle=call,
+            observe_lifecycle_job=wait_job, operation_observation=operation_observation,
+            witness=witness, image_receipt=image_receipt, expected_graph=expected_graph,
+            session_identity=session_identity, scope=scope)
+
+
+def run_split_api_fixture(*, call, fetch_download, wait_job, get,
+                          submit_lifecycle, observe_lifecycle_job,
+                          operation_observation, witness, image_receipt,
+                          expected_graph, session_identity, scope):
+    """Compose the scoped observer with separate fixed fixture effect callbacks.
+
+    This is still a fixture-only integration. Native authority, authenticated
+    guest binding, durable occurrence fencing and independent custody are
+    responsibilities of the existing outer executor, not these callbacks.
+    """
     bce.require(scope == SCOPE, "native execution remains held")
+    bce.require(all(callable(cb) for cb in (call, fetch_download, wait_job, get,
+                    submit_lifecycle, observe_lifecycle_job,
+                    operation_observation, witness)), "missing fixture callback")
     digest, _ = observer.graph_expectation(expected_graph)
     registry = bce.lifecycle.target.load_registry(bce.ROOT / ".foundry/truenas-target-tracks.json")
     configs = {g: bce.guest_fixture(image_receipt, digest, g) for g in (1, 2)}
@@ -114,14 +135,17 @@ def run_api_fixture(*, call, fetch_download, wait_job, get, operation_observatio
         bce.require(fresh_result["native_api_readback"] == current["workload"] and
                     fresh == current["snapshot"], "pre-apply observation drift")
         method, params = binding(decision, fresh, compose, registry)
-        jid = call(method, params)
+        try:
+            jid = submit_lifecycle(method, copy.deepcopy(params))
+        except Exception:
+            raise bce.ContractError("fixture submission outcome unknown; reconcile, no retry") from None
         bce.require(type(jid) is int and jid > 0 and jid not in submitted,
                     "ambiguous or duplicate submitted job")
         submitted.add(jid)
-        row = wait_job(jid)
         try:
+            row = observe_lifecycle_job(jid)
             job_readback.verify_lifecycle_job(row, jid, method, params)
-        except bce.ContractError:
+        except Exception:
             raise bce.ContractError("native-shaped apply job not independently reconciled; no retry") from None
         return "FIXTURE_APPLIED"
 
