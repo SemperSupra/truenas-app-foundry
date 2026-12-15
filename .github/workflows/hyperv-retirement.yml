@@ -175,7 +175,8 @@ jobs:
           if ($items.Count -eq 1) {
             $vm = $items[0]
             if ($vm.Id.ToString() -ne $env:TRIAL_ID -or (!$vm.Path.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and $vm.Path -ne $root)) { throw 'Ownership mismatch' }
-            $seen = switch ($vm.State.ToString()) { 'Running' {'configured'} 'Off' {'configured'} default {'other'} }
+            $seen = switch ($vm.State.ToString()) { 'Running' {'running'} 'Off' {'configured'} default {'other'} }
+            if ($vm.ProcessorCount -ne 1 -or $vm.MemoryStartup -ne 512MB -or $vm.AutomaticCheckpointsEnabled -or @(Get-VMNetworkAdapter -VM $vm).Count -or @(Get-VMHardDiskDrive -VM $vm).Count) { $seen = 'invalid' }
             if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
             if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Not off' }
             Remove-VM -VM $vm -Force
