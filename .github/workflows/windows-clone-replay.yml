@@ -1,0 +1,37 @@
+name: Windows clone evidence replay
+on:
+  push:
+    branches: [qualification/windows-clone-replay]
+    paths: ['.github/workflows/windows-clone-replay.yml']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 25688b115aa28a1cf01f7bd89b7450b533dc42c2
+          persist-credentials: false
+      - name: Inspect runtime and replay observations
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $PSVersionTable.PSVersion
+          if ($v.Major -ne 5 -or $v.Minor -ne 1) { throw 'Expected Windows PowerShell 5.1' }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $vmCmd = [bool](Get-Command Get-VM -ErrorAction SilentlyContinue)
+          Write-Output "Runtime OS=$([Environment]::OSVersion.Version) PS=$v Admin=$admin VMCommand=$vmCmd CPUs=$([Environment]::ProcessorCount)"
+          git rev-parse HEAD
+          go version
+          if ($LASTEXITCODE) { throw 'Go version unavailable' }
+          python -V
+          python -B tools/rdte/test_verify_clone_log.py
+          if ($LASTEXITCODE) { throw 'Replay failed' }
+          python -B -O tools/rdte/test_verify_clone_log.py
+          if ($LASTEXITCODE) { throw 'Optimized replay failed' }
+          if (git status --porcelain) { throw 'Workspace changed' }
+          if ($LASTEXITCODE) { throw 'Status failed' }
+          Write-Output 'Clean workspace verified'
