@@ -1,0 +1,71 @@
+name: Linux local IPC qualification
+on:
+  push:
+    branches: [qualification/linux-local-ipc-20261215-a]
+    paths: ['.github/workflows/linux-local-ipc.yml']
+permissions: {}
+jobs:
+  ipc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, optimized]
+    steps:
+      - name: Check local socket lifecycle
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -eu
+          flags=()
+          if [ "$MODE" = optimized ]; then flags=(-O); fi
+          timeout 75 python3 -I -B "${flags[@]}" - <<'PY'
+          import os, socket, subprocess, sys, tempfile
+          from pathlib import Path
+          child = """
+          import socket, sys
+          with socket.socket(socket.AF_UNIX) as listener:
+              listener.bind(sys.argv[1])
+              listener.listen()
+              listener.settimeout(4)
+              print('ready', flush=True)
+              with listener.accept()[0] as peer:
+                  peer.settimeout(4)
+                  if peer.recv(1) != b'A':
+                      raise SystemExit(2)
+                  peer.sendall(b'B')
+          """
+          for i in range(12):
+              with tempfile.TemporaryDirectory() as root:
+                  path = Path(root) / 'local.sock'
+                  with subprocess.Popen([sys.executable, '-I', '-B', *(['-O'] if sys.flags.optimize else []), '-c', child, str(path)], stdout=subprocess.PIPE) as p:
+                      try:
+                          if p.stdout.readline() != b'ready\n':
+                              raise RuntimeError('startup')
+                          with socket.socket(socket.AF_UNIX) as client:
+                              client.settimeout(4)
+                              client.connect(str(path))
+                              client.sendall(b'A')
+                              if client.recv(1) != b'B' or client.recv(1):
+                                  raise RuntimeError('exchange')
+                          if p.wait(timeout=4) != 0 or not path.is_socket():
+                              raise RuntimeError('exit or path')
+                          path.unlink()
+                          with socket.socket(socket.AF_UNIX) as after:
+                              try:
+                                  after.connect(str(path))
+                              except FileNotFoundError:
+                                  pass
+                              else:
+                                  raise RuntimeError('stale endpoint')
+                      finally:
+                          if p.poll() is None:
+                              p.kill()
+                              p.wait(timeout=4)
+                  if path.exists():
+                      raise RuntimeError('cleanup')
+              if os.path.exists(root):
+                  raise RuntimeError('directory')
+          print('12 local exchanges and retirements passed', sys.version_info[:3], sys.flags.optimize)
+          PY
