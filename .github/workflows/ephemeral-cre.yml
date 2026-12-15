@@ -1,0 +1,90 @@
+name: Ephemeral KVM and CRE observation
+on:
+  push:
+    branches: [qualification/ephemeral-cre-25107-a]
+    paths: ['.github/workflows/ephemeral-cre.yml']
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    concurrency:
+      group: foundry-native-truenas-heavyweight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: fb2ad86842d9bcda17415daeccbdd24221bbdd69
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SemperSupra/qemu-cre
+          ref: 5a6c85cad54d7a118aaee65e1a94622b21a50849
+          path: cre
+          persist-credentials: false
+      - name: Validate KVM and build public observer
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          cd cre
+          go test -count=1 ./pkg/qmpobs
+          go build -o "$RUNNER_TEMP/observer" ./cmd/creqmp
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Observe disposable installer and installed boot
+        run: |
+          set -euo pipefail
+          cd tools/rdte/vendor/truenas-kvm/scripts
+          test "$(git hash-object gha_kvm_truenas_rdte.sh)" = aee419c4a97829da4d2d7e833aa070d943b2f66e
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("gha_kvm_truenas_rdte.sh").read_text()
+          pid='QEMU_PID="$(sudo -n cat "$STATE_DIR/qemu.pid")"'
+          if s.count(pid)!=2 or s.count('-display none -monitor none')!=2:
+              raise SystemExit('unexpected source')
+          for phase in ('installer','installed'):
+              s=s.replace('-display none -monitor none',f'-qmp "unix:$STATE_DIR/{phase}.sock,server=on,wait=off" -display none -monitor stdio',1)
+          s=s.replace('-monitor stdio','-monitor none')
+          parts=s.split(pid)
+          out=parts[0]
+          for phase,part in zip(('installer','installed'),parts[1:]):
+              out+=pid+'\n'+f'''echo "$QEMU_PID" >> "$RUNNER_TEMP/owned-pids"
+          sudo -n "$RUNNER_TEMP/observer" -socket "$STATE_DIR/{phase}.sock" -timeout 15s > "$RUNNER_TEMP/{phase}.json"
+          echo "CRE observed {phase}" >&3
+          '''+part
+          Path('ephemeral.sh').write_text(out)
+          PY
+          bash -n ephemeral.sh
+          umask 077
+          exec 3>&1
+          rc=0
+          bash ephemeral.sh --target-version 25.10.7 --rung t2 --out "$RUNNER_TEMP/result.json" --state-dir "$RUNNER_TEMP/owned-vm" >"$RUNNER_TEMP/local-only.log" 2>&1 || rc=$?
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          for phase in ('installer','installed'):
+              x=json.loads((root/(phase+'.json')).read_text())
+              print(phase,'running',x.get('running') is True)
+              if x.get('running') is not True: raise SystemExit(1)
+          r=json.loads((root/'result.json').read_text())
+          ok=r.get('classification')=='SUPPORTED' and r.get('oracleSatisfied') is True and r.get('phase')=='installed-middleware'
+          print('installed middleware health',ok)
+          if not ok: raise SystemExit(1)
+          PY
+          exit "$rc"
+      - name: Check retirement and remove temporary evidence
+        if: always()
+        run: |
+          set -eu
+          sleep 2
+          rc=0
+          if test -f "$RUNNER_TEMP/owned-pids"; then
+            while read -r pid; do
+              if test -e "/proc/$pid"; then rc=1; fi
+            done < "$RUNNER_TEMP/owned-pids"
+          fi
+          test ! -e "$RUNNER_TEMP/owned-vm" || rc=1
+          rm -f "$RUNNER_TEMP"/{local-only.log,installer.json,installed.json,result.json,owned-pids,observer}
+          exit "$rc"
