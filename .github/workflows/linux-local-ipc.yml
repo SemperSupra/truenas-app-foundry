@@ -69,3 +69,78 @@ jobs:
                   raise RuntimeError('directory')
           print('12 local exchanges and retirements passed', sys.version_info[:3], sys.flags.optimize)
           PY
+
+      - name: Verify independent exit and acknowledgment outcomes
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -eu
+          flags=()
+          if [ "$MODE" = optimized ]; then flags=(-O); fi
+          timeout 60 python3 -I -B "${flags[@]}" - <<'PY'
+          import socket, subprocess, sys, tempfile, time
+          from pathlib import Path
+          worker = """
+          import socket, sys, time
+          path, mode = sys.argv[1:]
+          with socket.socket(socket.AF_UNIX) as listener:
+              listener.bind(path)
+              listener.listen()
+              listener.settimeout(4)
+              print('ready', flush=True)
+              with listener.accept()[0] as peer:
+                  peer.settimeout(4)
+                  if peer.recv(1) != b'Q':
+                      raise SystemExit(9)
+                  if mode != 'silent':
+                      peer.sendall(b'X' if mode == 'wrong' else b'K')
+                  if mode == 'stall':
+                      time.sleep(20)
+                  if mode == 'error':
+                      raise SystemExit(7)
+          """
+          cases = {'clean': (b'K', 0), 'silent': (b'', 0), 'wrong': (b'X', 0),
+                   'error': (b'K', 7), 'stall': (b'K', -9)}
+          for mode, expected in cases.items():
+              with tempfile.TemporaryDirectory() as root:
+                  path = Path(root) / 'worker.sock'
+                  cmd = [sys.executable, '-I', '-B', *(['-O'] if sys.flags.optimize else []),
+                         '-c', worker, str(path), mode]
+                  with subprocess.Popen(cmd, stdout=subprocess.PIPE) as p:
+                      try:
+                          if p.stdout.readline() != b'ready\n':
+                              raise RuntimeError('startup')
+                          with socket.socket(socket.AF_UNIX) as client:
+                              client.settimeout(4)
+                              client.connect(str(path))
+                              client.sendall(b'Q')
+                              reply = client.recv(1)
+                              try:
+                                  status = p.wait(timeout=1)
+                              except subprocess.TimeoutExpired:
+                                  p.kill()
+                                  status = p.wait(timeout=3)
+                          if (reply, status) != expected:
+                              raise RuntimeError(mode)
+                          graceful = reply == b'K' and status == 0
+                          if graceful != (mode == 'clean') or not path.is_socket():
+                              raise RuntimeError('retirement classification')
+                          with socket.socket(socket.AF_UNIX) as probe:
+                              probe.settimeout(2)
+                              try:
+                                  probe.connect(str(path))
+                              except ConnectionRefusedError:
+                                  pass
+                              else:
+                                  raise RuntimeError('unexpected active listener')
+                          path.unlink()
+                          if path.exists():
+                              raise RuntimeError('unlink')
+                      finally:
+                          if p.poll() is None:
+                              p.kill()
+                              p.wait(timeout=3)
+              if Path(root).exists():
+                  raise RuntimeError('directory')
+              print('verified', mode, 'ack', reply == b'K', 'exit', status, 'graceful', graceful)
+          PY
