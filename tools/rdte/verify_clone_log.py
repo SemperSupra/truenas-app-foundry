@@ -5,8 +5,8 @@ import sys
 
 
 def verify(lines):
-    pattern = r"^(?:clone [12] |cold preparation|serial present|UUID field|QMP UUID|guest UUID|allocated bytes|(?:serial|assigned|pool|cert|reported) distinct|VM directory absent|All three processes absent|pair evidence)"
-    records = [re.sub(r"^\S+Z ", "", line.rstrip()) for line in lines]
+    pattern = r"^(?:clone \S+\s|cold preparation|serial present|UUID field|QMP UUID|guest UUID|allocated bytes|(?:serial|assigned|pool|cert|reported) distinct|VM directory absent|All three processes absent|pair evidence)"
+    records = [re.sub(r"^\S+Z ", "", line.rstrip()).lstrip() for line in lines]
     records = [line for line in records if re.match(pattern, line)]
 
     def take(expression):
