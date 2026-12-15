@@ -1,7 +1,7 @@
 name: Disposable mirror clone qualification
 on:
   push:
-    branches: [qualification/clone-evidence-native-25107]
+    branches: [qualification/disposable-mirror-clones-25107]
     paths: ['.github/workflows/disposable-mirror-clones.yml']
 permissions:
   contents: read
