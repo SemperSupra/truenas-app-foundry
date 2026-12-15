@@ -1,0 +1,151 @@
+name: Disposable mirror clone qualification
+on:
+  push:
+    branches: [qualification/disposable-mirror-clones-25107]
+    paths: ['.github/workflows/disposable-mirror-clones.yml']
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    concurrency:
+      group: foundry-native-truenas-heavyweight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: fb2ad86842d9bcda17415daeccbdd24221bbdd69
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SemperSupra/qemu-cre
+          ref: 5a6c85cad54d7a118aaee65e1a94622b21a50849
+          path: cre
+          persist-credentials: false
+      - name: Validate KVM and build public observer
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          cd cre
+          go test -count=1 ./pkg/qmpobs
+          go build -o "$RUNNER_TEMP/observer" ./cmd/creqmp
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+      - name: Reuse one installation across two disposable mirror pairs
+        run: |
+          set -euo pipefail
+          cd tools/rdte/vendor/truenas-kvm/scripts
+          test "$(git hash-object gha_kvm_truenas_rdte.sh)" = aee419c4a97829da4d2d7e833aa070d943b2f66e
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path('gha_kvm_truenas_rdte.sh').read_text()
+          start=src.index('DATA_DRIVE_ARGS=()')
+          end=src.index('if [[ "$RUNG" == "t3" ]]; then',src.index('POOL_OK="$(python3'))
+          prefix=src[:start]
+          body=src[start:end]
+          pid='QEMU_PID="$(sudo -n cat "$STATE_DIR/qemu.pid")"'
+          assert prefix.count(pid)==body.count(pid)==1
+          prefix=prefix.replace(pid,pid+'\nINSTALL_PID=$QEMU_PID\necho "$QEMU_PID" >> "$RUNNER_TEMP/pids"')
+          body=body.replace('-display none -monitor none','-uuid "$instance" -smbios "type=1,serial=$instance" -qmp "unix:$STATE_DIR/cre.sock,server=on,wait=off" -display none -monitor none')
+          body=body.replace(pid,pid+'''
+          echo "$QEMU_PID" >> "$RUNNER_TEMP/pids"
+          sudo -n "$RUNNER_TEMP/observer" -socket "$STATE_DIR/cre.sock" -timeout 15s > "$STATE_DIR/cre.json"
+          python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("running") is True else 1)' "$STATE_DIR/cre.json"
+          echo "clone $slot CRE running" >&3
+          ''')
+          body=body.replace('POOL_OUT="$STATE_DIR/data-pool.json"', '''
+          echo "clone $slot middleware ready in $((SECONDS-begin)) seconds" >&3
+          echo "$((SECONDS-begin))" > "$STATE_DIR/warm"
+          POOL_OUT="$STATE_DIR/data-pool.json"''')
+          setup="""
+          test ! -e "/proc/$INSTALL_PID"
+          echo "cold preparation seconds $SECONDS" >&3
+          mv "$STATE_DIR/boot.qcow2" "$STATE_DIR/base.qcow2"
+          chmod 400 "$STATE_DIR/base.qcow2"
+          sha256sum "$STATE_DIR/base.qcow2" > "$STATE_DIR/base.sha256"
+          for slot in 1 2; do
+            begin=$SECONDS
+            instance=$(cat /proc/sys/kernel/random/uuid)
+            NIC_MAC="52:54:00:54:4e:3$slot"
+            DATA_SERIAL_PREFIX="RDTE_${slot}_"
+            qemu-img create -q -f qcow2 -F qcow2 -b "$STATE_DIR/base.qcow2" "$STATE_DIR/boot.qcow2"
+          """
+          finish="""
+          echo "clone $slot verified mirror" >&3
+          sudo -n python3 - "$STATE_DIR" "$slot" "$instance" "$HTTPS_PORT" <<'PYMETRIC' >&3
+          import sys,json,ssl,hashlib,socket
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          info=json.loads((d/'middleware-health.json').read_text())['system_info']
+          pool=json.loads((d/'data-pool.json').read_text())['pool']
+          cert=ssl.get_server_certificate(('127.0.0.1',int(sys.argv[4])),timeout=10)
+          identity=str(info.get('system_serial') or '')
+          print('serial present',bool(identity),'serial matches',identity.lower()==sys.argv[3].lower())
+          print('UUID field present',bool(info.get('uuid') or info.get('system_uuid')))
+          with socket.socket(socket.AF_UNIX) as q:
+              q.settimeout(5)
+              q.connect(str(d/'cre.sock'))
+              with q.makefile('rb') as fp:
+                  if 'QMP' not in json.loads(fp.readline(65536)): raise SystemExit(1)
+                  for op in ('qmp_capabilities','query-uuid'):
+                      q.sendall((json.dumps(dict(execute=op,id=op))+chr(10)).encode())
+                      for _ in range(16):
+                          msg=json.loads(fp.readline(65536))
+                          if msg.get('id')==op and 'return' in msg: break
+                      else: raise SystemExit(1)
+                  if msg['return']['UUID'].lower()!=sys.argv[3].lower(): raise SystemExit(1)
+                  print('QMP UUID matched')
+          record=dict(serial=identity,uuid=str(info.get('system_product') or ''),guest=str(info.get('system_manufacturer') or ''),reported=str(info.get('uuid') or info.get('system_uuid') or ''),pool=str(pool.get('guid') or ''),cert=hashlib.sha256(cert.encode()).hexdigest(),assigned=sys.argv[3])
+          print('guest UUID matches assigned',record['reported'].lower()==sys.argv[3].lower())
+          if sys.argv[2]=='2':
+              prev=json.loads((d/'first.json').read_text())
+              for k in ('assigned','serial','reported','pool','cert'):
+                  print(k,'distinct',bool(record[k] and prev[k] and record[k]!=prev[k]))
+              if not record['pool'] or not prev['pool'] or record['pool']==prev['pool']:
+                  raise SystemExit('missing or duplicate pool GUID')
+          else:
+              (d/'first.json').write_text(json.dumps(record))
+          PYMETRIC
+          sudo -n kill -TERM "$QEMU_PID"
+          for n in $(seq 1 60); do
+            test -e "/proc/$QEMU_PID" || break
+            sleep 0.25
+          done
+          test ! -e "/proc/$QEMU_PID"
+          QEMU_PID=""
+          sha256sum -c "$STATE_DIR/base.sha256" >/dev/null
+          echo "clone $slot base unchanged, elapsed $((SECONDS-begin)) seconds" >&3
+          du -B1 "$STATE_DIR"/{boot,data0,data1}.qcow2 | awk '{sum+=$1} END {print "allocated bytes",sum}' >&3
+          rm -f "$STATE_DIR"/{boot,data0,data1}.qcow2 "$STATE_DIR"/{qemu.pid,cre.sock,serial.log,data-pool.json,middleware-health.json}
+          done
+          """
+          Path('clones.sh').write_text(prefix+setup+body+finish)
+          PY
+          bash -n clones.sh
+          umask 077
+          exec 3>&1
+          rc=0
+          bash clones.sh --target-version 25.10.7 --rung t3 --out "$RUNNER_TEMP/result.json" --state-dir "$RUNNER_TEMP/owned-vm" >"$RUNNER_TEMP/private.log" 2>&1 || rc=$?
+          if [ "$rc" != 0 ]; then
+            python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'result.json'
+          if p.exists():
+              stage=json.loads(p.read_text()).get('phase')
+              if stage in ('installed-middleware','data-pool','installer-install','installed-boot','boot','installer-rpc'):
+                  print('failed stage',stage)
+          PY
+          fi
+          exit "$rc"
+      - name: Verify retirement
+        if: always()
+        run: |
+          set -eu
+          sleep 2
+          test ! -e "$RUNNER_TEMP/owned-vm"
+          echo "VM directory absent"
+          test "$(wc -l < "$RUNNER_TEMP/pids")"  = 3
+          while read -r pid; do test ! -e "/proc/$pid"; done < "$RUNNER_TEMP/pids"
+          echo "All three processes absent"
+          rm -f "$RUNNER_TEMP"/{result.json,pids,private.log,observer}
