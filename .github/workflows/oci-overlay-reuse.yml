@@ -1,0 +1,35 @@
+name: Disposable OCI overlay qualification
+on:
+  push:
+    branches: [qualification/oci-overlay-reuse-20261215]
+    paths: ['.github/workflows/oci-overlay-reuse.yml', 'tools/rdte/oci_overlay_reuse.py']
+permissions:
+  contents: read
+concurrency:
+  group: disposable-oci-overlay
+  cancel-in-progress: false
+jobs:
+  reuse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SemperSupra/qemu-cre
+          ref: 5a6c85cad54d7a118aaee65e1a94622b21a50849
+          path: cre
+          persist-credentials: false
+      - name: Build public observer
+        run: |
+          test -c /dev/kvm
+          cd cre
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/observer" ./cmd/creqmp
+      - name: Install local OCI and KVM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends umoci qemu-utils qemu-system-x86
+      - name: Round trip, isolate and retire
+        run: sudo timeout 150 python3 -I -B tools/rdte/oci_overlay_reuse.py "$RUNNER_TEMP/observer"
