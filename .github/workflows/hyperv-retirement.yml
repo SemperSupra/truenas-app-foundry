@@ -1,0 +1,144 @@
+name: Offline Hyper-V retirement trials
+on:
+  push:
+    branches: [qualification/windows-clone-replay]
+    paths: ['.github/workflows/hyperv-retirement.yml']
+permissions: {}
+jobs:
+  trials:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Interrupt at directory
+        id: directory
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-directory"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ((Test-Path -LiteralPath $root) -or (Get-VM | Where-Object Name -eq $name)) { throw 'Occupied' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "TRIAL_OWNER=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "REACHED=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output 'Injecting directory exit 42'
+          exit 42
+      - name: Reconcile directory
+        if: always() && steps.directory.outcome != 'skipped'
+        shell: powershell
+        env:
+          RESULT: ${{ steps.directory.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-directory"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ($env:TRIAL_OWNER -ne $name) { throw 'Ownership unavailable' }
+          $items = @(Get-VM | Where-Object Name -eq $name)
+          if ($items.Count -gt 1) { throw 'Ambiguous VM' }
+          $seen = 'directory'
+          if ($items.Count -eq 1) {
+            $vm = $items[0]
+            if ($vm.Id.ToString() -ne $env:TRIAL_ID -or (!$vm.Path.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and $vm.Path -ne $root)) { throw 'Ownership mismatch' }
+            $seen = switch ($vm.State.ToString()) { 'Running' {'running'} 'Off' {'registered'} default {'other'} }
+            if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+            if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Not off' }
+            Remove-VM -VM $vm -Force
+          }
+          if (Get-VM | Where-Object { $_.Name -eq $name -or $_.Id.ToString() -eq $env:TRIAL_ID }) { throw 'Registration remains' }
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force -Recurse }
+          if (Test-Path -LiteralPath $root) { throw 'Directory remains' }
+          if ($env:RESULT -ne 'failure' -or $env:REACHED -ne $name -or $seen -ne 'directory') { throw 'Unexpected trial outcome' }
+          Write-Output 'Verified directory interruption and retirement'
+      - name: Interrupt at registered
+        id: registered
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-registered"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ((Test-Path -LiteralPath $root) -or (Get-VM | Where-Object Name -eq $name)) { throw 'Occupied' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "TRIAL_OWNER=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $vm = New-VM -Name $name -Path $root -Generation 2 -NoVHD -MemoryStartupBytes 512MB
+          "TRIAL_ID=$($vm.Id)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Unexpected initial state' }
+          "REACHED=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output 'Injecting registered exit 42'
+          exit 42
+      - name: Reconcile registered
+        if: always() && steps.registered.outcome != 'skipped'
+        shell: powershell
+        env:
+          RESULT: ${{ steps.registered.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-registered"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ($env:TRIAL_OWNER -ne $name) { throw 'Ownership unavailable' }
+          $items = @(Get-VM | Where-Object Name -eq $name)
+          if ($items.Count -gt 1) { throw 'Ambiguous VM' }
+          $seen = 'directory'
+          if ($items.Count -eq 1) {
+            $vm = $items[0]
+            if ($vm.Id.ToString() -ne $env:TRIAL_ID -or (!$vm.Path.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and $vm.Path -ne $root)) { throw 'Ownership mismatch' }
+            $seen = switch ($vm.State.ToString()) { 'Running' {'running'} 'Off' {'registered'} default {'other'} }
+            if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+            if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Not off' }
+            Remove-VM -VM $vm -Force
+          }
+          if (Get-VM | Where-Object { $_.Name -eq $name -or $_.Id.ToString() -eq $env:TRIAL_ID }) { throw 'Registration remains' }
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force -Recurse }
+          if (Test-Path -LiteralPath $root) { throw 'Directory remains' }
+          if ($env:RESULT -ne 'failure' -or $env:REACHED -ne $name -or $seen -ne 'registered') { throw 'Unexpected trial outcome' }
+          Write-Output 'Verified registered interruption and retirement'
+      - name: Interrupt at running
+        id: running
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-running"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ((Test-Path -LiteralPath $root) -or (Get-VM | Where-Object Name -eq $name)) { throw 'Occupied' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "TRIAL_OWNER=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $vm = New-VM -Name $name -Path $root -Generation 2 -NoVHD -MemoryStartupBytes 512MB
+          "TRIAL_ID=$($vm.Id)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Unexpected initial state' }
+          Set-VM -VM $vm -ProcessorCount 1 -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing
+          Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
+          $v = Get-VM -Id $vm.Id
+          if ($v.ProcessorCount -ne 1 -or $v.MemoryStartup -ne 512MB -or @(Get-VMNetworkAdapter -VM $v).Count -or @(Get-VMHardDiskDrive -VM $v).Count) { throw 'Isolation check failed' }
+          Start-VM -VM $v
+          Start-Sleep -Seconds 3
+          if ((Get-VM -Id $v.Id).State -ne 'Running') { throw 'Not running' }
+          "REACHED=$name" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output 'Injecting running exit 42'
+          exit 42
+      - name: Reconcile running
+        if: always() && steps.running.outcome != 'skipped'
+        shell: powershell
+        env:
+          RESULT: ${{ steps.running.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "trial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-running"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ($env:TRIAL_OWNER -ne $name) { throw 'Ownership unavailable' }
+          $items = @(Get-VM | Where-Object Name -eq $name)
+          if ($items.Count -gt 1) { throw 'Ambiguous VM' }
+          $seen = 'directory'
+          if ($items.Count -eq 1) {
+            $vm = $items[0]
+            if ($vm.Id.ToString() -ne $env:TRIAL_ID -or (!$vm.Path.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and $vm.Path -ne $root)) { throw 'Ownership mismatch' }
+            $seen = switch ($vm.State.ToString()) { 'Running' {'running'} 'Off' {'registered'} default {'other'} }
+            if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+            if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Not off' }
+            Remove-VM -VM $vm -Force
+          }
+          if (Get-VM | Where-Object { $_.Name -eq $name -or $_.Id.ToString() -eq $env:TRIAL_ID }) { throw 'Registration remains' }
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force -Recurse }
+          if (Test-Path -LiteralPath $root) { throw 'Directory remains' }
+          if ($env:RESULT -ne 'failure' -or $env:REACHED -ne $name -or $seen -ne 'running') { throw 'Unexpected trial outcome' }
+          Write-Output 'Verified running interruption and retirement'
