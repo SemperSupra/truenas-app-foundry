@@ -1,0 +1,53 @@
+name: Disposable Hyper-V firmware lifecycle
+on:
+  push:
+    branches: [qualification/windows-clone-replay]
+    paths: ['.github/workflows/hyperv-firmware.yml']
+permissions: {}
+jobs:
+  firmware:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Exercise one offline diskless VM
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "fw-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ((Test-Path -LiteralPath $root) -or (Get-VM | Where-Object Name -eq $name)) { throw 'Preexisting resource' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "OWNED_FW=$name" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $vm = New-VM -Name $name -Path $root -Generation 2 -NoVHD -MemoryStartupBytes 512MB
+          Write-Output 'Created diskless VM'
+          Set-VM -VM $vm -ProcessorCount 1 -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing
+          Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
+          $v = Get-VM -Id $vm.Id
+          if ($v.ProcessorCount -ne 1 -or $v.MemoryStartup -ne 512MB -or @(Get-VMNetworkAdapter -VM $v).Count -or @(Get-VMHardDiskDrive -VM $v).Count) { throw 'Isolation check failed' }
+          Write-Output 'Verified offline 1 CPU 512 MiB no disks'
+          Start-VM -VM $v
+          Start-Sleep -Seconds 3
+          $running = Get-VM -Id $vm.Id
+          if ($running.State -ne 'Running') { throw 'Running state absent' }
+          Write-Output 'Verified running'
+          Stop-VM -VM $running -TurnOff -Force
+          if ((Get-VM -Id $vm.Id).State -ne 'Off') { throw 'Off state absent' }
+          Write-Output 'Verified off'
+      - name: Retire and verify
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "fw-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ($env:OWNED_FW -ne $name) { throw 'No ownership mark' }
+          $vm = Get-VM | Where-Object Name -eq $name
+          if ($vm) {
+            if (!$vm.Path.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and $vm.Path -ne $root) { throw 'Unexpected path' }
+            if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+            Remove-VM -VM $vm -Force
+          }
+          if (Get-VM | Where-Object Name -eq $name) { throw 'Registration remains' }
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force -Recurse }
+          if (Test-Path -LiteralPath $root) { throw 'Directory remains' }
+          Write-Output 'Verified registration and directory absent'
