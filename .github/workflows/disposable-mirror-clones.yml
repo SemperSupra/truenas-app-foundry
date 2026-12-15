@@ -74,6 +74,21 @@ jobs:
           finish="""
           echo "clone $slot verified mirror" >&3
           sudo -n python3 - "$STATE_DIR" "$slot" "$instance" "$HTTPS_PORT" <<'PYMETRIC' >&3
+          def check_pair(first, second):
+              for item in (first, second):
+                  if not isinstance(item.get("assigned"), str) or not isinstance(item.get("serial"), str) or item["serial"].lower() != item["assigned"].lower():
+                      raise ValueError("serial_mismatch")
+                  if item.get("reported") and item["reported"].lower() != item["assigned"].lower():
+                      raise ValueError("uuid_mismatch")
+              for field in ("assigned", "serial", "pool", "cert"):
+                  values = [item.get(field) for item in (first, second)]
+                  if not all(isinstance(v, str) and v.strip() for v in values):
+                      raise ValueError("missing_" + field)
+                  if values[0].lower() == values[1].lower():
+                      raise ValueError("duplicate_" + field)
+              return {"pair_verified": True,
+                      "guest_uuid_verified": all(bool(x.get("reported")) for x in (first, second)),
+                      "export_authorized": False}
           import sys,json,ssl,hashlib,socket
           from pathlib import Path
           d=Path(sys.argv[1])
@@ -102,8 +117,7 @@ jobs:
               prev=json.loads((d/'first.json').read_text())
               for k in ('assigned','serial','reported','pool','cert'):
                   print(k,'distinct',bool(record[k] and prev[k] and record[k]!=prev[k]))
-              if not record['pool'] or not prev['pool'] or record['pool']==prev['pool']:
-                  raise SystemExit('missing or duplicate pool GUID')
+              print('pair evidence', check_pair(prev, record))
           else:
               (d/'first.json').write_text(json.dumps(record))
           PYMETRIC
