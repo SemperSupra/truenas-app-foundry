@@ -5,7 +5,7 @@ import sys
 
 
 def verify(lines):
-    pattern = r"^(?:clone \S+\s|cold preparation|serial present|UUID field|QMP UUID|guest UUID|allocated bytes|(?:serial|assigned|pool|cert|reported) distinct|VM directory absent|All three processes absent|pair evidence)"
+    pattern = r"^(?:failed stage|clone \S+\s|cold preparation|serial present|UUID field|QMP UUID|guest UUID|allocated bytes|(?:serial|assigned|pool|cert|reported) distinct|VM directory absent|All three processes absent|pair evidence)"
     records = [re.sub(r"^\S+Z ", "", line.strip()).lstrip() for line in lines]
     # Normalize spacing for detection only. Keep the original payload for take().
     records = [line for line in records if re.match(pattern, " ".join(line.split()))]
