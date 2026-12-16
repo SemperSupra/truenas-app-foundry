@@ -41,6 +41,16 @@ class CloneLogTests(unittest.TestCase):
             self.assertFalse(result["guest_uuid_verified"])
             self.assertFalse(result["export_authorized"])
 
+    def test_observation_spacing(self):
+        stamp = "  2026-12-16T00:00:00Z "
+        self.assertEqual(verify([stamp + line for line in OBS]), verify(OBS))
+        for extra in (stamp + "cert distinct False", "cert  distinct False",
+                      "pool\tdistinct False", "VM  directory absent"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                verify(OBS + [extra])
+        with self.assertRaises(ValueError):
+            verify([line.replace("cert distinct", "cert  distinct") for line in OBS])
+
     def test_missing_or_duplicate(self):
         for i in range(len(OBS)):
             for count in (0, 2):
