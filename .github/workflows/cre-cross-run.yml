@@ -1,7 +1,7 @@
 name: CRE cross-run qualification
 on:
   push:
-    branches: [qualification/cre-cross-run-20261215]
+    branches: [qualification/observer-replay-1216a]
     paths: ['.github/workflows/cre-cross-run.yml']
 permissions:
   contents: read
