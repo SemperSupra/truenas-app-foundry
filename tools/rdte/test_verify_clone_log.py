@@ -34,6 +34,32 @@ All three processes absent""".splitlines()
 
 
 class CloneLogTests(unittest.TestCase):
+    def test_failed_stage_before_retirement(self):
+        for stage in ("installed-middleware", "data-pool", "installer-install",
+                      "installed-boot", "boot", "installer-rpc"):
+            with self.subTest(stage=stage), self.assertRaises(ValueError):
+                verify(OBS[:-2] + ["2026-12-16T00:00:00Z failed stage " + stage] + OBS[-2:])
+
+    def test_uuid_coverage(self):
+        for first, second in ((False, False), (False, True), (True, False), (True, True)):
+            lines = OBS.copy()
+            flags = iter((first, second))
+            complete = first and second
+            for i, line in enumerate(lines):
+                if line.startswith("UUID field present"):
+                    present = next(flags)
+                    lines[i] = f"UUID field present {present}"
+                    lines[i + 2] = f"guest UUID matches assigned {present}"
+                elif line.startswith("reported distinct"):
+                    lines[i] = f"reported distinct {complete}"
+                elif line.startswith("pair evidence"):
+                    lines[i] = line.replace("'guest_uuid_verified': False",
+                                            f"'guest_uuid_verified': {complete}")
+            with self.subTest(first=first, second=second):
+                result = verify(lines)
+                self.assertEqual(result["guest_uuid_verified"], complete)
+                self.assertFalse(result["export_authorized"])
+
     def test_replay(self):
         for prefix in ("", "2026-12-15T21:00:00.0000000Z "):
             result = verify([prefix + line for line in OBS])
