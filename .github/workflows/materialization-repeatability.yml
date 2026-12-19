@@ -1,0 +1,80 @@
+name: Public materialization repeatability
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/materialization-repeatability.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: materialization-repeatability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest -v tools/test_validate_truenas_materialization_export.py
+
+  materialize:
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [a, b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Record runner and tool versions
+        run: |
+          set -euo pipefail
+          docker version
+          docker compose version
+          python3 --version
+          git --version
+      - name: Render pinned public controls
+        run: python3 tools/validate_truenas_materialization.py --evidence evidence.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: materialization-${{ matrix.replica }}
+          path: evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    needs: [contracts, materialize]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: materialization-a
+          path: a
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: materialization-b
+          path: b
+      - name: Compare independent evidence
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          a = json.loads(Path("a/evidence.json").read_text())
+          b = json.loads(Path("b/evidence.json").read_text())
+          if a.get("result") != "PASS" or b.get("result") != "PASS":
+              raise SystemExit("Both replicas must pass")
+          if not a.get("controls") or a != b:
+              raise SystemExit("Independent evidence differs or controls are empty")
+          payload = json.dumps(a, sort_keys=True, separators=(",", ":")).encode()
+          print("Matching evidence SHA-256:", hashlib.sha256(payload).hexdigest())
+          PY
