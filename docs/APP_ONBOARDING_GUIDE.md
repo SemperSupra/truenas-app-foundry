@@ -13,7 +13,7 @@ Foundry lifecycle.
 | **Private RDT&E** | `truenas-app-foundry-private` (and private app repos) | Self-hosted (`pandora` / private GARM runners) & local Buildx | Frothy development, private configs, personal-only apps, sanitization. **Zero free-tier hosted minutes.** |
 | **Ephemeral Public Workcell** | Temporary public repo created by `agent-dispatch` | Free public `ubuntu-*` runners | Isolated actor RDT&E with authority commensurate to responsibility; produces candidate patches & receipts, deleted after reconciliation. |
 | **Public Foundry** | `SemperSupra/truenas-app-foundry` | Free public `ubuntu-*` runners | Sanitized, reusable public apps (`garm-controller-app`, `wow-sidecar-app`), GHCR release builds, Renovate digest-pinned bumps. |
-| **TrueNAS Host** | `sf-<app-name>` custom apps | `midclt` / `docker --context truenas` | Deployed runtime with explicit CPU/RAM limits, `org.sempersupra.foundry.*` labels, and non-hidden persistent paths under `/mnt/Apps/sf-<app-name>/`. |
+| **TrueNAS Host** | `sf-app-*` / `sf-lxc-*` / `sf-vm-*` / `sf-cre-*` | `midclt` / `docker --context truenas` | Deployed runtime with explicit CPU/RAM limits, `org.sempersupra.foundry.*` labels, and non-hidden persistent paths under `/mnt/Apps/sf-app-<name>/` (or `sf-lxc-<name>/`, `sf-cre-<name>/`). |
 
 ---
 
@@ -35,9 +35,12 @@ Every foundry-managed app **must** meet these requirements before lowering:
      org.sempersupra.foundry.source: "<org>/<repo>"
    ```
    In `ix_lib` Jinja templates, use `{% do container.labels.add_label(key, value) %}`.
-4. **Use Non-Hidden Persistent Paths:**
-   - App name on TrueNAS: **`sf-<app-name>`** (do not rename stateful apps without backing up ZFS datasets first).
-   - Host data paths: **`/mnt/Apps/sf-<app-name>/data`** (or `/tls`, etc.) — **no dot/hidden directories**.
+4. **Use Standardized Names & Non-Hidden Persistent Paths:**
+   - **App (`foundry-custom`):** **`sf-app-<name>`** → host path **`/mnt/Apps/sf-app-<name>/data`** *(or `/tls`, `/config`)*
+   - **System Container (Incus/LXC):** **`sf-lxc-<name>`** → host path **`/mnt/Apps/sf-lxc-<name>/`**
+   - **VM (`vm.*` / `virt.*`):** **`sf-vm-<name>`** *(templates: `sf-vm-tpl-<os>-<ver>`, ephemeral JIT: `sf-vm-jit-<pool>-<id>`)*
+   - **QEMU CRE VM:** **`sf-cre-<name>`** → host path **`/mnt/Apps/sf-cre-<name>/`** *(disposable OCI-wrapped QEMU VMs)*
+   - **No dot/hidden directories** for persistent data; do not rename stateful apps without backing up ZFS datasets first.
 5. **Pin Images by Digest (`@sha256:...`):**
    - Never leave `pull_policy: never` or local dev tags (`*-local:*`) in production compose files.
    - Add a preflight hook (`deploy/truenas/lower-check.py`) returning a JSON receipt (`0` = ready, `2` = blocked; never print secret values).
