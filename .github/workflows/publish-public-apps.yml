@@ -1,0 +1,93 @@
+name: Publish Public TrueNAS App Images
+
+on:
+  push:
+    tags:
+      - "garm-v*"
+      - "wow-sidecar-v*"
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: Public app image name under ghcr.io/<owner>/<app_name>
+        required: true
+        type: choice
+        options:
+          - garm-appliance
+          - wow-sidecar
+      context:
+        description: Docker build context path
+        required: true
+        type: string
+        default: .
+      dockerfile:
+        description: Path to Dockerfile
+        required: true
+        type: string
+        default: Dockerfile
+      tag:
+        description: Release tag to publish alongside SHA tag
+        required: false
+        type: string
+        default: latest
+      push:
+        description: Push image to GHCR
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  dispatch-resolve:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      app_name: ${{ steps.map.outputs.app_name }}
+      context: ${{ steps.map.outputs.context }}
+      dockerfile: ${{ steps.map.outputs.dockerfile }}
+      tag: ${{ steps.map.outputs.tag }}
+    steps:
+      - id: map
+        run: |
+          TAG="${{ github.ref_name }}"
+          case "$TAG" in
+            garm-v*)
+              echo "app_name=garm-appliance" >> "$GITHUB_OUTPUT"
+              echo "context=images/garm-appliance" >> "$GITHUB_OUTPUT"
+              echo "dockerfile=images/garm-appliance/Dockerfile" >> "$GITHUB_OUTPUT"
+              echo "tag=${TAG#garm-}" >> "$GITHUB_OUTPUT"
+              ;;
+            wow-sidecar-v*)
+              echo "app_name=wow-sidecar" >> "$GITHUB_OUTPUT"
+              echo "context=candidates/wow-sidecar-app" >> "$GITHUB_OUTPUT"
+              echo "dockerfile=candidates/wow-sidecar-app/Dockerfile" >> "$GITHUB_OUTPUT"
+              echo "tag=${TAG#wow-sidecar-}" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported release tag: $TAG" >&2
+              exit 1
+              ;;
+          esac
+
+  publish-from-tag:
+    if: github.event_name == 'push'
+    needs: dispatch-resolve
+    uses: ./.github/workflows/build-and-publish-app-image.yml
+    with:
+      app_name: ${{ needs.dispatch-resolve.outputs.app_name }}
+      context: ${{ needs.dispatch-resolve.outputs.context }}
+      dockerfile: ${{ needs.dispatch-resolve.outputs.dockerfile }}
+      tag: ${{ needs.dispatch-resolve.outputs.tag }}
+      push: true
+
+  publish-manual:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build-and-publish-app-image.yml
+    with:
+      app_name: ${{ inputs.app_name }}
+      context: ${{ inputs.context }}
+      dockerfile: ${{ inputs.dockerfile }}
+      tag: ${{ inputs.tag }}
+      push: ${{ inputs.push }}
