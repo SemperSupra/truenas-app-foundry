@@ -37,7 +37,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   dispatch-resolve:
@@ -50,8 +49,9 @@ jobs:
       tag: ${{ steps.map.outputs.tag }}
     steps:
       - id: map
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
           case "$TAG" in
             garm-v*)
               echo "app_name=garm-appliance" >> "$GITHUB_OUTPUT"
@@ -74,6 +74,9 @@ jobs:
   publish-from-tag:
     if: github.event_name == 'push'
     needs: dispatch-resolve
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-and-publish-app-image.yml
     with:
       app_name: ${{ needs.dispatch-resolve.outputs.app_name }}
@@ -84,6 +87,9 @@ jobs:
 
   publish-manual:
     if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-and-publish-app-image.yml
     with:
       app_name: ${{ inputs.app_name }}
