@@ -88,4 +88,54 @@ Every foundry-managed app **must** meet these requirements before lowering:
 - **Verify zero uncapped containers on TrueNAS** after any deploy/update.
 - **Periodic maintenance:** run `docker builder prune --filter until=168h -f` on TrueNAS/WSL2 and compact WSL2 `ext4.vhdx` when free disk tightens.
 - **Consolidate BuildKit:** keep a single capped `truenas-builder0` (`4g / 4c`) rather than leaving duplicate daemons running.
-- **Stateful upgrades:** back up `/mnt/Apps/sf-<app-name>/data` (or take a ZFS snapshot) before re-lowering or migrating any stateful app.
+- **Stateful upgrades:** back up `/mnt/Apps/sf-app-<name>/data` (or take a ZFS snapshot) before re-lowering or migrating any stateful app.
+
+---
+
+## 5. `pandora` Podman Quadlet Target & "Build Where It Runs"
+Treat `pandora` as an additional target (`org.sempersupra.foundry.target=quadlet`)
+inside this same Foundry lifecycle — do **not** create a separate repo.
+
+- **Auto-updates:** set `AutoUpdate=registry` in `/etc/containers/systemd/*.container`
+  so `podman-auto-update.timer` updates registry-backed Quadlets automatically.
+- **Resource caps:** set `MemoryMax=` and `CPUQuota=` under `[Service]` (Podman 4.9
+  rejects them under `[Container]`).
+- **Build where it runs:**
+  - **Small native `linux/arm64` images (for `pandora`):** build with
+    `/opt/foundry-runner/build-pandora-image.sh` (capped at `--memory=3g --cpus=1.5`).
+  - **All `linux/amd64` and heavy/ML/GPU images (for TrueNAS):** build on
+    `truenas-builder0` (`4g / 4c`) via `Publish-PrivateAppImage.ps1`.
+- **Single consolidated runner (`pandora-runner-foundry-01`):**
+  - Runs as a hardened Podman Quadlet (`ghcr.io/sempersupra/foundry-runner:v2.338.2`,
+    `User=1001:1001`, `DropCapability=ALL`, `NoNewPrivileges=true`, `AutoUpdate=registry`).
+  - **Workspace mode:** single boolean flag — **`FOUNDRY_PERSISTENT=false`** *(default,
+    ephemeral: auto-wipes `_work` after every job)* or **`FOUNDRY_PERSISTENT=true`**
+    *(opt-in: copies `$GITHUB_WORKSPACE` to `/var/lib/foundry-runner/persistent/<run-id>-<job>`)*.
+
+---
+
+## 6. Worked Example: Lowering a Stateless `sf-app-*` via `midclt`
+```bash
+sudo midclt call -j app.create '{
+  "custom_app": true,
+  "app_name": "sf-app-example",
+  "custom_compose_config": {
+    "services": {
+      "example": {
+        "image": "ghcr.io/<owner>/<app>@sha256:<digest>",
+        "restart": "unless-stopped",
+        "deploy": { "resources": { "limits": { "cpus": "1.0", "memory": "512M" } } },
+        "labels": {
+          "org.sempersupra.foundry.managed": "true",
+          "org.sempersupra.foundry.visibility": "private",
+          "org.sempersupra.foundry.target": "app",
+          "org.sempersupra.foundry.source": "<org>/<repo>"
+        },
+        "volumes": [
+          { "type": "bind", "source": "/mnt/Apps/sf-app-example/config", "target": "/config", "read_only": true }
+        ]
+      }
+    }
+  }
+}'
+```
