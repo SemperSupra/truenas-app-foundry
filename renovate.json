@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "automerge": false,
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)compose(\\.[^/]+)?\\.ya?ml$/",
+      "/(^|/)docker-compose(\\.[^/]+)?\\.ya?ml$/"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)ix_values\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "repository:\\s*(?<depName>ghcr\\.io/[^@\\s]+)(?:@sha256)?\\s*\\n\\s*tag:\\s*(?<currentValue>[^\\s#]+)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group public GHCR app digest bumps cleanly without blind automerge",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackagePrefixes": [
+        "ghcr.io/"
+      ],
+      "automerge": false,
+      "labels": [
+        "dependencies",
+        "truenas-app-image"
+      ]
+    }
+  ]
+}
