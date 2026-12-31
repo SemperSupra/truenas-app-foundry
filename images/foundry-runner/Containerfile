@@ -4,16 +4,22 @@ FROM ghcr.io/actions/actions-runner:2.338.2
 ARG GITLEAKS_VER=8.30.1
 # renovate: datasource=golang-version depName=go
 ARG GO_VER=1.24.13
+# renovate: datasource=npm depName=renovate
+ARG RENOVATE_VER=39.264.0
 ARG TARGETARCH=arm64
 
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends jq ca-certificates curl git && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends jq ca-certificates curl git xz-utils && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_${TARGETARCH}.tar.gz" | tar -xz -C /usr/local/bin gitleaks \
  && GH_VER=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | jq -r ".tag_name | ltrimstr(\"v\")") \
  && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VER}/gh_${GH_VER}_linux_${TARGETARCH}.tar.gz" | tar -xz -C /tmp \
  && install -m 0755 "/tmp/gh_${GH_VER}_linux_${TARGETARCH}/bin/gh" /usr/local/bin/gh \
  && rm -rf "/tmp/gh_${GH_VER}_linux_${TARGETARCH}" \
  && curl -fsSL "https://go.dev/dl/go${GO_VER}.linux-${TARGETARCH}.tar.gz" | tar -xz -C /usr/local \
- && ln -s /usr/local/go/bin/go /usr/local/bin/go
+ && ln -s /usr/local/go/bin/go /usr/local/bin/go \
+ && NODE_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") \
+ && curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${NODE_ARCH}.tar.xz" | tar -xJ -C /usr/local --strip-components=1 \
+ && npm install -g "renovate@${RENOVATE_VER}" \
+ && npm cache clean --force
 
 USER runner
