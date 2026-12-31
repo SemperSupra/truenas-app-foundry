@@ -32,6 +32,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_args:
+        description: Optional newline-separated Docker build-args (KEY=VALUE)
+        required: false
+        type: string
+        default: ""
     outputs:
       image_ref:
         description: Immutable ghcr.io/<owner>/<app_name>@sha256:... reference
@@ -86,6 +91,7 @@ jobs:
           file: ${{ inputs.dockerfile }}
           platforms: ${{ inputs.platforms }}
           push: ${{ inputs.push }}
+          build-args: ${{ inputs.build_args }}
           provenance: true
           sbom: true
           tags: |
