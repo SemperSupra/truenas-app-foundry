@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ""
+      platforms:
+        description: Target Buildx platforms (e.g., linux/amd64,linux/arm64)
+        required: false
+        type: string
+        default: linux/amd64
 
 permissions:
   contents: read
@@ -54,6 +59,7 @@ jobs:
       context: ${{ steps.map.outputs.context }}
       dockerfile: ${{ steps.map.outputs.dockerfile }}
       tag: ${{ steps.map.outputs.tag }}
+      platforms: ${{ steps.map.outputs.platforms }}
     steps:
       - id: map
         env:
@@ -65,18 +71,21 @@ jobs:
               echo "context=images/garm-appliance" >> "$GITHUB_OUTPUT"
               echo "dockerfile=images/garm-appliance/Dockerfile" >> "$GITHUB_OUTPUT"
               echo "tag=${TAG#garm-}" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
               ;;
             wow-sidecar-v*)
               echo "app_name=wow-sidecar" >> "$GITHUB_OUTPUT"
               echo "context=candidates/wow-sidecar-app" >> "$GITHUB_OUTPUT"
               echo "dockerfile=candidates/wow-sidecar-app/Dockerfile" >> "$GITHUB_OUTPUT"
               echo "tag=${TAG#wow-sidecar-}" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
               ;;
             foundry-runner-v*)
               echo "app_name=foundry-runner" >> "$GITHUB_OUTPUT"
               echo "context=images/foundry-runner" >> "$GITHUB_OUTPUT"
               echo "dockerfile=images/foundry-runner/Containerfile" >> "$GITHUB_OUTPUT"
               echo "tag=${TAG#foundry-runner-}" >> "$GITHUB_OUTPUT"
+              echo "platforms=linux/arm64" >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "Unsupported release tag: $TAG" >&2
@@ -96,6 +105,7 @@ jobs:
       context: ${{ needs.dispatch-resolve.outputs.context }}
       dockerfile: ${{ needs.dispatch-resolve.outputs.dockerfile }}
       tag: ${{ needs.dispatch-resolve.outputs.tag }}
+      platforms: ${{ needs.dispatch-resolve.outputs.platforms }}
       push: true
 
   publish-manual:
@@ -111,3 +121,4 @@ jobs:
       tag: ${{ inputs.tag }}
       push: ${{ inputs.push }}
       build_args: ${{ inputs.build_args }}
+      platforms: ${{ inputs.platforms }}
