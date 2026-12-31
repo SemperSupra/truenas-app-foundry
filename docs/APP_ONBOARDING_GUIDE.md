@@ -41,8 +41,14 @@ Every foundry-managed app **must** meet these requirements before lowering:
    - **VM (`vm.*` / `virt.*`):** **`sf-vm-<name>`** *(templates: `sf-vm-tpl-<os>-<ver>`, ephemeral JIT: `sf-vm-jit-<pool>-<id>`)*
    - **QEMU CRE VM:** **`sf-cre-<name>`** → host path **`/mnt/Apps/sf-cre-<name>/`** *(disposable OCI-wrapped QEMU VMs)*
    - **No dot/hidden directories** for persistent data; do not rename stateful apps without backing up ZFS datasets first.
-5. **Pin Images by Digest (`@sha256:...`):**
-   - Never leave `pull_policy: never` or local dev tags (`*-local:*`) in production compose files.
+5. **Pin Images & Artifacts by Digest (`@sha256:...`) and Separate State:**
+   - Every target (`sf-app-*`, `sf-lxc-*`, `sf-vm-*`, `sf-cre-*`) is an **ephemeral, disposable, stateless runtime** provisioned from a versioned GHCR artifact (`@sha256:...` digest + release tag) following the same public/private split:
+     - `sf-app-*`: OCI container image
+     - `sf-lxc-*`: OCI-wrapped LXC rootfs / Incus image artifact
+     - `sf-vm-*`: OCI-wrapped VM disk/cloud-image artifact (e.g., via `oras`)
+     - `sf-cre-*`: OCI-wrapped QEMU CRE VM image
+   - Store **all** durable state separately under `/mnt/Apps/sf-<type>-<name>/data` (or dedicated zvol `Apps/sf-vm-<name>-data`) — never inside the rootfs or OS disk.
+   - Never leave `pull_policy: never` or local dev tags (`*-local:*`) in production configs.
    - Add a preflight hook (`deploy/truenas/lower-check.py`) returning a JSON receipt (`0` = ready, `2` = blocked; never print secret values).
 
 ---
