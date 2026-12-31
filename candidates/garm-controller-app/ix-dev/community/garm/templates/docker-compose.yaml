@@ -46,8 +46,14 @@ db_file = "/etc/garm/garm.db"
 {% do seed.setup_as_helper("low", true) %}
 {% do seed.add_storage(values.consts.config_path, values.storage.config) %}
 {% do seed.configs.add("garm-initial-config", initial_config, values.consts.seed_config_path, "0400") %}
+{% do seed.labels.add_label("org.sempersupra.foundry.managed", "true") %}
+{% do seed.labels.add_label("org.sempersupra.foundry.visibility", "public") %}
+{% do seed.labels.add_label("org.sempersupra.foundry.source", "SemperSupra/truenas-app-foundry") %}
 
 {% do controller.set_user(0, 0) %}
+{% do controller.labels.add_label("org.sempersupra.foundry.managed", "true") %}
+{% do controller.labels.add_label("org.sempersupra.foundry.visibility", "public") %}
+{% do controller.labels.add_label("org.sempersupra.foundry.source", "SemperSupra/truenas-app-foundry") %}
 {% do controller.add_storage(values.consts.config_path, values.storage.config) %}
 {% do controller.configs.add("garm-tls-certificate", certificate.certificate, values.consts.tls_certificate_path, "0444") %}
 {% do controller.configs.add("garm-tls-private-key", certificate.privatekey, values.consts.tls_private_key_path, "0400") %}
