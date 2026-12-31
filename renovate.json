@@ -22,7 +22,7 @@
         "/(^|/)ix_values\\.ya?ml$/"
       ],
       "matchStrings": [
-        "repository:\\s*(?<depName>ghcr\\.io/[^@\\s]+)(?:@sha256)?\\s*\\n\\s*tag:\\s*(?<currentValue>[^\\s#]+)"
+        "repository:\\s*(?<depName>ghcr\\.io/[^@\\s]+)(?:@sha256)?\\s*\\n\\s*tag:\\s*[\"']?(?<currentValue>[^\\s#\"']+)[\"']?"
       ],
       "datasourceTemplate": "docker"
     }
