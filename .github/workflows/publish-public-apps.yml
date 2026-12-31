@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_args:
+        description: Optional newline-separated Docker build-args (KEY=VALUE)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -97,3 +102,4 @@ jobs:
       dockerfile: ${{ inputs.dockerfile }}
       tag: ${{ inputs.tag }}
       push: ${{ inputs.push }}
+      build_args: ${{ inputs.build_args }}
