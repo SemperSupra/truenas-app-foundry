@@ -1,0 +1,14 @@
+{
+  "backend": "github",
+  "name": "foundry-runner",
+  "source": "local/host",
+  "label_prefix": "org.foundry",
+  "image": "ghcr.io/actions/actions-runner:latest",
+  "uid_gid": "1001:1001",
+  "state_dir": "/var/lib/foundry-runner/runner",
+  "cpu_quota": "150%",
+  "memory_high": "3G",
+  "memory_max": "4G",
+  "tasks_max": 512,
+  "apparmor_unconfined": false
+}
