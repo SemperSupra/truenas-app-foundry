@@ -1,0 +1,9 @@
+[
+  {
+    "service": "example-app",
+    "container": "example-app-1",
+    "summary": "Health endpoint responds 200 OK",
+    "check_cmd": "curl -fsS --max-time 5 http://127.0.0.1:8080/health",
+    "expect_all": ["ok"]
+  }
+]

@@ -1,0 +1,12 @@
+{
+  "name": "example-app",
+  "target": "app",
+  "visibility": "public",
+  "image": "ghcr.io/example/app:v1.0.0",
+  "memory_limit": "512m",
+  "cpus": "1.0",
+  "ports": ["8080:8080"],
+  "persistent_paths": ["/srv/example-app/data"],
+  "label_prefix": "org.foundry",
+  "source": "example/app"
+}

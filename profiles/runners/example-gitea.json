@@ -1,0 +1,14 @@
+{
+  "backend": "gitea",
+  "name": "foundry-gitea-runner",
+  "source": "local/host",
+  "label_prefix": "org.foundry",
+  "image": "docker.io/gitea/act_runner:latest",
+  "uid_gid": "1001:1001",
+  "state_dir": "/var/lib/foundry-gitea-runner/data",
+  "cpu_quota": "150%",
+  "memory_high": "3G",
+  "memory_max": "4G",
+  "tasks_max": 512,
+  "apparmor_unconfined": false
+}
