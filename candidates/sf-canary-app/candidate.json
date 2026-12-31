@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "candidate": "sf-canary-app",
+  "visibility": "public",
+  "target": "app",
+  "source_path": "candidates/sf-canary-app/ix-dev/community/sf-canary",
+  "runtime_target": "TrueNAS SCALE Apps",
+  "appliance": {
+    "reference": "ghcr.io/sempersupra/sf-canary:0.1.0"
+  },
+  "invariants": {
+    "stateless": true,
+    "root_filesystem_read_only": true,
+    "run_as_non_root": true,
+    "cap_drop_all": true,
+    "no_new_privileges": true,
+    "internal_http_port": 8080
+  },
+  "claim_boundary": "Synthetic end-to-end diagnostic canary for verifying sanitization, promotion, GHCR publication, resource limits, foundry labels, and lifecycle smoke tests. Carries zero real data or secrets."
+}

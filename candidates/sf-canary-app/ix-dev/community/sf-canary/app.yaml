@@ -1,0 +1,19 @@
+name: sf-canary
+train: community
+version: 0.1.0
+app_version: 0.1.0
+description: Synthetic stateless canary app for testing the TrueNAS App Foundry lifecycle end-to-end.
+home: https://github.com/SemperSupra/truenas-app-foundry
+maintainers:
+  - name: SemperSupra
+    email: 1854350+mark-e-deyoung@users.noreply.github.com
+categories:
+  - testing
+capabilities: []
+host_mounts: []
+run_as_context:
+  - user_name: nobody
+    group_name: nobody
+    gid: 65532
+    uid: 65532
+    description: Non-root stateless canary runtime.

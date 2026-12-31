@@ -1,0 +1,8 @@
+images:
+  image:
+    repository: ghcr.io/sempersupra/sf-canary
+    tag: 0.1.0
+
+consts:
+  container_name: sf-canary
+  internal_http_port: 8080

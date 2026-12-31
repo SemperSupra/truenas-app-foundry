@@ -1,0 +1,13 @@
+{% set tpl = ix_lib.base.render.Render(values) %}
+{% set c = tpl.add_container(values.consts.container_name, "image") %}
+
+{% do c.set_user(65532, 65532) %}
+{% do c.set_read_only(true) %}
+{% do c.labels.add_label("org.sempersupra.foundry.managed", "true") %}
+{% do c.labels.add_label("org.sempersupra.foundry.visibility", "public") %}
+{% do c.labels.add_label("org.sempersupra.foundry.target", "app") %}
+{% do c.labels.add_label("org.sempersupra.foundry.source", "SemperSupra/truenas-app-foundry") %}
+{% do c.healthcheck.set_test("wget", {"port": values.consts.internal_http_port, "path": "/healthz", "scheme": "http", "busybox": true, "spider": true}) %}
+{% do c.expose_port(values.consts.internal_http_port) %}
+
+{{ tpl.render() | tojson }}
