@@ -1,6 +1,8 @@
 FROM ghcr.io/actions/actions-runner:2.338.2
 
+# renovate: datasource=github-releases depName=gitleaks/gitleaks
 ARG GITLEAKS_VER=8.30.1
+# renovate: datasource=golang-version depName=go
 ARG GO_VER=1.24.13
 ARG TARGETARCH=arm64
 

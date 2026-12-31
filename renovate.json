@@ -4,11 +4,18 @@
     "config:recommended",
     "docker:pinDigests"
   ],
+  "dependencyDashboard": true,
+  "minimumReleaseAge": "3 days",
   "schedule": [
     "before 6am on monday"
   ],
   "prConcurrentLimit": 5,
   "automerge": false,
+  "dockerfile": {
+    "managerFilePatterns": [
+      "/(^|/)(Dockerfile|Containerfile)(\\.[^/]+)?$/"
+    ]
+  },
   "docker-compose": {
     "managerFilePatterns": [
       "/(^|/)compose(\\.[^/]+)?\\.ya?ml$/",
@@ -25,6 +32,15 @@
         "repository:\\s*(?<depName>ghcr\\.io/[^@\\s]+)(?:@sha256)?\\s*\\n\\s*tag:\\s*[\"']?(?<currentValue>[^\\s#\"']+)[\"']?"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)(Dockerfile|Containerfile)(\\.[^/]+)?$/"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\nARG\\s+[A-Z0-9_]+=(?<currentValue>\\S+)"
+      ]
     }
   ],
   "packageRules": [
