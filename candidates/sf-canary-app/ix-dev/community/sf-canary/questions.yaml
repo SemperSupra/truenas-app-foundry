@@ -1,0 +1,31 @@
+groups:
+  - name: Resources Configuration
+    description: Explicit CPU and memory caps (required on TrueNAS).
+
+questions:
+  - variable: resources
+    label: Resource Limits
+    group: Resources Configuration
+    schema:
+      type: dict
+      attrs:
+        - variable: limits
+          label: Limits
+          schema:
+            type: dict
+            attrs:
+              - variable: cpus
+                label: CPUs
+                schema:
+                  type: float
+                  default: 0.5
+                  min: 0.1
+                  required: true
+              - variable: memory
+                label: Memory
+                schema:
+                  type: int
+                  default: 128
+                  min: 64
+                  required: true
+                  unit: MiB
