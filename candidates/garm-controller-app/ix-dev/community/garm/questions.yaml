@@ -187,14 +187,14 @@ questions:
                 label: CPUs
                 schema:
                   type: float
-                  default: 2
+                  default: 1
                   min: 1
                   required: true
               - variable: memory
                 label: Memory
                 schema:
                   type: int
-                  default: 4096
+                  default: 1024
                   min: 512
                   required: true
                   unit: MiB
