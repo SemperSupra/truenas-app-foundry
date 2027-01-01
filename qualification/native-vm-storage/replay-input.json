@@ -1,0 +1,11 @@
+{
+  "schema": "public-fixture-replay/v1",
+  "repository": "SemperSupra/truenas-app-foundry",
+  "run_id": 46418016074,
+  "head_sha": "32e3f100fa2a6d9ab7259e0d540af04aba60062b",
+  "artifact_id": 15376394461,
+  "archive_sha256": "7d510b0d72e2b0d28b06fef4c83af5f0ccb972fe6ff899e0499102c91c10e98a",
+  "archive_bytes": 885527715,
+  "system_sha256": "ab995824d424fc61cf59a44b5dfcd18b559d3137e68239989e24d8bc07bb8bb2",
+  "materialization_identity": "sha256:aa8683d314ad2c40e355a99a7449986e31a492f0942b7457220cefc4c150f61d"
+}
